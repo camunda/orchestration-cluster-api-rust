@@ -8,6 +8,7 @@ use camunda_orchestration_sdk::apis::secret_api::ListSecretsParams;
 use camunda_orchestration_sdk::apis::secret_api::ResolveSecretsParams;
 use camunda_orchestration_sdk::models::SecretResolveRequest;
 use camunda_orchestration_sdk::CamundaClient;
+use std::collections::HashMap;
 
 // region ResolveSecrets
 async fn resolve_secrets() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,13 +21,17 @@ async fn resolve_secrets() -> Result<(), Box<dyn std::error::Error>> {
             },
         })
         .await?;
-    // Pass resolved values to whatever needs them; never log them.
-    for secret in &result.resolved {
-        println!("resolved {}", secret.reference);
-    }
-    for error in &result.errors {
-        println!("could not resolve {}: {}", error.reference, error.message);
-    }
+    // Hand the values to whatever needs them; never log them.
+    let values: HashMap<String, String> = result
+        .resolved
+        .into_iter()
+        .map(|secret| (secret.reference, secret.value))
+        .collect();
+    println!(
+        "resolved {} secrets, {} failed",
+        values.len(),
+        result.errors.len()
+    );
 
     Ok(())
 }
@@ -41,9 +46,7 @@ async fn list_secrets() -> Result<(), Box<dyn std::error::Error>> {
             secret_list_request: None,
         })
         .await?;
-    for reference in &result.references {
-        println!("{reference}");
-    }
+    println!("{} secret references", result.references.len());
 
     Ok(())
 }
