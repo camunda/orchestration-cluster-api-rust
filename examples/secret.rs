@@ -20,7 +20,13 @@ async fn resolve_secrets() -> Result<(), Box<dyn std::error::Error>> {
             },
         })
         .await?;
-    println!("{result:#?}");
+    // Pass resolved values to whatever needs them; never log them.
+    for secret in &result.resolved {
+        println!("resolved {}", secret.reference);
+    }
+    for error in &result.errors {
+        println!("could not resolve {}: {}", error.reference, error.message);
+    }
 
     Ok(())
 }
@@ -35,7 +41,9 @@ async fn list_secrets() -> Result<(), Box<dyn std::error::Error>> {
             secret_list_request: None,
         })
         .await?;
-    println!("{result:#?}");
+    for reference in &result.references {
+        println!("{reference}");
+    }
 
     Ok(())
 }
