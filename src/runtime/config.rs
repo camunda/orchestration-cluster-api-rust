@@ -145,6 +145,9 @@ pub struct CamundaConfig {
     pub eventual_poll_default_ms: u64,
     /// Transient-error HTTP retry policy.
     pub retry: RetryConfig,
+    /// Job-command retry rule for unfenced fail / throw-error after an unknown outcome
+    /// (`CAMUNDA_JOB_COMMAND_RETRY_*`).
+    pub job_command_retry: JobCommandRetryConfig,
     /// TLS / mutual-TLS configuration.
     pub tls: TlsConfig,
     /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`.
@@ -176,6 +179,7 @@ impl std::fmt::Debug for CamundaConfig {
             .field("log_level", &self.log_level)
             .field("eventual_poll_default_ms", &self.eventual_poll_default_ms)
             .field("retry", &self.retry)
+            .field("job_command_retry", &self.job_command_retry)
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
@@ -232,9 +236,8 @@ impl LogLevel {
 ///
 /// Initiating operations that fail with a retryable signal (HTTP 429/502/503/504, or a
 /// network error) are retried with exponential backoff and full jitter. Job commands
-/// (complete / fail / throw error) use the same backoff but retry only 429/503 and
-/// connection failures before sending, since a retry after an unknown outcome could hit a
-/// 404 for a job that was actually completed.
+/// (complete / fail / throw error) use the same backoff and attempt limit under the
+/// job-command retry rule (see [`JobCommandRetryConfig`]).
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
     /// Maximum number of attempts (1 disables retries).
@@ -251,6 +254,62 @@ impl Default for RetryConfig {
             max_attempts: 4,
             base_delay_ms: 100,
             max_delay_ms: 5_000,
+        }
+    }
+}
+
+/// Whether a `failJob` / `throwError` **without a lease token** is retried after an
+/// unknown outcome (504, a timeout, or a connection reset after sending).
+///
+/// A command with a lease token is fenced: a retry that lands after the job was
+/// re-activated is rejected, so it is always retried. An unfenced fail or throw-error is
+/// not: once the job's lease has expired, another worker may hold the job, and a late
+/// retry would fail or error-throw *that* worker's activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnfencedFailAndError {
+    /// Never retry an unfenced fail / throw-error after an unknown outcome (default).
+    #[default]
+    Off,
+    /// Retry it, but only while this worker can still hold the job: retries stop at the
+    /// job's deadline minus [`JobCommandRetryConfig::lease_margin_ms`].
+    WithinLease,
+}
+
+impl std::str::FromStr for UnfencedFailAndError {
+    type Err = CamundaError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(UnfencedFailAndError::Off),
+            "within-lease" => Ok(UnfencedFailAndError::WithinLease),
+            other => Err(CamundaError::config(format!(
+                "CAMUNDA_JOB_COMMAND_RETRY_UNFENCED must be 'off' or 'within-lease', got {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Default for [`JobCommandRetryConfig::lease_margin_ms`].
+pub const DEFAULT_LEASE_MARGIN_MS: u64 = 2_000;
+
+/// The job-command retry rule's one trade-off switch (`CAMUNDA_JOB_COMMAND_RETRY_*`).
+///
+/// Set it on the client with [`CamundaOptions::with_job_command_retry`](crate::CamundaOptions::with_job_command_retry)
+/// or the environment, or per worker on [`JobWorkerConfig`](crate::JobWorkerConfig).
+/// Precedence: per-worker option, explicit client config, environment, default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCommandRetryConfig {
+    /// `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (`off` | `within-lease`, default `off`).
+    pub unfenced_fail_and_error: UnfencedFailAndError,
+    /// `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` (default 2000): with `within-lease`,
+    /// retries stop this long before the job's deadline.
+    pub lease_margin_ms: u64,
+}
+
+impl Default for JobCommandRetryConfig {
+    fn default() -> Self {
+        JobCommandRetryConfig {
+            unfenced_fail_and_error: UnfencedFailAndError::Off,
+            lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
         }
     }
 }
@@ -428,6 +487,17 @@ impl CamundaConfig {
                 max_attempts: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", 4)? as u32,
                 base_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", 100)?,
                 max_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", 5_000)?,
+            },
+            job_command_retry: JobCommandRetryConfig {
+                unfenced_fail_and_error: match get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED") {
+                    Some(s) => s.parse::<UnfencedFailAndError>()?,
+                    None => UnfencedFailAndError::Off,
+                },
+                lease_margin_ms: parse_u64(
+                    &get,
+                    "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS",
+                    DEFAULT_LEASE_MARGIN_MS,
+                )?,
             },
             tls: TlsConfig {
                 cert: get("CAMUNDA_MTLS_CERT"),
