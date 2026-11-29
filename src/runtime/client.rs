@@ -13,7 +13,7 @@ use camunda_orchestration_api_client::models;
 use super::auth::Authentication;
 use super::backpressure::{is_backpressure_error, BackpressureManager, BackpressureState};
 use super::clock::{self, Clock};
-use super::config::CamundaConfig;
+use super::config::{CamundaConfig, JobCommandRetryConfig};
 use super::errors::{CamundaError, Result};
 use super::eventual::ConsistencyOptions;
 use super::falcon::{FalconCaps, FalconProducer};
@@ -48,6 +48,9 @@ pub struct CamundaOptions {
     /// The source jitter is drawn from. When `None`, [`LiveRandom`](super::random::LiveRandom)
     /// is used.
     pub random: Option<Arc<dyn Random>>,
+    /// Job-command retry rule. When set, it overrides `CAMUNDA_JOB_COMMAND_RETRY_*` from the
+    /// environment (and from [`config`](Self::config)); a worker's own setting overrides it.
+    pub job_command_retry: Option<JobCommandRetryConfig>,
 }
 
 impl CamundaOptions {
@@ -81,6 +84,13 @@ impl CamundaOptions {
         self.random = Some(random);
         self
     }
+
+    /// Set the job-command retry rule for unfenced fail / throw-error explicitly. Takes
+    /// precedence over `CAMUNDA_JOB_COMMAND_RETRY_*`; a worker's own setting overrides it.
+    pub fn with_job_command_retry(mut self, retry: JobCommandRetryConfig) -> Self {
+        self.job_command_retry = Some(retry);
+        self
+    }
 }
 
 /// The primary entry point of the SDK.
@@ -108,7 +118,10 @@ impl CamundaClient {
 
     /// Construct a client from [`CamundaOptions`] (environment + overrides).
     pub fn new(options: CamundaOptions) -> Result<Self> {
-        let config = CamundaConfig::from_env_with_overrides(&options.config)?;
+        let mut config = CamundaConfig::from_env_with_overrides(&options.config)?;
+        if let Some(retry) = options.job_command_retry {
+            config.job_command_retry = retry;
+        }
         let http = match options.http_client {
             Some(client) => client,
             None => tls::apply_tls(reqwest::Client::builder(), &config.tls)?
@@ -227,24 +240,39 @@ impl CamundaClient {
         result
     }
 
-    /// Run a job command (complete / fail / throw error). Like other drain operations it
-    /// bypasses the backpressure gate. Job commands are not idempotent, so they are retried
-    /// only when the command was certainly not applied (429, 503, or a connection failure
-    /// before sending); a 504, other 5xx or post-send network error is attempted once, as
-    /// its outcome is unknown. See [`retry::is_job_command_retryable`].
-    pub(crate) async fn job_command<F, Fut>(&self, op: F) -> Result<()>
+    /// Run a job command (complete / fail / throw error) under the job-command retry rule
+    /// ([`retry::run_job_command`]). Like other drain operations it bypasses the
+    /// backpressure gate.
+    pub(crate) async fn job_command<F, Fut>(
+        &self,
+        job_key: &str,
+        policy: retry::JobCommandPolicy,
+        op: F,
+    ) -> retry::JobCommandOutcome
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        retry::with_retry_if(
+        retry::run_job_command(
             &self.config.retry,
             self.clock.as_ref(),
             self.random.as_ref(),
-            retry::is_job_command_retryable,
+            job_key,
+            policy,
             op,
         )
         .await
+    }
+
+    /// The retry policy for a job command issued directly through the client, where the
+    /// job's deadline is unknown (so `within-lease` cannot apply).
+    fn direct_policy(&self, kind: retry::JobCommandKind, fenced: bool) -> retry::JobCommandPolicy {
+        retry::JobCommandPolicy {
+            kind,
+            fenced,
+            retry: self.config.job_command_retry,
+            deadline_ms: None,
+        }
     }
 
     /// Build a generated-client [`Configuration`] with the base URL set and the current
@@ -861,12 +889,32 @@ impl CamundaClient {
     ///
     /// Job completion is a *drain* operation and intentionally bypasses the backpressure
     /// gate so in-flight work can always be drained, even while new load is being shed.
+    ///
+    /// For a job activated with a lease, set `job_lease_token` on the request (a leased
+    /// job rejects a command without it). Retries follow the job-command retry rule (see
+    /// the README): completion is retried after a not-applied or unknown outcome, and a
+    /// 404 on a retry counts as done.
     pub async fn complete_job(
         &self,
         job_key: &str,
         request: Option<models::JobCompletionRequest>,
     ) -> Result<()> {
-        self.job_command(|| {
+        let fenced = request
+            .as_ref()
+            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+        let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
+        self.complete_job_with(job_key, request, policy)
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn complete_job_with(
+        &self,
+        job_key: &str,
+        request: Option<models::JobCompletionRequest>,
+        policy: retry::JobCommandPolicy,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, || {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -881,12 +929,31 @@ impl CamundaClient {
     }
 
     /// Fail a job, decrementing retries.
+    ///
+    /// For a job activated with a lease, set `job_lease_token` on the request. Without a
+    /// token, an unknown outcome (504, timeout) is not retried: the job may already belong
+    /// to another worker. See the job-command retry rule in the README.
     pub async fn fail_job(
         &self,
         job_key: &str,
         request: Option<models::JobFailRequest>,
     ) -> Result<()> {
-        self.job_command(|| {
+        let fenced = request
+            .as_ref()
+            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+        let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
+        self.fail_job_with(job_key, request, policy)
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn fail_job_with(
+        &self,
+        job_key: &str,
+        request: Option<models::JobFailRequest>,
+        policy: retry::JobCommandPolicy,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, || {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -901,12 +968,28 @@ impl CamundaClient {
     }
 
     /// Throw a BPMN error from a job.
+    ///
+    /// For a job activated with a lease, set `job_lease_token` on the request. Retried like
+    /// [`fail_job`](Self::fail_job).
     pub async fn throw_job_error(
         &self,
         job_key: &str,
         request: models::JobErrorRequest,
     ) -> Result<()> {
-        self.job_command(|| {
+        let fenced = matches!(request.job_lease_token, Some(Some(_)));
+        let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
+        self.throw_job_error_with(job_key, request, policy)
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn throw_job_error_with(
+        &self,
+        job_key: &str,
+        request: models::JobErrorRequest,
+        policy: retry::JobCommandPolicy,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, || {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
