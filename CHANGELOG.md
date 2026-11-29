@@ -1,3 +1,10 @@
+# [11.0.0-alpha.10](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.9...v11.0.0-alpha.10) (2026-11-29)
+
+
+### Features
+
+* retry job commands by lease-token fencing ([#222](https://github.com/camunda/orchestration-cluster-api-rust/issues/222)) ([9ed4e67](https://github.com/camunda/orchestration-cluster-api-rust/commit/9ed4e671cc89c5b6ff11b21589abaca4e5b9ddcb)), closes [#221](https://github.com/camunda/orchestration-cluster-api-rust/issues/221)
+
 # [11.0.0-alpha.9](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.8...v11.0.0-alpha.9) (2026-11-28)
 
 
