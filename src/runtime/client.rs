@@ -13,7 +13,7 @@ use camunda_orchestration_api_client::models;
 use super::auth::Authentication;
 use super::backpressure::{is_backpressure_error, BackpressureManager, BackpressureState};
 use super::clock::{self, Clock};
-use super::config::{CamundaConfig, JobCommandRetryConfig};
+use super::config::{CamundaConfig, JobCommandRetryConfig, UnfencedFailAndError};
 use super::errors::{CamundaError, Result};
 use super::eventual::ConsistencyOptions;
 use super::falcon::{FalconCaps, FalconProducer};
@@ -118,7 +118,21 @@ impl CamundaClient {
 
     /// Construct a client from [`CamundaOptions`] (environment + overrides).
     pub fn new(options: CamundaOptions) -> Result<Self> {
-        let mut config = CamundaConfig::from_env_with_overrides(&options.config)?;
+        // Explicit job-command retry settings outrank the environment, so apply them as
+        // overrides before parsing: an invalid env value they replace must not fail here.
+        let mut overrides = options.config;
+        if let Some(retry) = options.job_command_retry {
+            let unfenced = match retry.unfenced_fail_and_error {
+                UnfencedFailAndError::Off => "off",
+                UnfencedFailAndError::WithinLease => "within-lease",
+            };
+            overrides.insert("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED".into(), unfenced.into());
+            overrides.insert(
+                "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS".into(),
+                retry.lease_margin_ms.to_string(),
+            );
+        }
+        let mut config = CamundaConfig::from_env_with_overrides(&overrides)?;
         if let Some(retry) = options.job_command_retry {
             config.job_command_retry = retry;
         }
@@ -1174,6 +1188,28 @@ impl super::clock::ClockController for CamundaClient {
 
 #[cfg(test)]
 mod tests {
+    /// Issue #221: explicit job-command retry settings replace lower-priority values before
+    /// parsing, so an invalid value they override cannot fail client construction.
+    #[test]
+    fn explicit_job_command_retry_overrides_invalid_lower_priority_values() {
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "bogus")
+                .with("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS", "nan")
+                .with_job_command_retry(super::JobCommandRetryConfig {
+                    unfenced_fail_and_error: super::UnfencedFailAndError::WithinLease,
+                    lease_margin_ms: 500,
+                }),
+        )
+        .expect("explicit settings win");
+        let got = client.config().job_command_retry;
+        assert_eq!(
+            got.unfenced_fail_and_error,
+            super::UnfencedFailAndError::WithinLease
+        );
+        assert_eq!(got.lease_margin_ms, 500);
+    }
+
     #[test]
     fn falcon_only_serves_the_default_tenant() {
         let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();

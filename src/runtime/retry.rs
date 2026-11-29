@@ -163,6 +163,9 @@ where
         .deadline_ms
         .map(|d| d.saturating_sub(policy.retry.lease_margin_ms as i64));
     let mut attempt = 0u32;
+    // Once an unfenced fail / throw-error saw an unknown outcome, every later attempt (for
+    // any retryable error) must land before `stop_at_ms`: the first may still apply.
+    let mut lease_bound = false;
     loop {
         let err = match op().await {
             Ok(()) => return JobCommandOutcome::Done,
@@ -192,14 +195,14 @@ where
             }
         }
         let unknown = is_unknown_for_retry(&err);
+        lease_bound |= unknown && unknown_retry_bounded;
         let retryable = is_job_command_retryable(&err)
             || (unknown && (!unknown_retry_bounded || (within_lease && stop_at_ms.is_some())));
         if !retryable {
             return JobCommandOutcome::Failed(err);
         }
         let delay = backoff_delay(cfg, attempt - 1, random);
-        let past_lease = unknown
-            && unknown_retry_bounded
+        let past_lease = lease_bound
             && stop_at_ms.is_some_and(|stop| wall_millis(clock) + delay.as_millis() as i64 >= stop);
         if attempt >= max_attempts || past_lease {
             tracing::warn!(
@@ -221,6 +224,18 @@ where
             "retrying job command"
         );
         clock.sleep(delay).await;
+        // The sleep may resume late: re-check the lease bound before the next attempt.
+        if lease_bound && stop_at_ms.is_some_and(|stop| wall_millis(clock) >= stop) {
+            tracing::warn!(
+                job_key,
+                command,
+                attempts = attempt,
+                error = %err,
+                "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+                 the job will time out and be re-activated"
+            );
+            return JobCommandOutcome::Exhausted(err);
+        }
     }
 }
 
@@ -769,6 +784,95 @@ mod tests {
         // Each backoff is 1 s (full jitter drawn at 1.0); the cut-off is now + 5.5 s, so
         // retries happen at +1 .. +5 s and the next one (+6 s) would pass it.
         assert_eq!(calls, 6);
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+        assert!(wall_millis(&clock) < now + 5_500);
+    }
+
+    /// A clock whose sleeps overshoot by a fixed amount (a late wake-up).
+    #[derive(Debug)]
+    struct LateClock {
+        inner: super::super::clock::ManualClock,
+        extra: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl Clock for LateClock {
+        fn now(&self) -> tokio::time::Instant {
+            self.inner.now()
+        }
+        fn now_wall(&self) -> std::time::SystemTime {
+            self.inner.now_wall()
+        }
+        async fn sleep(&self, d: Duration) {
+            self.inner.sleep(d + self.extra).await;
+        }
+    }
+
+    fn within_lease_policy(now: i64) -> JobCommandPolicy {
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.retry.unfenced_fail_and_error = UnfencedFailAndError::WithinLease;
+        p.retry.lease_margin_ms = 2_000;
+        p.deadline_ms = Some(now + 7_500);
+        p
+    }
+
+    /// Issue #221: a sleep that resumes past `deadline - margin` does not send the retry.
+    #[tokio::test]
+    async fn within_lease_rechecks_the_deadline_after_a_late_wake_up() {
+        let clock = LateClock {
+            inner: super::super::clock::ManualClock::new(),
+            extra: Duration::from_secs(10),
+        };
+        let now = wall_millis(&clock);
+        let cfg = RetryConfig {
+            max_attempts: 100,
+            base_delay_ms: 1_000,
+            max_delay_ms: 1_000,
+        };
+        let (outcome, calls) = always_unknown(&cfg, &clock, within_lease_policy(now)).await;
+        assert_eq!(calls, 1, "the late wake-up passed the cut-off");
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+    }
+
+    /// Issue #221: after an unknown outcome, a later 429/503 retry is still lease-bounded.
+    #[tokio::test]
+    async fn within_lease_keeps_the_bound_after_a_504_then_503() {
+        let clock = super::super::clock::ManualClock::new();
+        let now = wall_millis(&clock);
+        let cfg = RetryConfig {
+            max_attempts: 100,
+            base_delay_ms: 1_000,
+            max_delay_ms: 1_000,
+        };
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(
+            &cfg,
+            &clock,
+            &Fixed(1.0),
+            "7",
+            within_lease_policy(now),
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(gateway_timeout(None))
+                    } else {
+                        Err(CamundaError::Api {
+                            status: 503,
+                            body: None,
+                        })
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(
             matches!(outcome, JobCommandOutcome::Exhausted(_)),
             "{outcome:?}"
