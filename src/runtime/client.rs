@@ -264,8 +264,8 @@ impl CamundaClient {
         op: F,
     ) -> retry::JobCommandOutcome
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
+        F: FnMut(retry::SendCutoff) -> Fut,
+        Fut: std::future::Future<Output = Result<retry::Attempt>>,
     {
         retry::run_job_command(
             &self.config.retry,
@@ -928,15 +928,20 @@ impl CamundaClient {
         request: Option<models::JobCompletionRequest>,
         policy: retry::JobCommandPolicy,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, || {
+        self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
                 let params = job_api::CompleteJobParams {
                     job_key: job_key.to_string(),
                     job_completion_request: request,
                 };
-                Ok(job_api::complete_job(&cfg, params).await?)
+                job_api::complete_job(&cfg, params).await?;
+                Ok(retry::Attempt::Sent)
             }
         })
         .await
@@ -967,15 +972,20 @@ impl CamundaClient {
         request: Option<models::JobFailRequest>,
         policy: retry::JobCommandPolicy,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, || {
+        self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
                 let params = job_api::FailJobParams {
                     job_key: job_key.to_string(),
                     job_fail_request: request,
                 };
-                Ok(job_api::fail_job(&cfg, params).await?)
+                job_api::fail_job(&cfg, params).await?;
+                Ok(retry::Attempt::Sent)
             }
         })
         .await
@@ -1003,15 +1013,20 @@ impl CamundaClient {
         request: models::JobErrorRequest,
         policy: retry::JobCommandPolicy,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, || {
+        self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
                 let params = job_api::ThrowJobErrorParams {
                     job_key: job_key.to_string(),
                     job_error_request: request,
                 };
-                Ok(job_api::throw_job_error(&cfg, params).await?)
+                job_api::throw_job_error(&cfg, params).await?;
+                Ok(retry::Attempt::Sent)
             }
         })
         .await

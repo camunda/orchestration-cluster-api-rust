@@ -151,8 +151,8 @@ pub(crate) async fn run_job_command<F, Fut>(
     mut op: F,
 ) -> JobCommandOutcome
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
+    F: FnMut(SendCutoff) -> Fut,
+    Fut: Future<Output = Result<Attempt>>,
 {
     let command = policy.kind.name();
     let max_attempts = cfg.max_attempts.max(1);
@@ -166,9 +166,27 @@ where
     // Once an unfenced fail / throw-error saw an unknown outcome, every later attempt (for
     // any retryable error) must land before `stop_at_ms`: the first may still apply.
     let mut lease_bound = false;
+    let mut last_err: Option<CamundaError> = None;
     loop {
-        let err = match op().await {
-            Ok(()) => return JobCommandOutcome::Done,
+        // A lease-bound retry carries the cut-off, so the send path can re-check it after
+        // work that may take time (an OAuth refresh) and right before the request goes out.
+        let cutoff = SendCutoff {
+            stop_ms: if lease_bound { stop_at_ms } else { None },
+        };
+        let err = match op(cutoff).await {
+            Ok(Attempt::Sent) => return JobCommandOutcome::Done,
+            Ok(Attempt::PastCutoff) => {
+                let err = last_err.expect("a cut-off is only set on a retry");
+                tracing::warn!(
+                    job_key,
+                    command,
+                    attempts = attempt,
+                    error = %err,
+                    "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+                     the job will time out and be re-activated"
+                );
+                return JobCommandOutcome::Exhausted(err);
+            }
             Err(err) => err,
         };
         attempt += 1;
@@ -238,7 +256,32 @@ where
             );
             return JobCommandOutcome::Exhausted(err);
         }
+        last_err = Some(err);
     }
+}
+
+/// The point a job-command attempt must be sent before, when the attempt is a lease-bound
+/// retry of an unfenced fail / throw-error. The send path checks it with
+/// [`SendCutoff::passed`] after authenticating, right before sending.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SendCutoff {
+    stop_ms: Option<i64>,
+}
+
+impl SendCutoff {
+    /// Whether the cut-off has passed: the attempt must not be sent.
+    pub(crate) fn passed(&self, clock: &dyn Clock) -> bool {
+        self.stop_ms.is_some_and(|stop| wall_millis(clock) >= stop)
+    }
+}
+
+/// What a job-command attempt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// The command was sent and applied.
+    Sent,
+    /// The cut-off passed before sending; nothing was sent.
+    PastCutoff,
 }
 
 /// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.
@@ -727,7 +770,7 @@ mod tests {
         policy: JobCommandPolicy,
     ) -> (JobCommandOutcome, u32) {
         let calls = AtomicU32::new(0);
-        let outcome = run_job_command(cfg, clock, &Fixed(1.0), "7", policy, || {
+        let outcome = run_job_command(cfg, clock, &Fixed(1.0), "7", policy, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             async { Err(gateway_timeout(None)) }
         })
@@ -855,6 +898,53 @@ mod tests {
         );
     }
 
+    /// Issue #221: a retry whose send path passes the cut-off after the sleep (e.g. an
+    /// OAuth refresh crosses it) is not sent; the first attempt always carries no cut-off.
+    #[tokio::test]
+    async fn within_lease_rechecks_the_cutoff_in_the_send_path() {
+        let clock = super::super::clock::ManualClock::new();
+        let now = wall_millis(&clock);
+        let cfg = RetryConfig {
+            max_attempts: 100,
+            base_delay_ms: 1_000,
+            max_delay_ms: 1_000,
+        };
+        let sent = AtomicU32::new(0);
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(
+            &cfg,
+            &clock,
+            &Fixed(1.0),
+            "7",
+            within_lease_policy(now),
+            |cutoff| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let clock = &clock;
+                let sent = &sent;
+                async move {
+                    if n == 0 {
+                        assert!(!cutoff.passed(clock));
+                    } else {
+                        // Simulated slow token refresh crossing the cut-off.
+                        clock.advance(Duration::from_secs(10));
+                    }
+                    if cutoff.passed(clock) {
+                        return Ok(Attempt::PastCutoff);
+                    }
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    Err(gateway_timeout(None))
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "the late retry was sent");
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+    }
+
     /// Issue #221: after an unknown outcome, a later 429/503 retry is still lease-bounded.
     #[tokio::test]
     async fn within_lease_keeps_the_bound_after_a_504_then_503() {
@@ -872,7 +962,7 @@ mod tests {
             &Fixed(1.0),
             "7",
             within_lease_policy(now),
-            || {
+            |_| {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if n == 0 {
@@ -907,7 +997,7 @@ mod tests {
                 &Fixed(0.0),
                 "7",
                 policy(JobCommandKind::Fail, fenced),
-                || {
+                |_| {
                     let n = calls.fetch_add(1, Ordering::SeqCst);
                     let status = if n == 0 { first } else { second };
                     async move { Err(CamundaError::Api { status, body: None }) }
