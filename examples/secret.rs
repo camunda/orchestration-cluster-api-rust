@@ -27,11 +27,7 @@ async fn resolve_secrets() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .map(|secret| (secret.reference, secret.value))
         .collect();
-    println!(
-        "resolved {} secrets, {} failed",
-        values.len(),
-        result.errors.len()
-    );
+    let failures = result.errors;
 
     Ok(())
 }
@@ -46,7 +42,7 @@ async fn list_secrets() -> Result<(), Box<dyn std::error::Error>> {
             secret_list_request: None,
         })
         .await?;
-    println!("{} secret references", result.references.len());
+    let references: Vec<String> = result.references;
 
     Ok(())
 }
