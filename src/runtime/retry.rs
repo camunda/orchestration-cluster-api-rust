@@ -161,7 +161,7 @@ where
     // Unfenced fail / throw-error may retry an unknown outcome only until this point.
     let stop_at_ms = policy
         .deadline_ms
-        .map(|d| d.saturating_sub(policy.retry.lease_margin_ms as i64));
+        .map(|d| d.saturating_sub(to_i64_saturating(u128::from(policy.retry.lease_margin_ms))));
     let mut attempt = 0u32;
     // Once an unfenced fail / throw-error saw an unknown outcome, every later attempt (for
     // any retryable error) must land before `stop_at_ms`: the first may still apply.
@@ -203,7 +203,9 @@ where
         }
         let delay = backoff_delay(cfg, attempt - 1, random);
         let past_lease = lease_bound
-            && stop_at_ms.is_some_and(|stop| wall_millis(clock) + delay.as_millis() as i64 >= stop);
+            && stop_at_ms.is_some_and(|stop| {
+                wall_millis(clock).saturating_add(to_i64_saturating(delay.as_millis())) >= stop
+            });
         if attempt >= max_attempts || past_lease {
             tracing::warn!(
                 job_key,
@@ -239,12 +241,17 @@ where
     }
 }
 
+/// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.
+fn to_i64_saturating(v: u128) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 /// The clock's wall time in epoch milliseconds.
 fn wall_millis(clock: &dyn Clock) -> i64 {
     clock
         .now_wall()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(|d| to_i64_saturating(d.as_millis()))
         .unwrap_or(0)
 }
 
@@ -817,6 +824,14 @@ mod tests {
         p.retry.lease_margin_ms = 2_000;
         p.deadline_ms = Some(now + 7_500);
         p
+    }
+
+    /// An oversized margin clamps (never wraps negative), so an unknown outcome is not retried.
+    #[tokio::test]
+    async fn within_lease_oversized_margin_does_not_wrap() {
+        assert_eq!(to_i64_saturating(u128::from(u64::MAX)), i64::MAX);
+        assert_eq!(to_i64_saturating(9_223_372_036_854_775_808), i64::MAX);
+        assert_eq!(to_i64_saturating(5), 5);
     }
 
     /// Issue #221: a sleep that resumes past `deadline - margin` does not send the retry.
