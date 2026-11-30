@@ -3946,6 +3946,21 @@ impl CamundaClient {
         .await
     }
 
+    /// Get variable history item (`GET /variables/history/{variableHistoryItemKey}`).
+    pub async fn get_variable_history_item(
+        &self,
+        params: camunda_orchestration_api_client::apis::variable_api::GetVariableHistoryItemParams,
+    ) -> Result<models::VariableHistoryItemResult> {
+        self.guarded(|| {
+            let params = params.clone();
+            async move {
+                let cfg = self.configuration().await?;
+                Ok(camunda_orchestration_api_client::apis::variable_api::get_variable_history_item(&cfg, params).await?)
+            }
+        })
+        .await
+    }
+
     /// Search variable history (`POST /variables/history/search`).
     pub async fn search_variable_history(
         &self,

@@ -5,6 +5,7 @@ All URIs are relative to *http://localhost:8080/v2*
 Method | HTTP request | Description
 ------------- | ------------- | -------------
 [**get_variable**](VariableApi.md#get_variable) | **GET** /variables/{variableKey} | Get variable
+[**get_variable_history_item**](VariableApi.md#get_variable_history_item) | **GET** /variables/history/{variableHistoryItemKey} | Get variable history item
 [**search_variable_history**](VariableApi.md#search_variable_history) | **POST** /variables/history/search | Search variable history
 [**search_variables**](VariableApi.md#search_variables) | **POST** /variables/search | Search variables
 
@@ -27,6 +28,36 @@ Name | Type | Description  | Required | Notes
 ### Return type
 
 [**models::VariableResult**](VariableResult.md)
+
+### Authorization
+
+[basicAuth](../README.md#basicAuth), [bearerAuth](../README.md#bearerAuth)
+
+### HTTP request headers
+
+- **Content-Type**: Not defined
+- **Accept**: application/json, application/problem+json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+
+## get_variable_history_item
+
+> models::VariableHistoryItemResult get_variable_history_item(variable_history_item_key)
+Get variable history item
+
+Get a variable history item by its key.  A variable history item records one change of a variable. Unlike the variable history search, this endpoint returns the full value of the variable after the change and doesn't truncate it.
+
+### Parameters
+
+
+Name | Type | Description  | Required | Notes
+------------- | ------------- | ------------- | ------------- | -------------
+**variable_history_item_key** | **VariableHistoryItemKey** | The key of the variable history item. | [required] |
+
+### Return type
+
+[**models::VariableHistoryItemResult**](VariableHistoryItemResult.md)
 
 ### Authorization
 
