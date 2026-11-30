@@ -31,8 +31,9 @@ use camunda_orchestration_api_client::models;
 
 use super::client::CamundaClient;
 use super::clock::Clock;
-use super::config::WorkerDefaults;
+use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
 use super::errors::{CamundaError, Result};
+use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
 
 /// Upper bound on how many credits the REST poller materializes — and jobs it asks
 /// for — in a single `activate_jobs` request. `max_jobs_to_activate` is a positive
@@ -145,6 +146,14 @@ pub struct JobWorkerConfig {
     /// failures. `None` (the default) retries until the worker is stopped. Set it to
     /// fail fast instead of riding out an outage.
     pub max_consecutive_poll_failures: Option<u32>,
+    /// Per-worker override of
+    /// [`JobCommandRetryConfig::unfenced_fail_and_error`](super::config::JobCommandRetryConfig::unfenced_fail_and_error).
+    /// `None` (default) uses the client's setting.
+    pub unfenced_fail_and_error: Option<UnfencedFailAndError>,
+    /// Per-worker override of
+    /// [`JobCommandRetryConfig::lease_margin_ms`](super::config::JobCommandRetryConfig::lease_margin_ms).
+    /// `None` (default) uses the client's setting.
+    pub lease_margin_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for JobWorkerConfig {
@@ -168,6 +177,8 @@ impl std::fmt::Debug for JobWorkerConfig {
                 "max_consecutive_poll_failures",
                 &self.max_consecutive_poll_failures,
             )
+            .field("unfenced_fail_and_error", &self.unfenced_fail_and_error)
+            .field("lease_margin_ms", &self.lease_margin_ms)
             .field("on_ready", &self.on_ready.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -190,6 +201,8 @@ impl JobWorkerConfig {
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
             max_consecutive_poll_failures: None,
+            unfenced_fail_and_error: None,
+            lease_margin_ms: None,
         }
     }
 
@@ -210,6 +223,8 @@ impl JobWorkerConfig {
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
             max_consecutive_poll_failures: None,
+            unfenced_fail_and_error: None,
+            lease_margin_ms: None,
         }
     }
 
@@ -279,6 +294,34 @@ impl JobWorkerConfig {
     pub fn max_consecutive_poll_failures(mut self, n: u32) -> Self {
         self.max_consecutive_poll_failures = Some(n.max(1));
         self
+    }
+
+    /// Retry an unfenced `failJob` / `throwError` after an unknown outcome for this worker
+    /// (overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED`). See the job-command
+    /// retry rule in the README.
+    pub fn unfenced_fail_and_error(mut self, mode: UnfencedFailAndError) -> Self {
+        self.unfenced_fail_and_error = Some(mode);
+        self
+    }
+
+    /// Set the lease margin (milliseconds) for `within-lease` retries for this worker
+    /// (overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`).
+    pub fn lease_margin_ms(mut self, ms: u64) -> Self {
+        self.lease_margin_ms = Some(ms);
+        self
+    }
+
+    /// This worker's job-command retry setting: its own options over the client's.
+    pub(crate) fn effective_job_command_retry(
+        &self,
+        client: JobCommandRetryConfig,
+    ) -> JobCommandRetryConfig {
+        JobCommandRetryConfig {
+            unfenced_fail_and_error: self
+                .unfenced_fail_and_error
+                .unwrap_or(client.unfenced_fail_and_error),
+            lease_margin_ms: self.lease_margin_ms.unwrap_or(client.lease_margin_ms),
+        }
     }
 
     /// Register a callback fired once when this worker becomes ready to receive jobs
@@ -775,6 +818,9 @@ impl JobWorker {
                 let job = self.wrap_job(activated);
                 let client = self.client.clone();
                 let handler = handler.clone();
+                let job_command_retry = self
+                    .config
+                    .effective_job_command_retry(self.client.job_command_retry());
                 tasks.spawn(async move {
                     // Hold the credit for the whole job lifetime; releasing it on drop
                     // frees the slot back to the poller.
@@ -783,11 +829,18 @@ impl JobWorker {
                     // Capture the lease token before the handler consumes the job, so the
                     // fenced command can present it back and be accepted for a leased job.
                     let lease_token = job.lease_token().map(str::to_owned);
+                    let deadline_ms = job.inner.deadline;
                     let action = handler(job).await;
-                    if let Err(e) =
-                        apply_action(&client, &key, lease_token.as_deref(), action).await
-                    {
-                        log_job_command_failure(&key, &e);
+                    // A job-command error is only logged: it never turns into a failJob.
+                    let ctx = CommandContext {
+                        lease_token: lease_token.as_deref(),
+                        deadline_ms: Some(deadline_ms),
+                        retry: job_command_retry,
+                    };
+                    match apply_action(&client, &key, ctx, action).await {
+                        JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
+                        // Already logged once by the retry loop.
+                        JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
                     }
                 });
             }
@@ -993,17 +1046,39 @@ fn log_job_command_failure(job_key: &str, err: &CamundaError) {
     }
 }
 
+/// What the worker knows about a job when it sends the handler's command.
+#[derive(Debug, Clone, Copy)]
+struct CommandContext<'a> {
+    lease_token: Option<&'a str>,
+    deadline_ms: Option<i64>,
+    retry: JobCommandRetryConfig,
+}
+
+impl CommandContext<'_> {
+    fn policy(&self, kind: JobCommandKind) -> JobCommandPolicy {
+        JobCommandPolicy {
+            kind,
+            fenced: self.lease_token.is_some(),
+            retry: self.retry,
+            deadline_ms: self.deadline_ms,
+        }
+    }
+}
+
 async fn apply_action(
     client: &CamundaClient,
     job_key: &str,
-    lease_token: Option<&str>,
+    ctx: CommandContext<'_>,
     action: JobAction,
-) -> Result<()> {
+) -> JobCommandOutcome {
+    let lease_token = ctx.lease_token;
     match action {
-        JobAction::Leave => Ok(()),
+        JobAction::Leave => JobCommandOutcome::Done,
         JobAction::Complete { variables } => {
             let request = build_completion_request(variables, lease_token);
-            client.complete_job(job_key, request).await
+            client
+                .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete))
+                .await
         }
         JobAction::Fail {
             error_message,
@@ -1018,7 +1093,9 @@ async fn apply_action(
                 variables,
                 lease_token,
             );
-            client.fail_job(job_key, Some(request)).await
+            client
+                .fail_job_with(job_key, Some(request), ctx.policy(JobCommandKind::Fail))
+                .await
         }
         JobAction::Error {
             error_code,
@@ -1026,7 +1103,9 @@ async fn apply_action(
             variables,
         } => {
             let request = build_error_request(error_code, error_message, variables, lease_token);
-            client.throw_job_error(job_key, request).await
+            client
+                .throw_job_error_with(job_key, request, ctx.policy(JobCommandKind::ThrowError))
+                .await
         }
     }
 }
@@ -1176,11 +1255,22 @@ mod tests {
         }
     }
 
-    /// Serve REST requests on a local port, answering every request with `status` (an empty
-    /// body for 204, a problem detail otherwise) and reporting its request line and body.
-    /// Retries use a 1 ms backoff.
+    /// Serve REST requests on a local port, answering every request with `status` and
+    /// reporting its request line and body.
     async fn recording_rest_server_with_status(
         status: u16,
+    ) -> (
+        CamundaClient,
+        tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    ) {
+        recording_rest_server_with_statuses(vec![status]).await
+    }
+
+    /// As [`recording_rest_server`], but answering the n-th request with `statuses[n]` (the
+    /// last one repeating; an empty body for 204, a problem detail otherwise). Retries use a
+    /// 1 ms backoff.
+    async fn recording_rest_server_with_statuses(
+        statuses: Vec<u16>,
     ) -> (
         CamundaClient,
         tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
@@ -1189,9 +1279,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let tx = tx.clone();
+                let statuses = statuses.clone();
+                let served = served.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 1024];
@@ -1224,6 +1317,8 @@ mod tests {
                     let request_line = head.lines().next().unwrap_or_default().to_string();
                     let body = serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
                     let _ = tx.send((request_line, body));
+                    let n = served.fetch_add(1, Ordering::SeqCst);
+                    let status = statuses[n.min(statuses.len() - 1)];
                     let response = if status == 204 {
                         "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
                     } else {
@@ -1252,6 +1347,23 @@ mod tests {
         (client, rx)
     }
 
+    /// [`apply_action`] with the client's job-command retry setting and no known deadline.
+    async fn apply_action(
+        client: &CamundaClient,
+        job_key: &str,
+        lease_token: Option<&str>,
+        action: JobAction,
+    ) -> Result<()> {
+        let ctx = CommandContext {
+            lease_token,
+            deadline_ms: None,
+            retry: client.job_command_retry(),
+        };
+        super::apply_action(client, job_key, ctx, action)
+            .await
+            .into_result()
+    }
+
     /// Drain every request line the recording server has reported so far.
     fn drain_lines(rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) -> Vec<String> {
         let mut lines = Vec::new();
@@ -1261,11 +1373,11 @@ mod tests {
         lines
     }
 
-    /// Issue #218: a 504 on a completion means the outcome is unknown (the command may
-    /// have been applied), so it is sent exactly once and the worker sends no `failJob`.
+    /// Issue #218: a 502 or 500 on a completion is not a not-applied or unknown outcome
+    /// under the retry rule, so it is sent exactly once and no `failJob` follows.
     #[tokio::test]
-    async fn a_gateway_timeout_on_completion_is_sent_once_and_not_failed() {
-        for status in [504, 502, 500] {
+    async fn a_server_error_on_completion_is_sent_once_and_not_failed() {
+        for status in [502, 500] {
             let (client, mut rest) = recording_rest_server_with_status(status).await;
             let err = apply_action(&client, "7", None, JobAction::complete())
                 .await
@@ -1276,6 +1388,112 @@ mod tests {
             assert!(lines[0].contains("/jobs/7/completion"), "{lines:?}");
             assert!(!lines.iter().any(|l| l.contains("/failure")), "{lines:?}");
         }
+    }
+
+    /// Issue #221: a completion with an unknown outcome (504) is retried, with and without
+    /// a lease token, and a 404 on the retry counts as done.
+    #[tokio::test]
+    async fn an_unknown_completion_is_retried_and_a_404_on_retry_is_done() {
+        for token in [None, Some("tok")] {
+            for second in [204, 404] {
+                let (client, mut rest) =
+                    recording_rest_server_with_statuses(vec![504, second]).await;
+                apply_action(&client, "7", token, JobAction::complete())
+                    .await
+                    .expect("the retry settles the completion");
+                let lines = drain_lines(&mut rest);
+                assert_eq!(lines.len(), 2, "{token:?}/{second}: {lines:?}");
+                assert!(
+                    lines.iter().all(|l| l.contains("/jobs/7/completion")),
+                    "{lines:?}"
+                );
+            }
+        }
+    }
+
+    /// Issue #221: a 409 on a retry of a leased command means the job was re-activated:
+    /// done, not an error.
+    #[tokio::test]
+    async fn a_409_on_a_retry_of_a_leased_fail_is_done() {
+        let (client, mut rest) = recording_rest_server_with_statuses(vec![504, 409]).await;
+        apply_action(&client, "7", Some("tok"), JobAction::fail("boom"))
+            .await
+            .expect("superseded counts as done");
+        let lines = drain_lines(&mut rest);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains("/jobs/7/failure")),
+            "{lines:?}"
+        );
+    }
+
+    /// Issue #221: an unfenced fail with an unknown outcome is not retried under `off`.
+    #[tokio::test]
+    async fn an_unfenced_fail_with_an_unknown_outcome_is_not_retried_when_off() {
+        let (client, mut rest) = recording_rest_server_with_statuses(vec![504, 204]).await;
+        apply_action(&client, "7", None, JobAction::fail("boom"))
+            .await
+            .expect_err("not retried");
+        assert_eq!(drain_lines(&mut rest).len(), 1);
+    }
+
+    /// Issue #221: a handler's own failure still becomes a `failJob`.
+    #[tokio::test]
+    async fn a_handler_failure_still_fails_the_job() {
+        let (client, mut rest) = recording_rest_server_with_status(204).await;
+        apply_action(&client, "7", None, JobAction::fail("handler said no"))
+            .await
+            .unwrap();
+        let (line, body) = rest.try_recv().expect("the job was failed");
+        assert!(line.contains("/jobs/7/failure"), "{line}");
+        assert_eq!(body["errorMessage"], "handler said no");
+    }
+
+    /// Issue #221: per-worker option, then client config, then environment, then `off`.
+    #[test]
+    fn job_command_retry_precedence() {
+        use super::super::client::CamundaOptions;
+        use super::super::config::JobCommandRetryConfig;
+        let build = |opts: CamundaOptions| {
+            CamundaClient::new(
+                opts.with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                    .with("CAMUNDA_FALCON", "false"),
+            )
+            .unwrap()
+            .job_command_retry()
+        };
+        // Default (no override, environment pinned via an empty override map elsewhere).
+        let env = build(
+            CamundaOptions::new()
+                .with("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "within-lease")
+                .with("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS", "500"),
+        );
+        assert_eq!(
+            env.unfenced_fail_and_error,
+            UnfencedFailAndError::WithinLease
+        );
+        assert_eq!(env.lease_margin_ms, 500);
+        // Explicit client config beats the environment.
+        let explicit = build(
+            CamundaOptions::new()
+                .with("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "within-lease")
+                .with_job_command_retry(JobCommandRetryConfig::default()),
+        );
+        assert_eq!(explicit, JobCommandRetryConfig::default());
+        // The worker option beats the client.
+        let worker = JobWorkerConfig::new("t")
+            .unfenced_fail_and_error(UnfencedFailAndError::Off)
+            .effective_job_command_retry(env);
+        assert_eq!(worker.unfenced_fail_and_error, UnfencedFailAndError::Off);
+        assert_eq!(
+            worker.lease_margin_ms, 500,
+            "unset worker fields inherit the client"
+        );
+        let worker = JobWorkerConfig::new("t")
+            .lease_margin_ms(10)
+            .effective_job_command_retry(JobCommandRetryConfig::default());
+        assert_eq!(worker.lease_margin_ms, 10);
+        assert_eq!(worker.unfenced_fail_and_error, UnfencedFailAndError::Off);
     }
 
     /// Issue #218: 429 and 503 mean the command was not applied, so it is retried.
@@ -2090,6 +2308,41 @@ mod tests {
             assert!(result.is_ok(), "timed out waiting for {what}");
         }
 
+        /// Capture `WARN` and above emitted on this thread into a buffer, until the guard drops.
+        ///
+        /// Callsites cache whether any dispatcher wants them, and that cache is global: a
+        /// parallel test can register a callsite while no dispatcher wants it and leave it
+        /// cached as "never", dropping events the scoped subscriber should see. A global
+        /// default that is itself interested in `WARN` (and discards the output) keeps every
+        /// `WARN` callsite enabled whatever the other tests do.
+        fn capture_warnings() -> (
+            Arc<std::sync::Mutex<Vec<u8>>>,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            static GLOBAL: std::sync::Once = std::sync::Once::new();
+            GLOBAL.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::WARN)
+                        .with_writer(std::io::sink)
+                        .finish(),
+                );
+            });
+            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_writer({
+                        let logs = logs.clone();
+                        move || LogSink(logs.clone())
+                    })
+                    .finish(),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            (logs, guard)
+        }
+
         /// A `tracing` writer that appends to a shared buffer.
         struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -2145,17 +2398,7 @@ mod tests {
             // Capture warnings so the panic *reporting* is asserted as well as the survival.
             // The default subscriber is per-thread and `#[tokio::test]` runs the worker and
             // its handler tasks on this thread, so the guard sees them all.
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
+            let (logs, _log_guard) = capture_warnings();
 
             let panicked = Arc::new(AtomicUsize::new(0));
             let completed = Arc::new(AtomicUsize::new(0));
@@ -2295,9 +2538,10 @@ mod tests {
             .await;
         }
 
-        /// Issue #218: a 504 on a completion is an unknown outcome. The worker sends the
-        /// completion exactly once, never follows it with a `failJob`, logs the
-        /// unknown-outcome warning, and releases the slot so later jobs are still served.
+        /// Issues #218 / #221: a 504 on a completion is an unknown outcome. The worker
+        /// retries the completion up to the attempt limit, never follows it with a
+        /// `failJob`, logs one warning per job when the retries run out, and releases the
+        /// slot so later jobs are still served.
         #[tokio::test]
         async fn an_unknown_completion_outcome_releases_the_slot_without_failing_the_job() {
             let stub = JobStub::start(StubBehaviour {
@@ -2310,25 +2554,26 @@ mod tests {
             .await;
             let client = stub.client();
 
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
+            let (logs, _log_guard) = capture_warnings();
 
             // One slot: serving job 3 requires the slots of jobs 1 and 2 to be released.
             let worker =
                 client.create_job_worker(JobWorkerConfig::new("test-type").max_jobs_to_activate(1));
             let handle = worker.spawn(|_job| async { JobAction::complete() });
 
-            wait_for(client.clock(), "three completions through one slot", || {
-                stub.completions() >= 3
+            let attempts = client.config().retry.max_attempts as usize;
+            wait_for(
+                client.clock(),
+                "three jobs' completions through one slot",
+                || stub.completions() >= 3 * attempts,
+            )
+            .await;
+            // The stub counts a completion when the request arrives, but the exhaustion
+            // warning is logged only after that last response is processed. Stopping the
+            // worker before then can drop job 3's warning, so wait for it.
+            wait_for(client.clock(), "job 3's exhaustion warning", || {
+                String::from_utf8_lossy(&logs.lock().unwrap())
+                    .contains("job 3: completeJob outcome unknown after")
             })
             .await;
             handle.stop();
@@ -2342,8 +2587,8 @@ mod tests {
                         .iter()
                         .filter(|l| l.contains(&completion))
                         .count(),
-                    1,
-                    "job {key} must be completed exactly once: {follow_ups:?}"
+                    attempts,
+                    "job {key} must be completed once per attempt: {follow_ups:?}"
                 );
             }
             assert!(
@@ -2351,10 +2596,15 @@ mod tests {
                 "no failure or error may follow an unknown outcome: {follow_ups:?}"
             );
             let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
-            assert!(
-                captured.contains("outcome unknown"),
-                "the unknown outcome must be reported; captured log:\n{captured}"
-            );
+            for key in 1..=3 {
+                assert_eq!(
+                    captured
+                        .matches(&format!("job {key}: completeJob outcome unknown after"))
+                        .count(),
+                    1,
+                    "one warning per exhausted job; captured log:\n{captured}"
+                );
+            }
         }
 
         /// Issue #200: a poll failure must not end the worker. It backs off and keeps

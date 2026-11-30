@@ -232,9 +232,8 @@ impl LogLevel {
 ///
 /// Initiating operations that fail with a retryable signal (HTTP 429/502/503/504, or a
 /// network error) are retried with exponential backoff and full jitter. Job commands
-/// (complete / fail / throw error) use the same backoff but retry only 429/503 and
-/// connection failures before sending, since a retry after an unknown outcome could hit a
-/// 404 for a job that was actually completed.
+/// (complete / fail / throw error) use the same backoff and attempt limit under the
+/// job-command retry rule (see [`JobCommandRetryConfig`]).
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
     /// Maximum number of attempts (1 disables retries).
@@ -251,6 +250,97 @@ impl Default for RetryConfig {
             max_attempts: 4,
             base_delay_ms: 100,
             max_delay_ms: 5_000,
+        }
+    }
+}
+
+/// Whether a `failJob` / `throwError` **without a lease token** is retried after an
+/// unknown outcome (504, a timeout, or a connection reset after sending).
+///
+/// A command with a lease token is fenced: a retry that lands after the job was
+/// re-activated is rejected, so it is always retried. An unfenced fail or throw-error is
+/// not: once the job's lease has expired, another worker may hold the job, and a late
+/// retry would fail or error-throw *that* worker's activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnfencedFailAndError {
+    /// Never retry an unfenced fail / throw-error after an unknown outcome (default).
+    #[default]
+    Off,
+    /// Retry it, but only while this worker can still hold the job: retries stop at the
+    /// job's deadline minus [`JobCommandRetryConfig::lease_margin_ms`].
+    WithinLease,
+}
+
+impl std::str::FromStr for UnfencedFailAndError {
+    type Err = CamundaError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(UnfencedFailAndError::Off),
+            "within-lease" => Ok(UnfencedFailAndError::WithinLease),
+            other => Err(CamundaError::config(format!(
+                "CAMUNDA_JOB_COMMAND_RETRY_UNFENCED must be 'off' or 'within-lease', got {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Default for [`JobCommandRetryConfig::lease_margin_ms`].
+pub const DEFAULT_LEASE_MARGIN_MS: u64 = 2_000;
+
+/// The job-command retry rule's one trade-off switch (`CAMUNDA_JOB_COMMAND_RETRY_*`).
+///
+/// Set it on the client with [`CamundaOptions::with_job_command_retry`](crate::CamundaOptions::with_job_command_retry)
+/// or the environment, or per worker on [`JobWorkerConfig`](crate::JobWorkerConfig).
+/// Precedence: per-worker option, explicit client config, environment, default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCommandRetryConfig {
+    /// `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (`off` | `within-lease`, default `off`).
+    pub unfenced_fail_and_error: UnfencedFailAndError,
+    /// `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` (default 2000): with `within-lease`,
+    /// retries stop this long before the job's deadline.
+    pub lease_margin_ms: u64,
+}
+
+impl JobCommandRetryConfig {
+    /// Resolve the rule from environment variables, with `overrides` taking precedence.
+    ///
+    /// It is resolved apart from [`CamundaConfig`] so that adding it kept that struct's
+    /// public shape unchanged on this release line; read the client's value with
+    /// [`CamundaClient::job_command_retry`](crate::CamundaClient::job_command_retry).
+    pub fn from_env_with_overrides(overrides: &HashMap<String, String>) -> Result<Self> {
+        Self::resolve(&env_lookup, overrides)
+    }
+
+    pub(crate) fn resolve(
+        env: &dyn Fn(&str) -> Option<String>,
+        overrides: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let get = |key: &str| -> Option<String> {
+            overrides
+                .get(key)
+                .cloned()
+                .or_else(|| env(key))
+                .filter(|v| !v.is_empty())
+        };
+        Ok(JobCommandRetryConfig {
+            unfenced_fail_and_error: match get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED") {
+                Some(s) => s.parse::<UnfencedFailAndError>()?,
+                None => UnfencedFailAndError::Off,
+            },
+            lease_margin_ms: parse_u64(
+                &get,
+                "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS",
+                DEFAULT_LEASE_MARGIN_MS,
+            )?,
+        })
+    }
+}
+
+impl Default for JobCommandRetryConfig {
+    fn default() -> Self {
+        JobCommandRetryConfig {
+            unfenced_fail_and_error: UnfencedFailAndError::Off,
+            lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
         }
     }
 }
