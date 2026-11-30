@@ -173,6 +173,7 @@ where
         let cutoff = SendCutoff {
             stop_ms: if lease_bound { stop_at_ms } else { None },
         };
+        let mut forced_unknown = false;
         let err = match op(cutoff).await {
             Ok(Attempt::Sent) => return JobCommandOutcome::Done,
             Ok(Attempt::PastCutoff) => {
@@ -186,6 +187,10 @@ where
                      the job will time out and be re-activated"
                 );
                 return JobCommandOutcome::Exhausted(err);
+            }
+            Ok(Attempt::Unknown(err)) => {
+                forced_unknown = true;
+                err
             }
             Err(err) => err,
         };
@@ -212,9 +217,9 @@ where
                 }
             }
         }
-        let unknown = is_unknown_for_retry(&err);
+        let unknown = forced_unknown || is_unknown_for_retry(&err);
         lease_bound |= unknown && unknown_retry_bounded;
-        let retryable = is_job_command_retryable(&err)
+        let retryable = (!forced_unknown && is_job_command_retryable(&err))
             || (unknown && (!unknown_retry_bounded || (within_lease && stop_at_ms.is_some())));
         if !retryable {
             return JobCommandOutcome::Failed(err);
@@ -276,12 +281,15 @@ impl SendCutoff {
 }
 
 /// What a job-command attempt did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Attempt {
     /// The command was sent and applied.
     Sent,
     /// The cut-off passed before sending; nothing was sent.
     PastCutoff,
+    /// The command failed with an error whose outcome is unknown whatever its type: e.g. a
+    /// connect failure after a redirect (the original request was sent and answered).
+    Unknown(CamundaError),
 }
 
 /// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.

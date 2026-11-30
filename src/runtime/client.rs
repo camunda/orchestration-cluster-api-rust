@@ -109,6 +109,10 @@ pub struct CamundaClient {
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
     ledger: super::command_ledger::CommandLedger,
+    /// Whether `http` reports followed redirects (the SDK built it with
+    /// [`observed_redirect_policy`]). A caller-supplied client may follow redirects
+    /// unobserved, so its connect failures are never known to be pre-dispatch.
+    observes_redirects: bool,
 }
 
 impl CamundaClient {
@@ -137,11 +141,15 @@ impl CamundaClient {
         if let Some(retry) = options.job_command_retry {
             config.job_command_retry = retry;
         }
+        let observes_redirects = options.http_client.is_none();
         let http = match options.http_client {
             Some(client) => client,
-            None => tls::apply_tls(reqwest::Client::builder(), &config.tls)?
-                .build()
-                .map_err(CamundaError::Network)?,
+            None => tls::apply_tls(
+                reqwest::Client::builder().redirect(observed_redirect_policy()),
+                &config.tls,
+            )?
+            .build()
+            .map_err(CamundaError::Network)?,
         };
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
@@ -163,6 +171,7 @@ impl CamundaClient {
             clock,
             random: options.random.unwrap_or_else(random::live_random),
             ledger: Default::default(),
+            observes_redirects,
         })
     }
 
@@ -919,15 +928,20 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobCompletionRequest>,
     ) -> Result<()> {
-        let fenced = request
+        let lease = request
             .as_ref()
-            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+            .and_then(|r| r.job_lease_token.clone().flatten())
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::Complete);
+        let pending = self.ledger.pending(
+            job_key,
+            lease,
+            super::command_ledger::TerminalCommand::Complete,
+        );
         self.complete_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -948,6 +962,9 @@ impl CamundaClient {
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
                 }
+                // Build the request first: a build failure never left the client, so it
+                // is returned before anything is recorded.
+                preflight_job_command(&cfg, job_key, "completion", request.as_ref())?;
                 if let Some(pending) = pending {
                     pending.record();
                 }
@@ -955,12 +972,12 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_completion_request: request,
                 };
-                let result = job_api::complete_job(&cfg, params)
-                    .await
-                    .map_err(CamundaError::from);
-                settle_pending(pending, &result);
-                result?;
-                Ok(retry::Attempt::Sent)
+                let (result, redirected) =
+                    observe_redirects(job_api::complete_job(&cfg, params)).await;
+                let result = result.map_err(CamundaError::from);
+                let pre_dispatch_known = self.observes_redirects && !redirected;
+                settle_pending(pending, &result, pre_dispatch_known);
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -976,15 +993,18 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobFailRequest>,
     ) -> Result<()> {
-        let fenced = request
+        let lease = request
             .as_ref()
-            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+            .and_then(|r| r.job_lease_token.clone().flatten())
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::Fail);
+        let pending =
+            self.ledger
+                .pending(job_key, lease, super::command_ledger::TerminalCommand::Fail);
         self.fail_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -1005,6 +1025,9 @@ impl CamundaClient {
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
                 }
+                // Build the request first: a build failure never left the client, so it
+                // is returned before anything is recorded.
+                preflight_job_command(&cfg, job_key, "failure", request.as_ref())?;
                 if let Some(pending) = pending {
                     pending.record();
                 }
@@ -1012,12 +1035,11 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_fail_request: request,
                 };
-                let result = job_api::fail_job(&cfg, params)
-                    .await
-                    .map_err(CamundaError::from);
-                settle_pending(pending, &result);
-                result?;
-                Ok(retry::Attempt::Sent)
+                let (result, redirected) = observe_redirects(job_api::fail_job(&cfg, params)).await;
+                let result = result.map_err(CamundaError::from);
+                let pre_dispatch_known = self.observes_redirects && !redirected;
+                settle_pending(pending, &result, pre_dispatch_known);
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -1032,13 +1054,21 @@ impl CamundaClient {
         job_key: &str,
         request: models::JobErrorRequest,
     ) -> Result<()> {
-        let fenced = matches!(request.job_lease_token, Some(Some(_)));
+        let lease = request
+            .job_lease_token
+            .clone()
+            .flatten()
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::ThrowError);
+        let pending = self.ledger.pending(
+            job_key,
+            lease,
+            super::command_ledger::TerminalCommand::ThrowError,
+        );
         self.throw_job_error_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -1059,6 +1089,9 @@ impl CamundaClient {
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
                 }
+                // Build the request first: a build failure never left the client, so it
+                // is returned before anything is recorded.
+                preflight_job_command(&cfg, job_key, "error", Some(&request))?;
                 if let Some(pending) = pending {
                     pending.record();
                 }
@@ -1066,12 +1099,12 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_error_request: request,
                 };
-                let result = job_api::throw_job_error(&cfg, params)
-                    .await
-                    .map_err(CamundaError::from);
-                settle_pending(pending, &result);
-                result?;
-                Ok(retry::Attempt::Sent)
+                let (result, redirected) =
+                    observe_redirects(job_api::throw_job_error(&cfg, params)).await;
+                let result = result.map_err(CamundaError::from);
+                let pre_dispatch_known = self.observes_redirects && !redirected;
+                settle_pending(pending, &result, pre_dispatch_known);
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -1246,18 +1279,103 @@ impl super::clock::ClockController for CamundaClient {
     }
 }
 
-/// Keep or revert a handler command's ledger marks after an attempt: only a connect
-/// failure (the request never left the client) reverts them. Every HTTP response,
-/// including a retryable 429/503, means the command was sent, so the marks stay.
+tokio::task_local! {
+    /// Set when the SDK-built client follows a redirect for the request running in this task.
+    static REDIRECTED: std::cell::Cell<bool>;
+}
+
+/// reqwest's default redirect policy (at most 10 hops), which also reports each followed
+/// redirect to the running [`observe_redirects`] scope.
+fn observed_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let _ = REDIRECTED.try_with(|r| r.set(true));
+        if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// Run `fut` (one request), returning its output and whether a redirect was followed.
+async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) {
+    REDIRECTED
+        .scope(std::cell::Cell::new(false), async {
+            let out = fut.await;
+            (out, REDIRECTED.with(|r| r.get()))
+        })
+        .await
+}
+
+/// Build a terminal job command's request exactly as the generated operation does (same
+/// URL, headers and body). The generated operation builds the request before dispatch, so
+/// a failure here (e.g. an invalid auth header) never left the client; it is returned
+/// before the command is recorded, so it never suppresses the worker's own command.
+fn preflight_job_command<B: serde::Serialize>(
+    cfg: &camunda_orchestration_api_client::apis::configuration::Configuration,
+    job_key: &str,
+    segment: &str,
+    body: Option<&B>,
+) -> Result<()> {
+    let uri = format!(
+        "{}/jobs/{}/{segment}",
+        cfg.base_path,
+        camunda_orchestration_api_client::apis::urlencode(job_key)
+    );
+    let mut req = cfg.client.request(reqwest::Method::POST, &uri);
+    if let Some(ref user_agent) = cfg.user_agent {
+        req = req.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref auth) = cfg.basic_auth {
+        req = req.basic_auth(auth.0.to_owned(), auth.1.to_owned());
+    }
+    if let Some(ref token) = cfg.bearer_access_token {
+        req = req.bearer_auth(token.to_owned());
+    }
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    req.build().map_err(CamundaError::Network)?;
+    Ok(())
+}
+
+/// Map a terminal attempt's result for the retry loop. A connect failure that is not known
+/// to be pre-dispatch (a redirect was followed, or the client cannot report redirects) has
+/// an unknown outcome: the original request was sent, so it must not be retried as safe.
+fn finish_attempt(
+    result: std::result::Result<(), CamundaError>,
+    pre_dispatch_known: bool,
+) -> Result<retry::Attempt> {
+    match result {
+        Ok(()) => Ok(retry::Attempt::Sent),
+        Err(CamundaError::Network(e)) if e.is_connect() && !pre_dispatch_known => {
+            Ok(retry::Attempt::Unknown(CamundaError::Network(e)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Settle a handler command's ledger entry after an attempt. A connect failure is
+/// not-sent (the request never left the client, so it never suppresses the worker's own
+/// command) only when `pre_dispatch_known`: no redirect was followed, on a client that
+/// reports redirects. After a redirect the original request was sent and answered, so it
+/// counts as sent. Every HTTP response, including a retryable 429/503, means it was sent;
+/// an unknown outcome (504, a post-send network error) counts as sent too.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
+    pre_dispatch_known: bool,
 ) {
+    use super::command_ledger::DispatchState;
     let Some(pending) = pending else { return };
-    match result {
-        Err(CamundaError::Network(e)) if e.is_connect() => pending.discard(),
-        _ => pending.confirm(),
-    }
+    pending.settle(match result {
+        Err(CamundaError::Network(e)) if e.is_connect() && pre_dispatch_known => {
+            DispatchState::NotSent
+        }
+        Err(e) if retry::is_unknown_outcome(e) => DispatchState::Unknown,
+        Ok(()) | Err(CamundaError::Api { .. }) => DispatchState::Sent,
+        Err(_) => DispatchState::Unknown,
+    });
 }
 
 #[cfg(test)]
@@ -1269,18 +1387,59 @@ mod tests {
         use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
         for status in [429u16, 503] {
             let ledger = CommandLedger::default();
-            let act = ledger.register("1");
-            let pending = ledger.pending("1", TerminalCommand::Complete);
+            let act = ledger.register("1", None);
+            let pending = ledger.pending("1", None, TerminalCommand::Complete);
             pending.record();
             let err = super::CamundaError::Api { status, body: None };
-            super::settle_pending(Some(&pending), &Err(err));
+            super::settle_pending(Some(&pending), &Err(err), true);
             pending.record();
-            pending.discard();
+            pending.settle(crate::runtime::command_ledger::DispatchState::NotSent);
             assert_eq!(
                 act.terminal_command_sent(),
                 Some(TerminalCommand::Complete),
                 "status {status}"
             );
+        }
+    }
+
+    /// Issue #232: a request that cannot be built (an invalid auth header) fails before
+    /// dispatch, in the preflight, so it is returned before the command is recorded.
+    #[test]
+    fn a_request_build_failure_is_caught_before_dispatch() {
+        use camunda_orchestration_api_client::apis::configuration::Configuration;
+        let ok = Configuration {
+            base_path: "http://localhost:8080/v2".into(),
+            ..Default::default()
+        };
+        assert!(super::preflight_job_command::<()>(&ok, "1", "completion", None).is_ok());
+        let bad = Configuration {
+            bearer_access_token: Some("bad\ntoken".into()),
+            ..ok
+        };
+        assert!(super::preflight_job_command::<()>(&bad, "1", "completion", None).is_err());
+    }
+
+    /// Issue #232: a connect failure is not-sent only when it is known to be pre-dispatch
+    /// (no redirect followed, on a client that reports redirects).
+    #[tokio::test]
+    async fn a_connect_failure_is_not_sent_only_when_known_pre_dispatch() {
+        use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x", dead.local_addr().unwrap());
+        drop(dead);
+        for (known, expected) in [(true, None), (false, Some(TerminalCommand::Complete))] {
+            let ledger = CommandLedger::default();
+            let act = ledger.register("1", None);
+            let pending = ledger.pending("1", None, TerminalCommand::Complete);
+            pending.record();
+            let err = reqwest::Client::new().post(&url).send().await.unwrap_err();
+            assert!(err.is_connect());
+            super::settle_pending(
+                Some(&pending),
+                &Err(super::CamundaError::Network(err)),
+                known,
+            );
+            assert_eq!(act.terminal_command_sent(), expected);
         }
     }
 
