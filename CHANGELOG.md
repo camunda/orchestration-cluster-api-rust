@@ -1,3 +1,10 @@
+# [11.0.0-alpha.13](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.12...v11.0.0-alpha.13) (2026-11-30)
+
+
+### Features
+
+* add example coverage for getVariableHistoryItem ([#238](https://github.com/camunda/orchestration-cluster-api-rust/issues/238)) ([a155ae9](https://github.com/camunda/orchestration-cluster-api-rust/commit/a155ae966accb978ca8c79c4e2b5c1eebd7b045f))
+
 # [11.0.0-alpha.12](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.11...v11.0.0-alpha.12) (2026-11-30)
 
 
