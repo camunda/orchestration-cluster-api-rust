@@ -98,6 +98,7 @@ pub struct CamundaClient {
     falcon: FalconState,
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
+    ledger: super::command_ledger::CommandLedger,
 }
 
 impl CamundaClient {
@@ -134,7 +135,12 @@ impl CamundaClient {
             falcon: FalconState::default(),
             clock,
             random: options.random.unwrap_or_else(random::live_random),
+            ledger: Default::default(),
         })
+    }
+
+    pub(crate) fn command_ledger(&self) -> &super::command_ledger::CommandLedger {
+        &self.ledger
     }
 
     /// The resolved configuration.
@@ -823,15 +829,59 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobCompletionRequest>,
     ) -> Result<()> {
+<<<<<<< HEAD
         self.job_command(|| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+=======
+        let fenced = request
+            .as_ref()
+            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+        let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::Complete);
+        self.complete_job_with(job_key, request, policy, Some(&pending))
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn complete_job_with(
+        &self,
+        job_key: &str,
+        request: Option<models::JobCompletionRequest>,
+        policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, |cutoff| {
+            let request = request.clone();
+            async move {
+                let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
+                }
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
                 let params = job_api::CompleteJobParams {
                     job_key: job_key.to_string(),
                     job_completion_request: request,
                 };
+<<<<<<< HEAD
                 Ok(job_api::complete_job(&cfg, params).await?)
+=======
+                let result = job_api::complete_job(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
+                Ok(retry::Attempt::Sent)
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
             }
         })
         .await
@@ -843,15 +893,59 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobFailRequest>,
     ) -> Result<()> {
+<<<<<<< HEAD
         self.job_command(|| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+=======
+        let fenced = request
+            .as_ref()
+            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+        let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::Fail);
+        self.fail_job_with(job_key, request, policy, Some(&pending))
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn fail_job_with(
+        &self,
+        job_key: &str,
+        request: Option<models::JobFailRequest>,
+        policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, |cutoff| {
+            let request = request.clone();
+            async move {
+                let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
+                }
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
                 let params = job_api::FailJobParams {
                     job_key: job_key.to_string(),
                     job_fail_request: request,
                 };
+<<<<<<< HEAD
                 Ok(job_api::fail_job(&cfg, params).await?)
+=======
+                let result = job_api::fail_job(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
+                Ok(retry::Attempt::Sent)
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
             }
         })
         .await
@@ -863,15 +957,57 @@ impl CamundaClient {
         job_key: &str,
         request: models::JobErrorRequest,
     ) -> Result<()> {
+<<<<<<< HEAD
         self.job_command(|| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
+=======
+        let fenced = matches!(request.job_lease_token, Some(Some(_)));
+        let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::ThrowError);
+        self.throw_job_error_with(job_key, request, policy, Some(&pending))
+            .await
+            .into_result()
+    }
+
+    pub(crate) async fn throw_job_error_with(
+        &self,
+        job_key: &str,
+        request: models::JobErrorRequest,
+        policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
+    ) -> retry::JobCommandOutcome {
+        self.job_command(job_key, policy, |cutoff| {
+            let request = request.clone();
+            async move {
+                let cfg = self.configuration().await?;
+                // Authenticating may refresh a token: re-check the lease cut-off after it.
+                if cutoff.passed(self.clock.as_ref()) {
+                    return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
+                }
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
                 let params = job_api::ThrowJobErrorParams {
                     job_key: job_key.to_string(),
                     job_error_request: request,
                 };
+<<<<<<< HEAD
                 Ok(job_api::throw_job_error(&cfg, params).await?)
+=======
+                let result = job_api::throw_job_error(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
+                Ok(retry::Attempt::Sent)
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
             }
         })
         .await
@@ -1023,8 +1159,69 @@ impl super::clock::ClockController for CamundaClient {
     }
 }
 
+/// Keep or revert a handler command's ledger marks after an attempt: only a connect
+/// failure (the request never left the client) reverts them. Every HTTP response,
+/// including a retryable 429/503, means the command was sent, so the marks stay.
+fn settle_pending(
+    pending: Option<&super::command_ledger::PendingCommand>,
+    result: &std::result::Result<(), CamundaError>,
+) {
+    let Some(pending) = pending else { return };
+    match result {
+        Err(CamundaError::Network(e)) if e.is_connect() => pending.discard(),
+        _ => pending.confirm(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+<<<<<<< HEAD
+=======
+    /// A terminal command rejected with 429/503 was sent: its marks survive even when
+    /// retries are exhausted, so the worker skips its automatic command.
+    #[tokio::test]
+    async fn retryable_http_rejections_keep_ledger_marks() {
+        use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
+        for status in [429u16, 503] {
+            let ledger = CommandLedger::default();
+            let act = ledger.register("1");
+            let pending = ledger.pending("1", TerminalCommand::Complete);
+            pending.record();
+            let err = super::CamundaError::Api { status, body: None };
+            super::settle_pending(Some(&pending), &Err(err));
+            pending.record();
+            pending.discard();
+            assert_eq!(
+                act.terminal_command_sent(),
+                Some(TerminalCommand::Complete),
+                "status {status}"
+            );
+        }
+    }
+
+    /// Issue #221: explicit job-command retry settings replace lower-priority values before
+    /// parsing, so an invalid value they override cannot fail client construction.
+    #[test]
+    fn explicit_job_command_retry_overrides_invalid_lower_priority_values() {
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED", "bogus")
+                .with("CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS", "nan")
+                .with_job_command_retry(super::JobCommandRetryConfig {
+                    unfenced_fail_and_error: super::UnfencedFailAndError::WithinLease,
+                    lease_margin_ms: 500,
+                }),
+        )
+        .expect("explicit settings win");
+        let got = client.config().job_command_retry;
+        assert_eq!(
+            got.unfenced_fail_and_error,
+            super::UnfencedFailAndError::WithinLease
+        );
+        assert_eq!(got.lease_margin_ms, 500);
+    }
+
+>>>>>>> 55e657e (fix(worker): skip the automatic job command when the handler sent a terminal one (#231))
     #[test]
     fn falcon_only_serves_the_default_tenant() {
         let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
