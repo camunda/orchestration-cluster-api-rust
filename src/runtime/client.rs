@@ -108,6 +108,7 @@ pub struct CamundaClient {
     falcon: FalconState,
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
+    ledger: super::command_ledger::CommandLedger,
 }
 
 impl CamundaClient {
@@ -161,7 +162,12 @@ impl CamundaClient {
             falcon: FalconState::default(),
             clock,
             random: options.random.unwrap_or_else(random::live_random),
+            ledger: Default::default(),
         })
+    }
+
+    pub(crate) fn command_ledger(&self) -> &super::command_ledger::CommandLedger {
+        &self.ledger
     }
 
     /// The resolved configuration.
@@ -917,6 +923,9 @@ impl CamundaClient {
             .as_ref()
             .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
         let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
+        // Record before sending, so an unknown outcome also stops the worker's own command.
+        self.ledger
+            .record(job_key, super::command_ledger::TerminalCommand::Complete);
         self.complete_job_with(job_key, request, policy)
             .await
             .into_result()
@@ -961,6 +970,9 @@ impl CamundaClient {
             .as_ref()
             .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
         let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
+        // Record before sending, so an unknown outcome also stops the worker's own command.
+        self.ledger
+            .record(job_key, super::command_ledger::TerminalCommand::Fail);
         self.fail_job_with(job_key, request, policy)
             .await
             .into_result()
@@ -1002,6 +1014,9 @@ impl CamundaClient {
     ) -> Result<()> {
         let fenced = matches!(request.job_lease_token, Some(Some(_)));
         let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
+        // Record before sending, so an unknown outcome also stops the worker's own command.
+        self.ledger
+            .record(job_key, super::command_ledger::TerminalCommand::ThrowError);
         self.throw_job_error_with(job_key, request, policy)
             .await
             .into_result()
