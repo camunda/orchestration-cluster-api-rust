@@ -48,6 +48,248 @@ pub(crate) fn is_unknown_outcome(err: &CamundaError) -> bool {
     }
 }
 
+<<<<<<< HEAD
+=======
+/// Which job command is being sent, for the retry rule and its log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobCommandKind {
+    Complete,
+    Fail,
+    ThrowError,
+}
+
+impl JobCommandKind {
+    fn name(self) -> &'static str {
+        match self {
+            JobCommandKind::Complete => "completeJob",
+            JobCommandKind::Fail => "failJob",
+            JobCommandKind::ThrowError => "throwError",
+        }
+    }
+}
+
+/// The inputs of the job-command retry rule (issue #221) for one command.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobCommandPolicy {
+    pub kind: JobCommandKind,
+    /// The command carries a job lease token, so a late retry is fenced by the engine.
+    pub fenced: bool,
+    /// The trade-off switch for an unfenced fail / throw-error.
+    pub retry: JobCommandRetryConfig,
+    /// The job's deadline (epoch millis), when known. `within-lease` needs it: without a
+    /// deadline there is no point before which a retry is safe, so it behaves as `off`.
+    pub deadline_ms: Option<i64>,
+}
+
+/// How a job command ended.
+#[derive(Debug)]
+pub(crate) enum JobCommandOutcome {
+    /// Applied, or a retry found it already applied / superseded (404, or 409 when fenced).
+    Done,
+    /// Failed with an error that is not retried under the rule. Not logged here.
+    Failed(CamundaError),
+    /// Retries ran out (or reached the lease deadline). Already logged once at warn.
+    Exhausted(CamundaError),
+}
+
+impl JobCommandOutcome {
+    pub(crate) fn into_result(self) -> Result<()> {
+        match self {
+            JobCommandOutcome::Done => Ok(()),
+            JobCommandOutcome::Failed(e) | JobCommandOutcome::Exhausted(e) => Err(e),
+        }
+    }
+}
+
+/// Whether a job command's outcome is unknown in the sense of the retry rule: a 504 (other
+/// than a terminal probe timeout), or a network error after the request was sent (read
+/// timeout, connection reset).
+fn is_unknown_for_retry(err: &CamundaError) -> bool {
+    match err {
+        CamundaError::Network(e) => !e.is_connect(),
+        CamundaError::Api {
+            status: 504, body, ..
+        } => !is_terminal_gateway_timeout(body.as_deref()),
+        _ => false,
+    }
+}
+
+/// Run a job command under the job-command retry rule (issue #221):
+///
+/// | Command | Lease token present | No lease token |
+/// |---|---|---|
+/// | `completeJob` | retry not-applied and unknown | retry not-applied and unknown |
+/// | `failJob` / `throwError` | retry not-applied and unknown | retry not-applied; unknown only with `within-lease`, until `deadline - margin` |
+///
+/// A 404 on a retry means the first attempt landed (or the job is gone): done. A 409 on a
+/// retry of a fenced command means the job was re-activated: done (superseded). When the
+/// retries run out, one warning is logged and no `failJob` is sent: the job times out and
+/// is re-activated, so handlers must be idempotent.
+pub(crate) async fn run_job_command<F, Fut>(
+    cfg: &RetryConfig,
+    clock: &dyn Clock,
+    random: &dyn Random,
+    job_key: &str,
+    policy: JobCommandPolicy,
+    mut op: F,
+) -> JobCommandOutcome
+where
+    F: FnMut(SendCutoff) -> Fut,
+    Fut: Future<Output = Result<Attempt>>,
+{
+    let command = policy.kind.name();
+    let max_attempts = cfg.max_attempts.max(1);
+    let within_lease = policy.retry.unfenced_fail_and_error == UnfencedFailAndError::WithinLease;
+    let unknown_retry_bounded = !policy.fenced && policy.kind != JobCommandKind::Complete;
+    // Unfenced fail / throw-error may retry an unknown outcome only until this point.
+    let stop_at_ms = policy
+        .deadline_ms
+        .map(|d| d.saturating_sub(to_i64_saturating(u128::from(policy.retry.lease_margin_ms))));
+    let mut attempt = 0u32;
+    // Once an unfenced fail / throw-error saw an unknown outcome, every later attempt (for
+    // any retryable error) must land before `stop_at_ms`: the first may still apply.
+    let mut lease_bound = false;
+    let mut last_err: Option<CamundaError> = None;
+    loop {
+        // A lease-bound retry carries the cut-off, so the send path can re-check it after
+        // work that may take time (an OAuth refresh) and right before the request goes out.
+        let cutoff = SendCutoff {
+            stop_ms: if lease_bound { stop_at_ms } else { None },
+        };
+        let mut forced_unknown = false;
+        let err = match op(cutoff).await {
+            Ok(Attempt::Sent) => return JobCommandOutcome::Done,
+            Ok(Attempt::PastCutoff) => {
+                let err = last_err.expect("a cut-off is only set on a retry");
+                tracing::warn!(
+                    job_key,
+                    command,
+                    attempts = attempt,
+                    error = %err,
+                    "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+                     the job will time out and be re-activated"
+                );
+                return JobCommandOutcome::Exhausted(err);
+            }
+            Ok(Attempt::Unknown(err)) => {
+                forced_unknown = true;
+                err
+            }
+            Err(err) => err,
+        };
+        attempt += 1;
+        if attempt > 1 {
+            if let CamundaError::Api { status: 404, .. } = err {
+                tracing::debug!(
+                    job_key,
+                    command,
+                    attempt,
+                    "job command retry got 404: the first attempt landed or the job is gone"
+                );
+                return JobCommandOutcome::Done;
+            }
+            if policy.fenced {
+                if let CamundaError::Api { status: 409, .. } = err {
+                    tracing::info!(
+                        job_key,
+                        command,
+                        attempt,
+                        "job command retry got 409: the job was re-activated (stale lease token)"
+                    );
+                    return JobCommandOutcome::Done;
+                }
+            }
+        }
+        let unknown = forced_unknown || is_unknown_for_retry(&err);
+        lease_bound |= unknown && unknown_retry_bounded;
+        let retryable = (!forced_unknown && is_job_command_retryable(&err))
+            || (unknown && (!unknown_retry_bounded || (within_lease && stop_at_ms.is_some())));
+        if !retryable {
+            return JobCommandOutcome::Failed(err);
+        }
+        let delay = backoff_delay(cfg, attempt - 1, random);
+        let past_lease = lease_bound
+            && stop_at_ms.is_some_and(|stop| {
+                wall_millis(clock).saturating_add(to_i64_saturating(delay.as_millis())) >= stop
+            });
+        if attempt >= max_attempts || past_lease {
+            tracing::warn!(
+                job_key,
+                command,
+                attempts = attempt,
+                error = %err,
+                "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+                 the job will time out and be re-activated"
+            );
+            return JobCommandOutcome::Exhausted(err);
+        }
+        tracing::debug!(
+            job_key,
+            command,
+            attempt,
+            delay_ms = delay.as_millis() as u64,
+            error = %err,
+            "retrying job command"
+        );
+        clock.sleep(delay).await;
+        // The sleep may resume late: re-check the lease bound before the next attempt.
+        if lease_bound && stop_at_ms.is_some_and(|stop| wall_millis(clock) >= stop) {
+            tracing::warn!(
+                job_key,
+                command,
+                attempts = attempt,
+                error = %err,
+                "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+                 the job will time out and be re-activated"
+            );
+            return JobCommandOutcome::Exhausted(err);
+        }
+        last_err = Some(err);
+    }
+}
+
+/// The point a job-command attempt must be sent before, when the attempt is a lease-bound
+/// retry of an unfenced fail / throw-error. The send path checks it with
+/// [`SendCutoff::passed`] after authenticating, right before sending.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SendCutoff {
+    stop_ms: Option<i64>,
+}
+
+impl SendCutoff {
+    /// Whether the cut-off has passed: the attempt must not be sent.
+    pub(crate) fn passed(&self, clock: &dyn Clock) -> bool {
+        self.stop_ms.is_some_and(|stop| wall_millis(clock) >= stop)
+    }
+}
+
+/// What a job-command attempt did.
+#[derive(Debug)]
+pub(crate) enum Attempt {
+    /// The command was sent and applied.
+    Sent,
+    /// The cut-off passed before sending; nothing was sent.
+    PastCutoff,
+    /// The command failed with an error whose outcome is unknown whatever its type: e.g. a
+    /// connect failure after a redirect (the original request was sent and answered).
+    Unknown(CamundaError),
+}
+
+/// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.
+fn to_i64_saturating(v: u128) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// The clock's wall time in epoch milliseconds.
+fn wall_millis(clock: &dyn Clock) -> i64 {
+    clock
+        .now_wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| to_i64_saturating(d.as_millis()))
+        .unwrap_or(0)
+}
+
+>>>>>>> 8d95770 (fix(worker): key handler command tracking by lease token and record pre-dispatch failures as not sent (#234))
 /// Compute the backoff delay for a given (zero-based) attempt using full jitter:
 /// `delay = random(0, min(max_delay, base * 2^attempt))`.
 fn backoff_delay(cfg: &RetryConfig, attempt: u32, random: &dyn Random) -> Duration {
