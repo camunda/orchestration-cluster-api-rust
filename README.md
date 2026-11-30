@@ -258,7 +258,10 @@ worker does not send the command for the returned `JobAction`, whether that is a
 completion or a `fail`/`error` from the handler's error path. The worker records each such
 command for the running activation right before it is dispatched, so a command with an
 unknown outcome (a timeout or 504) also counts, while one that never left the client (e.g.
-authentication failed) does not. Each activation is tracked separately: a reactivation of
+authentication failed, or the request could not be built) does not. A refused connection
+counts as never sent only when no redirect was followed and the client is the SDK's own:
+with a client passed through `with_http_client`, redirects cannot be observed, so it
+counts as sent. Each activation is tracked separately: a reactivation of
 the same job never inherits an earlier handler's command. The skip is logged at debug level. Previously the worker
 sent its own command as well, which the engine then rejected.
 
