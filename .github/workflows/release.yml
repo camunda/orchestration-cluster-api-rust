@@ -35,7 +35,9 @@ name: Release
 #   runs while the security gate waits for CodeQL instead of after it. Both jobs check
 #   out the triggering commit (github.sha), and `publish` needs both, so nothing is
 #   uploaded unless every check passed on the commit being published. Only `publish`
-#   can mint a crates.io token (`id-token: write` and the bootstrap secret).
+#   requests a crates.io token and holds the bootstrap secret. `security-gate` also has
+#   `id-token: write`, used only by its `collect` job (sdk-infra's Vault and App-token
+#   steps, no checkout) to log in to Vault; `verify` has none.
 #
 #   `vN.0.0-alpha.0` tags are excluded: they only seed semantic-release's version
 #   history on `main` for a new line and are never published.
