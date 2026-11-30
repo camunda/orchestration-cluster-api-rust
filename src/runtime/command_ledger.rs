@@ -76,6 +76,7 @@ impl CommandLedger {
             job_key: job_key.to_string(),
             command,
             scope: CURRENT.try_with(|id| *id).ok(),
+            state: Mutex::default(),
         }
     }
 
@@ -86,31 +87,86 @@ impl CommandLedger {
 }
 
 /// A handler's terminal command, recorded once it is about to be dispatched.
-#[derive(Debug, Clone)]
+///
+/// The activations it marks are fixed at the first [`record`](Self::record): a retry never
+/// marks an activation that started after the first dispatch. Marks stay provisional until
+/// an attempt may have reached the server; [`discard`](Self::discard) reverts them after a
+/// known pre-send failure.
+#[derive(Debug)]
 pub(crate) struct PendingCommand {
     ledger: CommandLedger,
     job_key: String,
     command: TerminalCommand,
     scope: Option<u64>,
+    state: Mutex<PendingState>,
+}
+
+#[derive(Debug, Default)]
+struct PendingState {
+    /// The activations targeted, fixed at the first record.
+    targets: Option<Vec<u64>>,
+    /// Activations this command marked (and may unmark).
+    marked: Vec<u64>,
+    /// An attempt may have reached the server: marks are permanent.
+    confirmed: bool,
 }
 
 impl PendingCommand {
-    /// Record the command: on the scoped activation if it is a live activation of this
-    /// job key, otherwise on every live activation of the key. Idempotent.
+    fn state(&self) -> std::sync::MutexGuard<'_, PendingState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record the command right before an attempt is dispatched: on the scoped activation
+    /// if it is a live activation of this job key, otherwise on every activation of the key
+    /// live at the first record. Idempotent.
     pub(crate) fn record(&self) {
+        let mut state = self.state();
         let mut entries = self.ledger.lock();
         let Some(activations) = entries.get_mut(&self.job_key) else {
+            state.targets.get_or_insert_with(Vec::new);
             return;
         };
-        match self.scope.and_then(|id| activations.get_mut(&id)) {
-            Some(sent) => {
-                sent.get_or_insert(self.command);
-            }
-            None => {
-                for sent in activations.values_mut() {
-                    sent.get_or_insert(self.command);
+        let targets = state
+            .targets
+            .get_or_insert_with(
+                || match self.scope.filter(|id| activations.contains_key(id)) {
+                    Some(id) => vec![id],
+                    None => activations.keys().copied().collect(),
+                },
+            )
+            .clone();
+        for id in targets {
+            if let Some(sent) = activations.get_mut(&id) {
+                if sent.is_none() {
+                    *sent = Some(self.command);
+                    state.marked.push(id);
                 }
             }
+        }
+    }
+
+    /// The attempt may have reached the server (succeeded, rejected or unknown outcome):
+    /// keep the marks.
+    pub(crate) fn confirm(&self) {
+        self.state().confirmed = true;
+    }
+
+    /// The attempt is known not to have been applied (e.g. the connection was refused):
+    /// revert this command's marks, unless an earlier attempt may have reached the server.
+    pub(crate) fn discard(&self) {
+        let mut state = self.state();
+        if state.confirmed {
+            return;
+        }
+        let mut entries = self.ledger.lock();
+        if let Some(activations) = entries.get_mut(&self.job_key) {
+            for id in state.marked.drain(..) {
+                if let Some(sent) = activations.get_mut(&id) {
+                    *sent = None;
+                }
+            }
+        } else {
+            state.marked.clear();
         }
     }
 }
@@ -219,5 +275,73 @@ mod tests {
             .scope(async { ledger.pending("1", TerminalCommand::Fail) })
             .await;
         assert_eq!(a.terminal_command_sent(), None);
+    }
+
+    /// A retry marks only the activations live at the first dispatch, never a reactivation
+    /// that started between attempts.
+    #[tokio::test]
+    async fn a_retry_does_not_mark_a_later_reactivation() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1");
+        let pending = ledger.pending("1", TerminalCommand::Complete);
+        pending.record();
+        drop(a);
+        let b = ledger.register("1");
+        pending.record();
+        assert_eq!(b.terminal_command_sent(), None);
+
+        // Scoped variant: the scope's activation ended, a reactivation is live at retry.
+        let c = ledger.register("2");
+        let pending = c
+            .scope(async { ledger.pending("2", TerminalCommand::Fail) })
+            .await;
+        pending.record();
+        drop(c);
+        let d = ledger.register("2");
+        pending.record();
+        assert_eq!(d.terminal_command_sent(), None);
+    }
+
+    /// A retry also never marks a reactivation when nothing was live at the first dispatch.
+    #[tokio::test]
+    async fn a_retry_with_no_initial_targets_marks_nothing() {
+        let ledger = CommandLedger::default();
+        let pending = ledger.pending("1", TerminalCommand::Complete);
+        pending.record();
+        let a = ledger.register("1");
+        pending.record();
+        assert_eq!(a.terminal_command_sent(), None);
+    }
+
+    /// A pre-send failure reverts the marks; one after a possibly-applied attempt does not.
+    #[tokio::test]
+    async fn discard_reverts_only_unconfirmed_marks() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1");
+        let pending = a
+            .scope(async { ledger.pending("1", TerminalCommand::Fail) })
+            .await;
+        pending.record();
+        pending.discard();
+        assert_eq!(a.terminal_command_sent(), None);
+        pending.record();
+        pending.confirm();
+        pending.record();
+        pending.discard();
+        assert_eq!(a.terminal_command_sent(), Some(TerminalCommand::Fail));
+    }
+
+    /// Discarding never clears a mark another command set.
+    #[tokio::test]
+    async fn discard_keeps_other_commands_marks() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1");
+        let first = ledger.pending("1", TerminalCommand::Complete);
+        first.record();
+        first.confirm();
+        let second = ledger.pending("1", TerminalCommand::Fail);
+        second.record();
+        second.discard();
+        assert_eq!(a.terminal_command_sent(), Some(TerminalCommand::Complete));
     }
 }

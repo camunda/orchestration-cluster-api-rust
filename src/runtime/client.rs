@@ -955,7 +955,11 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_completion_request: request,
                 };
-                job_api::complete_job(&cfg, params).await?;
+                let result = job_api::complete_job(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
                 Ok(retry::Attempt::Sent)
             }
         })
@@ -1008,7 +1012,11 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_fail_request: request,
                 };
-                job_api::fail_job(&cfg, params).await?;
+                let result = job_api::fail_job(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
                 Ok(retry::Attempt::Sent)
             }
         })
@@ -1058,7 +1066,11 @@ impl CamundaClient {
                     job_key: job_key.to_string(),
                     job_error_request: request,
                 };
-                job_api::throw_job_error(&cfg, params).await?;
+                let result = job_api::throw_job_error(&cfg, params)
+                    .await
+                    .map_err(CamundaError::from);
+                settle_pending(pending, &result);
+                result?;
                 Ok(retry::Attempt::Sent)
             }
         })
@@ -1231,6 +1243,20 @@ impl super::clock::ClockController for CamundaClient {
 
     async fn reset(&self) -> Result<()> {
         self.reset_clock().await
+    }
+}
+
+/// Keep or revert a handler command's ledger marks after an attempt: a failure known not
+/// to have been applied (connection refused, 429, 503) reverts them; anything else may
+/// have reached the server and keeps them.
+fn settle_pending(
+    pending: Option<&super::command_ledger::PendingCommand>,
+    result: &std::result::Result<(), CamundaError>,
+) {
+    let Some(pending) = pending else { return };
+    match result {
+        Err(e) if retry::is_job_command_retryable(e) => pending.discard(),
+        _ => pending.confirm(),
     }
 }
 
