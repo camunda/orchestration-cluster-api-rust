@@ -33,11 +33,7 @@ use super::client::CamundaClient;
 use super::clock::Clock;
 use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
 use super::errors::{CamundaError, Result};
-<<<<<<< HEAD
-=======
-use super::job_result::CompletionResult;
 use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
 
 /// Upper bound on how many credits the REST poller materializes — and jobs it asks
 /// for — in a single `activate_jobs` request. `max_jobs_to_activate` is a positive
@@ -150,15 +146,6 @@ pub struct JobWorkerConfig {
     /// failures. `None` (the default) retries until the worker is stopped. Set it to
     /// fail fast instead of riding out an outage.
     pub max_consecutive_poll_failures: Option<u32>,
-<<<<<<< HEAD
-=======
-    /// Minimum number of free in-flight credits the REST poller waits for before it sends
-    /// the next activation while jobs are still in flight. `None` (the default) uses
-    /// `max(1, max_jobs_to_activate * 0.3)`, as the Go and Java clients do. When no job is
-    /// in flight the worker polls immediately regardless. Clamped to
-    /// `1..=max_jobs_to_activate`. Waiting for a batch of credits avoids a flood of tiny
-    /// activations (one per finished handler) under load; the in-flight cap is unaffected.
-    pub activation_threshold: Option<u32>,
     /// Per-worker override of
     /// [`JobCommandRetryConfig::unfenced_fail_and_error`](super::config::JobCommandRetryConfig::unfenced_fail_and_error).
     /// `None` (default) uses the client's setting.
@@ -167,7 +154,6 @@ pub struct JobWorkerConfig {
     /// [`JobCommandRetryConfig::lease_margin_ms`](super::config::JobCommandRetryConfig::lease_margin_ms).
     /// `None` (default) uses the client's setting.
     pub lease_margin_ms: Option<u64>,
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
 }
 
 impl std::fmt::Debug for JobWorkerConfig {
@@ -191,12 +177,8 @@ impl std::fmt::Debug for JobWorkerConfig {
                 "max_consecutive_poll_failures",
                 &self.max_consecutive_poll_failures,
             )
-<<<<<<< HEAD
-=======
-            .field("activation_threshold", &self.activation_threshold)
             .field("unfenced_fail_and_error", &self.unfenced_fail_and_error)
             .field("lease_margin_ms", &self.lease_margin_ms)
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
             .field("on_ready", &self.on_ready.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -219,12 +201,8 @@ impl JobWorkerConfig {
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
             max_consecutive_poll_failures: None,
-<<<<<<< HEAD
-=======
-            activation_threshold: None,
             unfenced_fail_and_error: None,
             lease_margin_ms: None,
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
         }
     }
 
@@ -245,12 +223,8 @@ impl JobWorkerConfig {
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
             max_consecutive_poll_failures: None,
-<<<<<<< HEAD
-=======
-            activation_threshold: None,
             unfenced_fail_and_error: None,
             lease_margin_ms: None,
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
         }
     }
 
@@ -322,16 +296,6 @@ impl JobWorkerConfig {
         self
     }
 
-<<<<<<< HEAD
-=======
-    /// Set the number of free credits the REST poller waits for before activating more
-    /// jobs while others are in flight. See
-    /// [`JobWorkerConfig::activation_threshold`](Self::activation_threshold).
-    pub fn activation_threshold(mut self, n: u32) -> Self {
-        self.activation_threshold = Some(n);
-        self
-    }
-
     /// Retry an unfenced `failJob` / `throwError` after an unknown outcome for this worker
     /// (overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED`). See the job-command
     /// retry rule in the README.
@@ -360,20 +324,6 @@ impl JobWorkerConfig {
         }
     }
 
-    /// The effective activation threshold for this config: the configured value, or
-    /// `max(1, max_jobs_to_activate * 0.3)`, clamped to `1..=max_jobs_to_activate` and to
-    /// the per-poll batch cap.
-    pub(crate) fn effective_activation_threshold(&self) -> usize {
-        let capacity = self.max_jobs_to_activate.max(1) as usize;
-        let default = (capacity * 3) / 10;
-        let wanted = self
-            .activation_threshold
-            .map(|n| n as usize)
-            .unwrap_or(default);
-        wanted.clamp(1, capacity.min(MAX_ACTIVATE_BATCH))
-    }
-
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
     /// Register a callback fired once when this worker becomes ready to receive jobs
     /// (its Falcon subscription is established, or it has entered the REST poll loop).
     ///
@@ -1130,34 +1080,6 @@ async fn apply_action(
                 .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete))
                 .await
         }
-<<<<<<< HEAD
-=======
-        JobAction::CompleteWithResult { variables, result } => {
-            match build_result_completion_request(variables, &result, lease_token) {
-                Ok(request) => {
-                    client
-                        .complete_job_with(
-                            job_key,
-                            Some(request),
-                            ctx.policy(JobCommandKind::Complete),
-                        )
-                        .await
-                }
-                Err(e) => {
-                    let request = build_fail_request(
-                        result_serialization_failure(&e),
-                        None,
-                        None,
-                        None,
-                        lease_token,
-                    );
-                    client
-                        .fail_job_with(job_key, Some(request), ctx.policy(JobCommandKind::Fail))
-                        .await
-                }
-            }
-        }
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
         JobAction::Fail {
             error_message,
             retries,
@@ -1333,265 +1255,8 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
-    /// Serve REST requests on a local port, answering every request with `status` (an empty
-    /// body for 204, a problem detail otherwise) and reporting its request line and body.
-    /// Retries use a 1 ms backoff.
-=======
-    /// The JSON body the REST worker path sends for a completion action.
-    fn completion_body(action: JobAction) -> Value {
-        let (variables, result) = match action {
-            JobAction::Complete { variables } => (variables, None),
-            JobAction::CompleteWithResult { variables, result } => (variables, Some(result)),
-            other => panic!("expected a completion, got {other:?}"),
-        };
-        match result {
-            Some(result) => serde_json::to_value(
-                build_result_completion_request(variables, &result, None).unwrap(),
-            )
-            .unwrap(),
-            None => {
-                serde_json::to_value(build_completion_request(variables, None).unwrap_or_default())
-                    .unwrap()
-            }
-        }
-    }
-
-    #[test]
-    fn plain_completion_sends_no_result() {
-        assert_eq!(
-            completion_body(JobAction::complete()),
-            serde_json::json!({})
-        );
-        let body = completion_body(JobAction::complete_with(serde_json::json!({ "ok": true })));
-        assert_eq!(body, serde_json::json!({ "variables": { "ok": true } }));
-    }
-
-    #[test]
-    fn user_task_corrections_are_sent_as_a_user_task_result() {
-        use super::super::job_result::{UserTaskCorrections, UserTaskResult};
-        let due = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00+02:00").unwrap();
-        let action = JobAction::complete_with_variables_and_result(
-            serde_json::json!({ "reviewed": true }),
-            UserTaskResult::new().corrections(
-                UserTaskCorrections::new()
-                    .assignee("alice")
-                    .due_date(due)
-                    .candidate_groups(["managers"])
-                    .candidate_users(Vec::<String>::new())
-                    .priority(80),
-            ),
-        );
-        assert_eq!(
-            completion_body(action),
-            serde_json::json!({
-                "variables": { "reviewed": true },
-                "result": {
-                    "type": "userTask",
-                    "corrections": {
-                        "assignee": "alice",
-                        "dueDate": "2026-12-01T09:00:00+02:00",
-                        "candidateGroups": ["managers"],
-                        "candidateUsers": [],
-                        "priority": 80
-                    }
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn user_task_denial_is_sent_with_its_reason() {
-        use super::super::job_result::UserTaskResult;
-        let action = JobAction::complete_with_result(UserTaskResult::deny("Missing documents"));
-        assert_eq!(
-            completion_body(action),
-            serde_json::json!({
-                "result": {
-                    "type": "userTask",
-                    "denied": true,
-                    "deniedReason": "Missing documents"
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn ad_hoc_result_is_sent_with_elements_and_flags() {
-        use super::super::job_result::AdHocSubProcessResult;
-        let action = JobAction::complete_with_result(
-            AdHocSubProcessResult::new()
-                .activate_element("collect")
-                .activate_element_with("review", serde_json::json!({ "reviewer": "alice" }))
-                .completion_condition_fulfilled(true)
-                .cancel_remaining_instances(false),
-        );
-        assert_eq!(
-            completion_body(action),
-            serde_json::json!({
-                "result": {
-                    "type": "adHocSubProcess",
-                    "activateElements": [
-                        { "elementId": "collect" },
-                        { "elementId": "review", "variables": { "reviewer": "alice" } }
-                    ],
-                    "isCompletionConditionFulfilled": true,
-                    "isCancelRemainingInstances": false
-                }
-            })
-        );
-    }
-
-    /// The completion body for a user-task result carrying only these corrections.
-    fn corrections_body(corrections: super::super::job_result::UserTaskCorrections) -> Value {
-        use super::super::job_result::UserTaskResult;
-        completion_body(JobAction::complete_with_result(
-            UserTaskResult::new().corrections(corrections),
-        ))
-    }
-
-    #[test]
-    fn cleared_due_date_is_sent_as_an_empty_string() {
-        use super::super::job_result::UserTaskCorrections;
-        assert_eq!(
-            corrections_body(UserTaskCorrections::new().clear_due_date()),
-            serde_json::json!({
-                "result": { "type": "userTask", "corrections": { "dueDate": "" } }
-            })
-        );
-    }
-
-    #[test]
-    fn cleared_follow_up_date_is_sent_as_an_empty_string() {
-        use super::super::job_result::UserTaskCorrections;
-        assert_eq!(
-            corrections_body(UserTaskCorrections::new().clear_follow_up_date()),
-            serde_json::json!({
-                "result": { "type": "userTask", "corrections": { "followUpDate": "" } }
-            })
-        );
-    }
-
-    #[test]
-    fn set_dates_keep_their_iso_form_and_unset_dates_are_omitted() {
-        use super::super::job_result::UserTaskCorrections;
-        let due = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00+02:00").unwrap();
-        assert_eq!(
-            corrections_body(UserTaskCorrections::new().due_date(due)),
-            serde_json::json!({
-                "result": {
-                    "type": "userTask",
-                    "corrections": { "dueDate": "2026-12-01T09:00:00+02:00" }
-                }
-            })
-        );
-        assert_eq!(
-            corrections_body(UserTaskCorrections::new().assignee("alice")),
-            serde_json::json!({
-                "result": { "type": "userTask", "corrections": { "assignee": "alice" } }
-            })
-        );
-    }
-
-    #[test]
-    fn date_clears_combine_with_other_corrections() {
-        use super::super::job_result::{UserTaskCorrections, UserTaskResult};
-        let follow_up = chrono::DateTime::parse_from_rfc3339("2026-11-20T08:30:00+00:00").unwrap();
-        let action = JobAction::complete_with_variables_and_result(
-            serde_json::json!({ "reviewed": true }),
-            UserTaskResult::new().corrections(
-                UserTaskCorrections::new()
-                    .assignee("")
-                    .clear_due_date()
-                    .follow_up_date(follow_up)
-                    .candidate_groups(["managers"])
-                    .priority(80),
-            ),
-        );
-        assert_eq!(
-            completion_body(action),
-            serde_json::json!({
-                "variables": { "reviewed": true },
-                "result": {
-                    "type": "userTask",
-                    "corrections": {
-                        "assignee": "",
-                        "dueDate": "",
-                        "followUpDate": "2026-11-20T08:30:00Z",
-                        "candidateGroups": ["managers"],
-                        "priority": 80
-                    }
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn setting_and_clearing_a_date_is_last_call_wins() {
-        use super::super::job_result::UserTaskCorrections;
-        let date = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00+00:00").unwrap();
-        assert_eq!(
-            corrections_body(UserTaskCorrections::new().due_date(date).clear_due_date()),
-            serde_json::json!({
-                "result": { "type": "userTask", "corrections": { "dueDate": "" } }
-            })
-        );
-        assert_eq!(
-            corrections_body(
-                UserTaskCorrections::new()
-                    .clear_follow_up_date()
-                    .follow_up_date(date)
-            ),
-            serde_json::json!({
-                "result": {
-                    "type": "userTask",
-                    "corrections": { "followUpDate": "2026-12-01T09:00:00Z" }
-                }
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn cleared_date_reaches_the_rest_endpoint_as_an_empty_string() {
-        use super::super::job_result::{UserTaskCorrections, UserTaskResult};
-        let (client, mut rest) = recording_rest_server().await;
-        let action = JobAction::complete_with_result(
-            UserTaskResult::new().corrections(UserTaskCorrections::new().clear_due_date()),
-        );
-        apply_action(&client, "1", None, action).await.unwrap();
-        let (_, body) = rest.try_recv().expect("the completion reached REST");
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "result": { "type": "userTask", "corrections": { "dueDate": "" } }
-            })
-        );
-    }
-
-    #[test]
-    fn result_alone_with_lease_token_builds_a_fenced_body() {
-        use super::super::job_result::UserTaskResult;
-        let request =
-            build_result_completion_request(None, &UserTaskResult::new().into(), Some("tok"))
-                .unwrap();
-        let request = serde_json::to_value(request).unwrap();
-        assert_eq!(
-            request,
-            serde_json::json!({ "result": { "type": "userTask" }, "jobLeaseToken": "tok" })
-        );
-    }
-
-    /// Serve REST requests on a local port, answering each with `204 No Content` and
+    /// Serve REST requests on a local port, answering every request with `status` and
     /// reporting its request line and body.
-    async fn recording_rest_server() -> (
-        CamundaClient,
-        tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
-    ) {
-        recording_rest_server_with_status(204).await
-    }
-
-    /// As [`recording_rest_server_with_status`], answering every request with `status`.
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
     async fn recording_rest_server_with_status(
         status: u16,
     ) -> (
@@ -1682,94 +1347,6 @@ mod tests {
         (client, rx)
     }
 
-<<<<<<< HEAD
-=======
-    /// A value whose `Serialize` impl always fails.
-    struct Unserializable;
-
-    impl Serialize for Unserializable {
-        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("boom"))
-        }
-    }
-
-    fn fail_message(action: &JobAction) -> &str {
-        match action {
-            JobAction::Fail {
-                error_message,
-                retries: None,
-                ..
-            } => error_message,
-            other => panic!("expected a fail action, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unserializable_result_variables_fail_the_job() {
-        use super::super::job_result::{AdHocSubProcessResult, UserTaskResult};
-        let action =
-            JobAction::complete_with_variables_and_result(Unserializable, UserTaskResult::new());
-        let message = fail_message(&action);
-        assert!(
-            message.contains("failed to serialize job variables") && message.contains("boom"),
-            "{message}"
-        );
-
-        let action = JobAction::complete_with_result(
-            AdHocSubProcessResult::new()
-                .activate_element("first")
-                .activate_element_with("review", Unserializable),
-        );
-        let message = fail_message(&action);
-        assert!(
-            message.contains("element 'review'") && message.contains("boom"),
-            "{message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn unserializable_results_fail_the_job_on_both_paths() {
-        use super::super::job_result::AdHocSubProcessResult;
-        let action = || {
-            JobAction::complete_with_result(
-                AdHocSubProcessResult::new().activate_element_with("review", Unserializable),
-            )
-        };
-
-        // REST worker path: a fail request, carrying the lease token, and no completion.
-        let (client, mut rest) = recording_rest_server().await;
-        apply_action(&client, "7", Some("tok"), action())
-            .await
-            .unwrap();
-        let (line, body) = rest.try_recv().expect("the job was failed over REST");
-        assert!(
-            line.starts_with("POST ") && line.contains("/jobs/7/failure"),
-            "{line}"
-        );
-        assert!(
-            body["errorMessage"]
-                .as_str()
-                .is_some_and(|m| m.contains("element 'review'")),
-            "{body}"
-        );
-        assert_eq!(body["jobLeaseToken"], "tok");
-        assert!(rest.try_recv().is_err());
-
-        // Stream path: a fail frame naming the serialization failure.
-        let (worker, mut frames) = falcon_worker().await;
-        apply_action_falcon(&worker, "8", action());
-        let frame = bounded("the fail frame", frames.recv()).await.unwrap();
-        assert_eq!(frame["type"], "failJob");
-        assert_eq!(frame["jobKey"], "8");
-        assert!(
-            frame["errorMessage"]
-                .as_str()
-                .is_some_and(|m| m.contains("element 'review'")),
-            "{frame}"
-        );
-        assert!(rest.try_recv().is_err());
-    }
-
     /// [`apply_action`] with the client's job-command retry setting and no known deadline.
     async fn apply_action(
         client: &CamundaClient,
@@ -1787,7 +1364,6 @@ mod tests {
             .into_result()
     }
 
->>>>>>> 9ed4e67 (feat: retry job commands by lease-token fencing (#222))
     /// Drain every request line the recording server has reported so far.
     fn drain_lines(rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) -> Vec<String> {
         let mut lines = Vec::new();
@@ -1864,7 +1440,7 @@ mod tests {
     /// Issue #221: a handler's own failure still becomes a `failJob`.
     #[tokio::test]
     async fn a_handler_failure_still_fails_the_job() {
-        let (client, mut rest) = recording_rest_server().await;
+        let (client, mut rest) = recording_rest_server_with_status(204).await;
         apply_action(&client, "7", None, JobAction::fail("handler said no"))
             .await
             .unwrap();

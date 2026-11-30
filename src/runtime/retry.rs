@@ -99,15 +99,12 @@ impl JobCommandOutcome {
     }
 }
 
-/// Whether a job command's outcome is unknown in the sense of the retry rule: a 504 (other
-/// than a terminal probe timeout), or a network error after the request was sent (read
+/// Whether a job command's outcome is unknown in the sense of the retry rule: a 504, or a network error after the request was sent (read
 /// timeout, connection reset).
 fn is_unknown_for_retry(err: &CamundaError) -> bool {
     match err {
         CamundaError::Network(e) => !e.is_connect(),
-        CamundaError::Api {
-            status: 504, body, ..
-        } => !is_terminal_gateway_timeout(body.as_deref()),
+        CamundaError::Api { status: 504, .. } => true,
         _ => false,
     }
 }
