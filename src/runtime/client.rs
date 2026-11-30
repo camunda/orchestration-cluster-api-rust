@@ -100,6 +100,7 @@ impl CamundaOptions {
 #[derive(Clone)]
 pub struct CamundaClient {
     config: CamundaConfig,
+    job_command_retry: JobCommandRetryConfig,
     auth: Authentication,
     http: reqwest::Client,
     user_agent: String,
@@ -132,10 +133,11 @@ impl CamundaClient {
                 retry.lease_margin_ms.to_string(),
             );
         }
-        let mut config = CamundaConfig::from_env_with_overrides(&overrides)?;
-        if let Some(retry) = options.job_command_retry {
-            config.job_command_retry = retry;
-        }
+        let config = CamundaConfig::from_env_with_overrides(&overrides)?;
+        let job_command_retry = match options.job_command_retry {
+            Some(retry) => retry,
+            None => JobCommandRetryConfig::from_env_with_overrides(&overrides)?,
+        };
         let http = match options.http_client {
             Some(client) => client,
             None => tls::apply_tls(reqwest::Client::builder(), &config.tls)?
@@ -150,6 +152,7 @@ impl CamundaClient {
         ));
         Ok(CamundaClient {
             config,
+            job_command_retry,
             auth,
             http,
             user_agent: format!(
@@ -167,6 +170,12 @@ impl CamundaClient {
     /// The resolved configuration.
     pub fn config(&self) -> &CamundaConfig {
         &self.config
+    }
+
+    /// The resolved job-command retry rule (`CAMUNDA_JOB_COMMAND_RETRY_*`, or
+    /// [`CamundaOptions::with_job_command_retry`]).
+    pub fn job_command_retry(&self) -> JobCommandRetryConfig {
+        self.job_command_retry
     }
 
     /// The clock this client's cadence resolves through.
@@ -263,7 +272,7 @@ impl CamundaClient {
         retry::JobCommandPolicy {
             kind,
             fenced,
-            retry: self.config.job_command_retry,
+            retry: self.job_command_retry,
             deadline_ms: None,
         }
     }
@@ -1151,7 +1160,7 @@ mod tests {
                 }),
         )
         .expect("explicit settings win");
-        let got = client.config().job_command_retry;
+        let got = client.job_command_retry();
         assert_eq!(
             got.unfenced_fail_and_error,
             super::UnfencedFailAndError::WithinLease

@@ -820,7 +820,7 @@ impl JobWorker {
                 let handler = handler.clone();
                 let job_command_retry = self
                     .config
-                    .effective_job_command_retry(self.client.config().job_command_retry);
+                    .effective_job_command_retry(self.client.job_command_retry());
                 tasks.spawn(async move {
                     // Hold the credit for the whole job lifetime; releasing it on drop
                     // frees the slot back to the poller.
@@ -1357,7 +1357,7 @@ mod tests {
         let ctx = CommandContext {
             lease_token,
             deadline_ms: None,
-            retry: client.config().job_command_retry,
+            retry: client.job_command_retry(),
         };
         super::apply_action(client, job_key, ctx, action)
             .await
@@ -1460,8 +1460,7 @@ mod tests {
                     .with("CAMUNDA_FALCON", "false"),
             )
             .unwrap()
-            .config()
-            .job_command_retry
+            .job_command_retry()
         };
         // Default (no override, environment pinned via an empty override map elsewhere).
         let env = build(
@@ -2375,6 +2374,10 @@ mod tests {
                     })
                     .finish(),
             );
+            // Callsites cache whether any subscriber wants them. One first hit by a
+            // parallel test before this scoped subscriber existed can stay cached as
+            // "never" and drop the warnings asserted here; recompute with it in place.
+            tracing::callsite::rebuild_interest_cache();
 
             let panicked = Arc::new(AtomicUsize::new(0));
             let completed = Arc::new(AtomicUsize::new(0));
@@ -2541,6 +2544,10 @@ mod tests {
                     })
                     .finish(),
             );
+            // Callsites cache whether any subscriber wants them. One first hit by a
+            // parallel test before this scoped subscriber existed can stay cached as
+            // "never" and drop the warnings asserted here; recompute with it in place.
+            tracing::callsite::rebuild_interest_cache();
 
             // One slot: serving job 3 requires the slots of jobs 1 and 2 to be released.
             let worker =

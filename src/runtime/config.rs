@@ -145,9 +145,6 @@ pub struct CamundaConfig {
     pub eventual_poll_default_ms: u64,
     /// Transient-error HTTP retry policy.
     pub retry: RetryConfig,
-    /// Job-command retry rule for unfenced fail / throw-error after an unknown outcome
-    /// (`CAMUNDA_JOB_COMMAND_RETRY_*`).
-    pub job_command_retry: JobCommandRetryConfig,
     /// TLS / mutual-TLS configuration.
     pub tls: TlsConfig,
     /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`.
@@ -179,7 +176,6 @@ impl std::fmt::Debug for CamundaConfig {
             .field("log_level", &self.log_level)
             .field("eventual_poll_default_ms", &self.eventual_poll_default_ms)
             .field("retry", &self.retry)
-            .field("job_command_retry", &self.job_command_retry)
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
@@ -303,6 +299,41 @@ pub struct JobCommandRetryConfig {
     /// `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` (default 2000): with `within-lease`,
     /// retries stop this long before the job's deadline.
     pub lease_margin_ms: u64,
+}
+
+impl JobCommandRetryConfig {
+    /// Resolve the rule from environment variables, with `overrides` taking precedence.
+    ///
+    /// It is resolved apart from [`CamundaConfig`] so that adding it kept that struct's
+    /// public shape unchanged on this release line; read the client's value with
+    /// [`CamundaClient::job_command_retry`](crate::CamundaClient::job_command_retry).
+    pub fn from_env_with_overrides(overrides: &HashMap<String, String>) -> Result<Self> {
+        Self::resolve(&env_lookup, overrides)
+    }
+
+    pub(crate) fn resolve(
+        env: &dyn Fn(&str) -> Option<String>,
+        overrides: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let get = |key: &str| -> Option<String> {
+            overrides
+                .get(key)
+                .cloned()
+                .or_else(|| env(key))
+                .filter(|v| !v.is_empty())
+        };
+        Ok(JobCommandRetryConfig {
+            unfenced_fail_and_error: match get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED") {
+                Some(s) => s.parse::<UnfencedFailAndError>()?,
+                None => UnfencedFailAndError::Off,
+            },
+            lease_margin_ms: parse_u64(
+                &get,
+                "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS",
+                DEFAULT_LEASE_MARGIN_MS,
+            )?,
+        })
+    }
 }
 
 impl Default for JobCommandRetryConfig {
@@ -487,17 +518,6 @@ impl CamundaConfig {
                 max_attempts: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", 4)? as u32,
                 base_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", 100)?,
                 max_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", 5_000)?,
-            },
-            job_command_retry: JobCommandRetryConfig {
-                unfenced_fail_and_error: match get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED") {
-                    Some(s) => s.parse::<UnfencedFailAndError>()?,
-                    None => UnfencedFailAndError::Off,
-                },
-                lease_margin_ms: parse_u64(
-                    &get,
-                    "CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS",
-                    DEFAULT_LEASE_MARGIN_MS,
-                )?,
             },
             tls: TlsConfig {
                 cert: get("CAMUNDA_MTLS_CERT"),
