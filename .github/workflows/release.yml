@@ -41,6 +41,15 @@ name: Release
 # PR's merge, so a break added later needs its own. When no PR carries it (e.g. a direct
 # push), re-run via workflow_dispatch with `api_break_approved: true` (the tag push itself
 # cannot carry an approval). See scripts/api-compat-release-gate.sh.
+#
+# Publishing also needs the shared security gate (camunda/sdk-infra's
+# sdk-security-gate.yml), which checks the release for open code scanning, Dependabot and
+# secret scanning alerts at or above `high`. Code scanning never analyses tags, so the
+# gate checks the branch the tag was cut from (resolved by `release-branch`) at the tagged
+# commit, the `chore(release)` commit, which CodeQL analyses on that branch. To publish a
+# hotfix despite an alert, set the SECURITY_GATE_OVERRIDE_REASON and
+# SECURITY_GATE_OVERRIDE_EXPIRES (YYYY-MM-DD, at most 30 days ahead) repo variables, and
+# delete them after the release.
 
 on:
   push:
@@ -70,8 +79,83 @@ permissions:
   pull-requests: read  # API compatibility gate: find api-break-approved PRs
 
 jobs:
+  # semantic-release cuts prereleases on `main` and N.x.y on `stable/N`
+  # (scripts/verify-release-major.sh), so the version names the branch. Checking that the
+  # branch contains the tagged commit keeps a tag pushed from anywhere else from being
+  # gated against an unrelated branch.
+  release-branch:
+    name: Resolve release branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - name: Resolve the branch the release was cut from
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/*)
+              # workflow_dispatch from a branch publishes that branch.
+              branch="${GITHUB_REF#refs/heads/}"
+              ;;
+            refs/tags/v*)
+              version="${GITHUB_REF_NAME#v}"
+              case "$version" in
+                *-*) branch=main ;;
+                *) branch="stable/${version%%.*}" ;;
+              esac
+              if ! status=$(gh api "repos/${REPO}/compare/${GITHUB_SHA}...${branch}" --jq .status); then
+                echo "::error::Could not compare ${GITHUB_SHA} with ${branch}."
+                exit 1
+              fi
+              case "$status" in
+                identical|ahead) ;;
+                *)
+                  echo "::error::${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on ${branch} (compare status: ${status}); releases are only cut from main (prereleases) and stable/N (N.x.y)."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::Cannot resolve a release branch for ${GITHUB_REF}."
+              exit 1
+              ;;
+          esac
+          echo "Release branch: ${branch}"
+          echo "ref=refs/heads/${branch}" >> "$GITHUB_OUTPUT"
+
+  security-gate:
+    name: Security gate
+    needs: release-branch
+    permissions:
+      contents: read
+      security-events: read
+      id-token: write   # Vault login in the gate's read-only collect job
+    uses: camunda/sdk-infra/.github/workflows/sdk-security-gate.yml@v1
+    with:
+      ref: ${{ needs.release-branch.outputs.ref }}
+      sha: ${{ github.sha }}
+      # Report-only during rollout: findings and gate errors are warnings.
+      # Switch to enforce (remove this line) once existing alerts are triaged and the
+      # camunda-sdk-automation App has Dependabot/secret scanning read access.
+      mode: report
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
+    secrets:
+      VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+      VAULT_JWT_PATH: ${{ secrets.VAULT_JWT_PATH }}
+      VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
+      VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
+
   publish:
     name: Publish to crates.io
+    needs: security-gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
