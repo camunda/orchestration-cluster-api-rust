@@ -1,3 +1,10 @@
+# [11.0.0-alpha.11](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.10...v11.0.0-alpha.11) (2026-11-30)
+
+
+### Bug Fixes
+
+* **worker:** skip the automatic job command when the handler sent a terminal one ([#231](https://github.com/camunda/orchestration-cluster-api-rust/issues/231)) ([55e657e](https://github.com/camunda/orchestration-cluster-api-rust/commit/55e657e5a53235ae3bfd96447ff92972593dfadf)), closes [#228](https://github.com/camunda/orchestration-cluster-api-rust/issues/228)
+
 # [11.0.0-alpha.10](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.9...v11.0.0-alpha.10) (2026-11-29)
 
 
