@@ -1246,22 +1246,44 @@ impl super::clock::ClockController for CamundaClient {
     }
 }
 
-/// Keep or revert a handler command's ledger marks after an attempt: a failure known not
-/// to have been applied (connection refused, 429, 503) reverts them; anything else may
-/// have reached the server and keeps them.
+/// Keep or revert a handler command's ledger marks after an attempt: only a connect
+/// failure (the request never left the client) reverts them. Every HTTP response,
+/// including a retryable 429/503, means the command was sent, so the marks stay.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
 ) {
     let Some(pending) = pending else { return };
     match result {
-        Err(e) if retry::is_job_command_retryable(e) => pending.discard(),
+        Err(CamundaError::Network(e)) if e.is_connect() => pending.discard(),
         _ => pending.confirm(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A terminal command rejected with 429/503 was sent: its marks survive even when
+    /// retries are exhausted, so the worker skips its automatic command.
+    #[tokio::test]
+    async fn retryable_http_rejections_keep_ledger_marks() {
+        use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
+        for status in [429u16, 503] {
+            let ledger = CommandLedger::default();
+            let act = ledger.register("1");
+            let pending = ledger.pending("1", TerminalCommand::Complete);
+            pending.record();
+            let err = super::CamundaError::Api { status, body: None };
+            super::settle_pending(Some(&pending), &Err(err));
+            pending.record();
+            pending.discard();
+            assert_eq!(
+                act.terminal_command_sent(),
+                Some(TerminalCommand::Complete),
+                "status {status}"
+            );
+        }
+    }
+
     /// Issue #221: explicit job-command retry settings replace lower-priority values before
     /// parsing, so an invalid value they override cannot fail client construction.
     #[test]

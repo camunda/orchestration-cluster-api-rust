@@ -39,8 +39,10 @@ tokio::task_local! {
     static CURRENT: u64;
 }
 
-/// Live activations per job key, each with the command recorded for it.
-type Entries = HashMap<String, HashMap<u64, Option<TerminalCommand>>>;
+/// Live activations per job key, each with the commands recorded for it (by pending
+/// command id, in record order). Each command owns its own entry, so reverting one never
+/// erases another's.
+type Entries = HashMap<String, HashMap<u64, Vec<(u64, TerminalCommand)>>>;
 
 /// Shared by every clone of a client. Only registered job keys are recorded, so commands
 /// sent outside a worker never grow it.
@@ -60,7 +62,7 @@ impl CommandLedger {
         self.lock()
             .entry(job_key.to_string())
             .or_default()
-            .insert(id, None);
+            .insert(id, Vec::new());
         Activation {
             ledger: self.clone(),
             job_key: job_key.to_string(),
@@ -75,6 +77,7 @@ impl CommandLedger {
             ledger: self.clone(),
             job_key: job_key.to_string(),
             command,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             scope: CURRENT.try_with(|id| *id).ok(),
             state: Mutex::default(),
         }
@@ -97,6 +100,8 @@ pub(crate) struct PendingCommand {
     ledger: CommandLedger,
     job_key: String,
     command: TerminalCommand,
+    /// Identifies this command's own marks in the ledger.
+    id: u64,
     scope: Option<u64>,
     state: Mutex<PendingState>,
 }
@@ -137,8 +142,8 @@ impl PendingCommand {
             .clone();
         for id in targets {
             if let Some(sent) = activations.get_mut(&id) {
-                if sent.is_none() {
-                    *sent = Some(self.command);
+                if !sent.iter().any(|(cid, _)| *cid == self.id) {
+                    sent.push((self.id, self.command));
                     state.marked.push(id);
                 }
             }
@@ -162,7 +167,7 @@ impl PendingCommand {
         if let Some(activations) = entries.get_mut(&self.job_key) {
             for id in state.marked.drain(..) {
                 if let Some(sent) = activations.get_mut(&id) {
-                    *sent = None;
+                    sent.retain(|(cid, _)| *cid != self.id);
                 }
             }
         } else {
@@ -190,7 +195,8 @@ impl Activation {
         self.ledger
             .lock()
             .get(&self.job_key)
-            .and_then(|a| a.get(&self.id).copied().flatten())
+            .and_then(|a| a.get(&self.id))
+            .and_then(|sent| sent.first().map(|(_, c)| *c))
     }
 }
 
@@ -343,5 +349,21 @@ mod tests {
         second.record();
         second.discard();
         assert_eq!(a.terminal_command_sent(), Some(TerminalCommand::Complete));
+    }
+
+    /// A records first, B records and succeeds, then A fails before sending: B's mark stays.
+    #[tokio::test]
+    async fn discard_after_a_later_command_confirms_keeps_its_mark() {
+        let ledger = CommandLedger::default();
+        let act = ledger.register("1");
+        let a = ledger.pending("1", TerminalCommand::Complete);
+        let b = ledger.pending("1", TerminalCommand::Fail);
+        a.record();
+        b.record();
+        b.confirm();
+        a.discard();
+        assert_eq!(act.terminal_command_sent(), Some(TerminalCommand::Fail));
+        drop(act);
+        assert!(ledger.is_empty());
     }
 }
