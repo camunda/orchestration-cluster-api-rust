@@ -4,8 +4,10 @@
 //! `examples/operation-map.json`, and are type-checked by `cargo build --examples`.
 #![allow(dead_code, unused_variables, unused_imports)]
 
-use camunda_orchestration_sdk::apis::variable_api::GetVariableParams;
 use camunda_orchestration_sdk::apis::variable_api::SearchVariableHistoryParams;
+use camunda_orchestration_sdk::apis::variable_api::{
+    GetVariableHistoryItemParams, GetVariableParams,
+};
 use camunda_orchestration_sdk::models::{
     LimitPagination, SearchQueryPageRequest, StringFilterProperty, VariableHistoryItemFilter,
     VariableHistoryItemSearchQuery, VariableSearchQuery,
@@ -24,6 +26,26 @@ async fn get_variable(variable_key: String) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 // endregion GetVariable
+
+// region GetVariableHistoryItem
+async fn get_variable_history_item(
+    variable_history_item_key: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = CamundaClient::from_env()?;
+
+    let item = client
+        .get_variable_history_item(GetVariableHistoryItemParams {
+            variable_history_item_key,
+        })
+        .await?;
+    println!(
+        "{} changed at {}: {}",
+        item.name, item.timestamp, item.value
+    );
+
+    Ok(())
+}
+// endregion GetVariableHistoryItem
 
 // region SearchVariableHistory
 async fn search_variable_history(variable_name: &str) -> Result<(), Box<dyn std::error::Error>> {

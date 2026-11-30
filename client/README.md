@@ -294,6 +294,7 @@ Class | Method | HTTP request | Description
 *UserTaskApi* | [**unassign_user_task**](docs/UserTaskApi.md#unassign_user_task) | **DELETE** /user-tasks/{userTaskKey}/assignee | Unassign user task
 *UserTaskApi* | [**update_user_task**](docs/UserTaskApi.md#update_user_task) | **PATCH** /user-tasks/{userTaskKey} | Update user task
 *VariableApi* | [**get_variable**](docs/VariableApi.md#get_variable) | **GET** /variables/{variableKey} | Get variable
+*VariableApi* | [**get_variable_history_item**](docs/VariableApi.md#get_variable_history_item) | **GET** /variables/history/{variableHistoryItemKey} | Get variable history item
 *VariableApi* | [**search_variable_history**](docs/VariableApi.md#search_variable_history) | **POST** /variables/history/search | Search variable history
 *VariableApi* | [**search_variables**](docs/VariableApi.md#search_variables) | **POST** /variables/search | Search variables
 
@@ -1029,6 +1030,7 @@ Class | Method | HTTP request | Description
  - [VariableHistoryItemOperationTypeEnum](docs/VariableHistoryItemOperationTypeEnum.md)
  - [VariableHistoryItemOperationTypeExactMatch](docs/VariableHistoryItemOperationTypeExactMatch.md)
  - [VariableHistoryItemOperationTypeFilterProperty](docs/VariableHistoryItemOperationTypeFilterProperty.md)
+ - [VariableHistoryItemResult](docs/VariableHistoryItemResult.md)
  - [VariableHistoryItemResultBase](docs/VariableHistoryItemResultBase.md)
  - [VariableHistoryItemSearchQuery](docs/VariableHistoryItemSearchQuery.md)
  - [VariableHistoryItemSearchQueryResult](docs/VariableHistoryItemSearchQueryResult.md)

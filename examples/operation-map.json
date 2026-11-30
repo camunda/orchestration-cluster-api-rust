@@ -972,6 +972,13 @@
       "label": "Get variable"
     }
   ],
+  "getVariableHistoryItem": [
+    {
+      "file": "variable.rs",
+      "region": "GetVariableHistoryItem",
+      "label": "Get variable history item"
+    }
+  ],
   "listHistoryBackups": [
     {
       "file": "backup.rs",

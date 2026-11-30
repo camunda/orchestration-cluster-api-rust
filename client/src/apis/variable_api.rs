@@ -20,6 +20,13 @@ pub struct GetVariableParams {
     pub variable_key: String,
 }
 
+/// struct for passing parameters to the method [`get_variable_history_item`]
+#[derive(Clone, Debug)]
+pub struct GetVariableHistoryItemParams {
+    /// The key of the variable history item.
+    pub variable_history_item_key: String,
+}
+
 /// struct for passing parameters to the method [`search_variable_history`]
 #[derive(Clone, Debug)]
 pub struct SearchVariableHistoryParams {
@@ -49,6 +56,36 @@ pub enum GetVariableError {
 }
 
 impl GetVariableError {
+    /// Decode an error response body into the variant declared for `status`.
+    ///
+    /// The variants share payload types, so deserializing this untagged enum directly
+    /// selects the first variant that fits, whatever the status.
+    pub fn from_response(status: u16, content: &str) -> Option<Self> {
+        let declared: Option<Self> = match status {
+            400 => serde_json::from_str(content).ok().map(Self::Status400),
+            401 => serde_json::from_str(content).ok().map(Self::Status401),
+            403 => serde_json::from_str(content).ok().map(Self::Status403),
+            404 => serde_json::from_str(content).ok().map(Self::Status404),
+            500 => serde_json::from_str(content).ok().map(Self::Status500),
+            _ => None,
+        };
+        declared.or_else(|| serde_json::from_str(content).ok().map(Self::UnknownValue))
+    }
+}
+
+/// struct for typed errors of method [`get_variable_history_item`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GetVariableHistoryItemError {
+    Status400(models::ProblemDetail),
+    Status401(models::ProblemDetail),
+    Status403(models::ProblemDetail),
+    Status404(models::ProblemDetail),
+    Status500(models::ProblemDetail),
+    UnknownValue(serde_json::Value),
+}
+
+impl GetVariableHistoryItemError {
     /// Decode an error response body into the variant declared for `status`.
     ///
     /// The variants share payload types, so deserializing this untagged enum directly
@@ -166,6 +203,58 @@ pub async fn get_variable(
         let content = resp.text().await?;
         let entity: Option<GetVariableError> =
             GetVariableError::from_response(status.as_u16(), &content);
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Get a variable history item by its key.  A variable history item records one change of a variable. Unlike the variable history search, this endpoint returns the full value of the variable after the change and doesn't truncate it.
+pub async fn get_variable_history_item(
+    configuration: &configuration::Configuration,
+    params: GetVariableHistoryItemParams,
+) -> Result<models::VariableHistoryItemResult, Error<GetVariableHistoryItemError>> {
+    let uri_str = format!(
+        "{}/variables/history/{variableHistoryItemKey}",
+        configuration.base_path,
+        variableHistoryItemKey = crate::apis::urlencode(params.variable_history_item_key)
+    );
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref auth_conf) = configuration.basic_auth {
+        req_builder = req_builder.basic_auth(auth_conf.0.to_owned(), auth_conf.1.to_owned());
+    };
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::VariableHistoryItemResult`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::VariableHistoryItemResult`")))),
+        }
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<GetVariableHistoryItemError> =
+            GetVariableHistoryItemError::from_response(status.as_u16(), &content);
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

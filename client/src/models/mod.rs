@@ -1420,6 +1420,8 @@ pub mod variable_history_item_operation_type_exact_match;
 pub use self::variable_history_item_operation_type_exact_match::VariableHistoryItemOperationTypeExactMatch;
 pub mod variable_history_item_operation_type_filter_property;
 pub use self::variable_history_item_operation_type_filter_property::VariableHistoryItemOperationTypeFilterProperty;
+pub mod variable_history_item_result;
+pub use self::variable_history_item_result::VariableHistoryItemResult;
 pub mod variable_history_item_result_base;
 pub use self::variable_history_item_result_base::VariableHistoryItemResultBase;
 pub mod variable_history_item_search_query;
