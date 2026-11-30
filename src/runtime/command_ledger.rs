@@ -494,8 +494,6 @@ mod tests {
         assert_eq!(c.terminal_command_sent(), None);
     }
 
-    /// Issue #232: a pre-dispatch failure is recorded as not-sent and stays retryable: a
-    /// retry that reaches the server counts as sent, and a response is never undone.
     /// Finishing an activation checks and unregisters it under one lock: a command
     /// recorded before is seen, one recorded after marks nothing.
     #[tokio::test]
@@ -515,6 +513,8 @@ mod tests {
         assert!(ledger.is_empty(), "a late command marks nothing");
     }
 
+    /// Issue #232: a pre-dispatch failure is recorded as not-sent and stays retryable: a
+    /// retry that reaches the server counts as sent, and a response is never undone.
     #[tokio::test]
     async fn a_pre_dispatch_failure_is_not_sent_and_retryable() {
         let ledger = CommandLedger::default();
