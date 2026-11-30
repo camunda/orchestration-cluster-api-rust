@@ -1090,21 +1090,30 @@ impl JobWorker {
             let handler = handler.clone();
             let worker = worker.clone();
             let ledger = self.client.command_ledger().clone();
-            tokio::spawn(async move {
-                let key = job.key().to_string();
-                let activation = ledger.register(&key);
-                let action = handler(job).await;
-                if let Some(sent) = skip_automatic_command(&activation, &action) {
-                    log_skipped_command(&key, sent);
-                    // No frame is sent, so replenish the consumed delivery credit directly.
-                    worker.replenish(1);
-                    return;
-                }
-                drop(activation);
-                apply_action_falcon(&worker, &key, action);
-            });
+            tokio::spawn(run_job_falcon(ledger, worker, job, handler));
         }
     }
+}
+
+/// Run one Falcon-path job: the handler, then its command-stream frame -- unless the
+/// handler already sent a terminal command for the job itself.
+async fn run_job_falcon(
+    ledger: super::command_ledger::CommandLedger,
+    worker: Arc<super::falcon::FalconStreamWorker>,
+    job: Job,
+    handler: JobHandler,
+) {
+    let key = job.key().to_string();
+    let activation = ledger.register(&key);
+    let action = activation.scope(handler(job)).await;
+    if let Some(sent) = skip_automatic_command(&activation, &action) {
+        log_skipped_command(&key, sent);
+        // No frame is sent, so replenish the consumed delivery credit directly.
+        worker.replenish(1);
+        return;
+    }
+    drop(activation);
+    apply_action_falcon(&worker, &key, action);
 }
 
 /// Falcon worker startup outcomes distinguishable from normal loop errors.
@@ -1177,7 +1186,7 @@ async fn run_job(
     let lease_token = job.lease_token().map(str::to_owned);
     let deadline_ms = job.inner.deadline;
     let activation = client.command_ledger().register(&key);
-    let action = handler(job).await;
+    let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(&activation, &action) {
         log_skipped_command(&key, sent);
         return;
@@ -1274,7 +1283,7 @@ async fn apply_action(
         JobAction::Complete { variables } => {
             let request = build_completion_request(variables, lease_token);
             client
-                .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete))
+                .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete), None)
                 .await
         }
         JobAction::CompleteWithResult { variables, result } => {
@@ -1285,6 +1294,7 @@ async fn apply_action(
                             job_key,
                             Some(request),
                             ctx.policy(JobCommandKind::Complete),
+                            None,
                         )
                         .await
                 }
@@ -1297,7 +1307,12 @@ async fn apply_action(
                         lease_token,
                     );
                     client
-                        .fail_job_with(job_key, Some(request), ctx.policy(JobCommandKind::Fail))
+                        .fail_job_with(
+                            job_key,
+                            Some(request),
+                            ctx.policy(JobCommandKind::Fail),
+                            None,
+                        )
                         .await
                 }
             }
@@ -1316,7 +1331,12 @@ async fn apply_action(
                 lease_token,
             );
             client
-                .fail_job_with(job_key, Some(request), ctx.policy(JobCommandKind::Fail))
+                .fail_job_with(
+                    job_key,
+                    Some(request),
+                    ctx.policy(JobCommandKind::Fail),
+                    None,
+                )
                 .await
         }
         JobAction::Error {
@@ -1326,7 +1346,12 @@ async fn apply_action(
         } => {
             let request = build_error_request(error_code, error_message, variables, lease_token);
             client
-                .throw_job_error_with(job_key, request, ctx.policy(JobCommandKind::ThrowError))
+                .throw_job_error_with(
+                    job_key,
+                    request,
+                    ctx.policy(JobCommandKind::ThrowError),
+                    None,
+                )
                 .await
         }
     }
@@ -2120,6 +2145,125 @@ mod tests {
         let lines = drain_lines(&mut rest);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("/jobs/1/completion"), "{lines:?}");
+    }
+
+    /// Issue #228: an overlapping reactivation of the same job does not inherit the
+    /// earlier activation's command. Handler A fails its job and keeps running; reactivation
+    /// B sends nothing and returns `complete`, so B's automatic completion is still sent.
+    #[tokio::test]
+    async fn an_overlapping_reactivation_does_not_inherit_the_earlier_command() {
+        let (client, mut rest) = recording_rest_server().await;
+        let (a_sent_tx, a_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (b_done_tx, b_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let a_sent_tx = Arc::new(std::sync::Mutex::new(Some(a_sent_tx)));
+        let b_done_rx = Arc::new(tokio::sync::Mutex::new(Some(b_done_rx)));
+        let handler_client = client.clone();
+        let handler_a: JobHandler = Arc::new(move |job: Job| {
+            let client = handler_client.clone();
+            let a_sent_tx = a_sent_tx.clone();
+            let b_done_rx = b_done_rx.clone();
+            Box::pin(async move {
+                let _ = client.fail_job(job.key(), None).await;
+                if let Some(tx) = a_sent_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = b_done_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                JobAction::fail("a threw")
+            })
+        });
+        let job = |client: &CamundaClient| Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        let retry = client.config().job_command_retry;
+        let a = {
+            let client = client.clone();
+            let job = job(&client);
+            tokio::spawn(async move { run_job(&client, job, handler_a, retry).await })
+        };
+        bounded("handler a's command", a_sent_rx).await.unwrap();
+        let handler_b: JobHandler = Arc::new(|_job: Job| Box::pin(async { JobAction::complete() }));
+        run_job(&client, job(&client), handler_b, retry).await;
+        b_done_tx.send(()).unwrap();
+        bounded("handler a", a).await.unwrap();
+        let lines = drain_lines(&mut rest);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("/jobs/1/failure"), "{lines:?}");
+        assert!(lines[1].contains("/jobs/1/completion"), "{lines:?}");
+        assert!(client.command_ledger().is_empty());
+    }
+
+    /// Issue #228: a handler command that never left the client (authentication failed)
+    /// is not recorded, so it does not suppress the worker's automatic command.
+    #[tokio::test]
+    async fn a_handler_command_that_fails_authentication_is_not_recorded() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth = format!("http://{}/token", dead.local_addr().unwrap());
+        drop(dead);
+        let client = CamundaClient::new(
+            super::super::client::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:9")
+                .with("CAMUNDA_AUTH_STRATEGY", "OAUTH")
+                .with("CAMUNDA_OAUTH_URL", oauth)
+                .with("CAMUNDA_CLIENT_ID", "id")
+                .with("CAMUNDA_CLIENT_SECRET", "secret")
+                .with("CAMUNDA_FALCON", "false"),
+        )
+        .expect("client builds");
+        let activation = client.command_ledger().register("1");
+        for result in [
+            activation.scope(client.complete_job("1", None)).await,
+            activation.scope(client.fail_job("1", None)).await,
+            activation
+                .scope(client.throw_job_error("1", models::JobErrorRequest::new("E".into())))
+                .await,
+        ] {
+            assert!(result.is_err(), "authentication cannot succeed");
+        }
+        assert_eq!(activation.terminal_command_sent(), None);
+    }
+
+    /// Issue #228 (Falcon): a handler that sends a terminal command itself gets no
+    /// automatic frame; the consumed credit is replenished exactly once and the activation
+    /// is unregistered.
+    #[tokio::test]
+    async fn falcon_skips_the_automatic_frame_and_replenishes_one_credit() {
+        let (client, mut rest) = recording_rest_server().await;
+        let (worker, mut frames) = falcon_worker().await;
+        let handler_client = client.clone();
+        let handler: JobHandler = Arc::new(move |job: Job| {
+            let client = handler_client.clone();
+            Box::pin(async move {
+                let _ = client.complete_job(job.key(), None).await;
+                JobAction::complete()
+            })
+        });
+        let job = Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        run_job_falcon(
+            client.command_ledger().clone(),
+            Arc::new(worker),
+            job,
+            handler,
+        )
+        .await;
+        let lines = drain_lines(&mut rest);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("/jobs/1/completion"), "{lines:?}");
+        let credit = bounded("the credit frame", frames.recv()).await.unwrap();
+        assert_eq!(credit["type"], "jobCredits", "no terminal frame: {credit}");
+        assert_eq!(credit["n"], 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), frames.recv())
+                .await
+                .is_err(),
+            "exactly one frame"
+        );
+        assert!(client.command_ledger().is_empty());
     }
 
     /// Issue #228: a command for another job does not suppress this job's automatic one.

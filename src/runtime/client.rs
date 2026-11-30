@@ -923,10 +923,12 @@ impl CamundaClient {
             .as_ref()
             .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
         let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
-        // Record before sending, so an unknown outcome also stops the worker's own command.
-        self.ledger
-            .record(job_key, super::command_ledger::TerminalCommand::Complete);
-        self.complete_job_with(job_key, request, policy)
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::Complete);
+        self.complete_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
     }
@@ -936,6 +938,7 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobCompletionRequest>,
         policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
         self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
@@ -944,6 +947,9 @@ impl CamundaClient {
                 // Authenticating may refresh a token: re-check the lease cut-off after it.
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
                 }
                 let params = job_api::CompleteJobParams {
                     job_key: job_key.to_string(),
@@ -970,10 +976,12 @@ impl CamundaClient {
             .as_ref()
             .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
         let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
-        // Record before sending, so an unknown outcome also stops the worker's own command.
-        self.ledger
-            .record(job_key, super::command_ledger::TerminalCommand::Fail);
-        self.fail_job_with(job_key, request, policy)
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::Fail);
+        self.fail_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
     }
@@ -983,6 +991,7 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobFailRequest>,
         policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
         self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
@@ -991,6 +1000,9 @@ impl CamundaClient {
                 // Authenticating may refresh a token: re-check the lease cut-off after it.
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
                 }
                 let params = job_api::FailJobParams {
                     job_key: job_key.to_string(),
@@ -1014,10 +1026,12 @@ impl CamundaClient {
     ) -> Result<()> {
         let fenced = matches!(request.job_lease_token, Some(Some(_)));
         let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
-        // Record before sending, so an unknown outcome also stops the worker's own command.
-        self.ledger
-            .record(job_key, super::command_ledger::TerminalCommand::ThrowError);
-        self.throw_job_error_with(job_key, request, policy)
+        // Recorded right before dispatch, so an unknown outcome also stops the worker's own
+        // command, but a command that never left the client (e.g. failed auth) does not.
+        let pending = self
+            .ledger
+            .pending(job_key, super::command_ledger::TerminalCommand::ThrowError);
+        self.throw_job_error_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
     }
@@ -1027,6 +1041,7 @@ impl CamundaClient {
         job_key: &str,
         request: models::JobErrorRequest,
         policy: retry::JobCommandPolicy,
+        pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
         self.job_command(job_key, policy, |cutoff| {
             let request = request.clone();
@@ -1035,6 +1050,9 @@ impl CamundaClient {
                 // Authenticating may refresh a token: re-check the lease cut-off after it.
                 if cutoff.passed(self.clock.as_ref()) {
                     return Ok(retry::Attempt::PastCutoff);
+                }
+                if let Some(pending) = pending {
+                    pending.record();
                 }
                 let params = job_api::ThrowJobErrorParams {
                     job_key: job_key.to_string(),

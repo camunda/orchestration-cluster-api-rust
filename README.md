@@ -261,8 +261,10 @@ A handler returns a `JobAction`:
 through the client (`complete_job`, `fail_job` or `throw_job_error` with the job's key), the
 worker does not send the command for the returned `JobAction`, whether that is a
 completion or a `fail`/`error` from the handler's error path. The worker records each such
-command for the running activation before it is sent, so a command with an unknown outcome
-(a timeout or 504) also counts. The skip is logged at debug level. Previously the worker
+command for the running activation right before it is dispatched, so a command with an
+unknown outcome (a timeout or 504) also counts, while one that never left the client (e.g.
+authentication failed) does not. Each activation is tracked separately: a reactivation of
+the same job never inherits an earlier handler's command. The skip is logged at debug level. Previously the worker
 sent its own command as well, which the engine then rejected.
 
 The `Job` exposes `key()`, `job_type()`, `process_instance_key()`, `variables()`, and
