@@ -2308,6 +2308,41 @@ mod tests {
             assert!(result.is_ok(), "timed out waiting for {what}");
         }
 
+        /// Capture `WARN` and above emitted on this thread into a buffer, until the guard drops.
+        ///
+        /// Callsites cache whether any dispatcher wants them, and that cache is global: a
+        /// parallel test can register a callsite while no dispatcher wants it and leave it
+        /// cached as "never", dropping events the scoped subscriber should see. A global
+        /// default that is itself interested in `WARN` (and discards the output) keeps every
+        /// `WARN` callsite enabled whatever the other tests do.
+        fn capture_warnings() -> (
+            Arc<std::sync::Mutex<Vec<u8>>>,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            static GLOBAL: std::sync::Once = std::sync::Once::new();
+            GLOBAL.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::WARN)
+                        .with_writer(std::io::sink)
+                        .finish(),
+                );
+            });
+            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_writer({
+                        let logs = logs.clone();
+                        move || LogSink(logs.clone())
+                    })
+                    .finish(),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            (logs, guard)
+        }
+
         /// A `tracing` writer that appends to a shared buffer.
         struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -2363,21 +2398,7 @@ mod tests {
             // Capture warnings so the panic *reporting* is asserted as well as the survival.
             // The default subscriber is per-thread and `#[tokio::test]` runs the worker and
             // its handler tasks on this thread, so the guard sees them all.
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
-            // Callsites cache whether any subscriber wants them. One first hit by a
-            // parallel test before this scoped subscriber existed can stay cached as
-            // "never" and drop the warnings asserted here; recompute with it in place.
-            tracing::callsite::rebuild_interest_cache();
+            let (logs, _log_guard) = capture_warnings();
 
             let panicked = Arc::new(AtomicUsize::new(0));
             let completed = Arc::new(AtomicUsize::new(0));
@@ -2533,21 +2554,7 @@ mod tests {
             .await;
             let client = stub.client();
 
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
-            // Callsites cache whether any subscriber wants them. One first hit by a
-            // parallel test before this scoped subscriber existed can stay cached as
-            // "never" and drop the warnings asserted here; recompute with it in place.
-            tracing::callsite::rebuild_interest_cache();
+            let (logs, _log_guard) = capture_warnings();
 
             // One slot: serving job 3 requires the slots of jobs 1 and 2 to be released.
             let worker =
