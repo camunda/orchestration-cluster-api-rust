@@ -1106,13 +1106,12 @@ async fn run_job_falcon(
     let key = job.key().to_string();
     let activation = ledger.register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
-    if let Some(sent) = skip_automatic_command(&activation, &action) {
+    if let Some(sent) = skip_automatic_command(activation, &action) {
         log_skipped_command(&key, sent);
         // No frame is sent, so replenish the consumed delivery credit directly.
         worker.replenish(1);
         return;
     }
-    drop(activation);
     apply_action_falcon(&worker, &key, action);
 }
 
@@ -1189,11 +1188,10 @@ async fn run_job(
         .command_ledger()
         .register(&key, lease_token.as_deref());
     let action = activation.scope(handler(job)).await;
-    if let Some(sent) = skip_automatic_command(&activation, &action) {
+    if let Some(sent) = skip_automatic_command(activation, &action) {
         log_skipped_command(&key, sent);
         return;
     }
-    drop(activation);
     // A job-command error is only logged: it never turns into a failJob.
     let ctx = CommandContext {
         lease_token: lease_token.as_deref(),
@@ -1218,11 +1216,14 @@ fn log_skipped_command(job_key: &str, sent: TerminalCommand) {
 
 /// The terminal command the handler already sent for this job itself, when the worker must
 /// therefore skip its automatic command. `Leave` sends nothing, so it is never skipped.
-fn skip_automatic_command(activation: &Activation, action: &JobAction) -> Option<TerminalCommand> {
+/// Consumes the activation: the check and its unregistration happen under one ledger lock,
+/// so a handler-spawned command cannot be recorded between them.
+fn skip_automatic_command(activation: Activation, action: &JobAction) -> Option<TerminalCommand> {
+    let sent = activation.finish();
     if matches!(action, JobAction::Leave) {
         return None;
     }
-    activation.terminal_command_sent()
+    sent
 }
 
 /// Convert a JSON value into a `serde_json` object map (dropping non-objects).
@@ -2260,8 +2261,60 @@ mod tests {
         );
         assert_eq!(activation.terminal_command_sent(), None);
         assert_eq!(
-            skip_automatic_command(&activation, &JobAction::complete()),
+            skip_automatic_command(activation, &JobAction::complete()),
             None
+        );
+    }
+
+    /// Issue #232: a terminal command answered with a redirect whose target refuses the
+    /// connection was sent (the server answered the original request), so its connect
+    /// failure counts as sent, never as not-sent.
+    #[tokio::test]
+    async fn a_connect_failure_after_a_redirect_counts_as_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    let _ = sock.read(&mut tmp).await;
+                    let response = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: \
+                         http://{dead_addr}/v2/jobs/1/failure\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let client = CamundaClient::new(
+            super::super::client::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "false"),
+        )
+        .expect("client builds");
+        let activation = client.command_ledger().register("1", Some("tok"));
+        let request = models::JobFailRequest {
+            job_lease_token: Some(Some(models::JobLeaseToken::assume_exists("tok"))),
+            ..Default::default()
+        };
+        let result = bounded(
+            "the redirected fail",
+            activation.scope(client.fail_job("1", Some(request))),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the redirect target refuses the connection"
+        );
+        assert_eq!(
+            skip_automatic_command(activation, &JobAction::complete()),
+            Some(TerminalCommand::Fail)
         );
     }
 
@@ -2292,9 +2345,10 @@ mod tests {
         );
         // No automatic command (in particular no failJob) follows an unknown outcome.
         assert_eq!(
-            skip_automatic_command(&b, &JobAction::fail("threw")),
+            skip_automatic_command(b, &JobAction::fail("threw")),
             Some(TerminalCommand::Fail)
         );
+        let b = client.command_ledger().register("1", Some("b"));
         let _ = a.scope(client.fail_job("1", Some(fail("stale")))).await;
         assert_eq!(
             a.terminal_command_sent(),

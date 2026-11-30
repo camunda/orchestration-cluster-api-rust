@@ -250,6 +250,7 @@ impl Activation {
 
     /// The first terminal command the handler sent (or may have sent) for this activation,
     /// if any. A command recorded as [`DispatchState::NotSent`] does not count.
+    #[cfg(test)]
     pub(crate) fn terminal_command_sent(&self) -> Option<TerminalCommand> {
         self.commands()
             .into_iter()
@@ -257,7 +258,27 @@ impl Activation {
             .map(|(c, _)| c)
     }
 
+    /// Unregister this activation and return the first terminal command that counts as
+    /// sent, both under one ledger lock. A handler-spawned command recorded before this
+    /// call is seen; one recorded after it finds no live activation and marks nothing, so
+    /// no command can slip in between the check and the removal.
+    pub(crate) fn finish(self) -> Option<TerminalCommand> {
+        let mut entries = self.ledger.lock();
+        let activations = entries.get_mut(&self.job_key)?;
+        let sent = activations.remove(&self.id).and_then(|e| {
+            e.commands
+                .into_iter()
+                .find(|(_, _, s)| s.counts_as_sent())
+                .map(|(_, c, _)| c)
+        });
+        if activations.is_empty() {
+            entries.remove(&self.job_key);
+        }
+        sent
+    }
+
     /// Every command recorded for this activation, with its dispatch state.
+    #[cfg(test)]
     pub(crate) fn commands(&self) -> Vec<(TerminalCommand, DispatchState)> {
         self.ledger
             .lock()
@@ -475,6 +496,25 @@ mod tests {
 
     /// Issue #232: a pre-dispatch failure is recorded as not-sent and stays retryable: a
     /// retry that reaches the server counts as sent, and a response is never undone.
+    /// Finishing an activation checks and unregisters it under one lock: a command
+    /// recorded before is seen, one recorded after marks nothing.
+    #[tokio::test]
+    async fn finish_is_atomic_with_unregistration() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1", Some("t"));
+        ledger
+            .pending("1", Some("t"), TerminalCommand::Fail)
+            .record();
+        assert_eq!(a.finish(), Some(TerminalCommand::Fail));
+        assert!(ledger.is_empty());
+        let b = ledger.register("1", Some("u"));
+        assert_eq!(b.finish(), None);
+        ledger
+            .pending("1", Some("u"), TerminalCommand::Complete)
+            .record();
+        assert!(ledger.is_empty(), "a late command marks nothing");
+    }
+
     #[tokio::test]
     async fn a_pre_dispatch_failure_is_not_sent_and_retryable() {
         let ledger = CommandLedger::default();
