@@ -242,7 +242,10 @@ merged to a release branch:
 `scripts/set-release-version.sh` (both crates, the client path dependency, `packageVersion`
 and `Cargo.lock`), commits `chore(release): X.Y.Z` with a `CHANGELOG.md` entry, pushes the
 `vX.Y.Z` tag and creates the GitHub Release. The tag triggers `release.yml`, which publishes
-to crates.io. **Never bump versions or push `v*` tags by hand.**
+to crates.io. Its `verify` job (tag/version check, tests, API compatibility gate) runs in
+parallel with the shared security gate, and `publish` needs both. Only `publish` requests a
+crates.io token and holds the registry secret; the security gate also has `id-token: write`,
+used only by its `collect` job to log in to Vault. **Never bump versions or push `v*` tags by hand.**
 
 The workflow runs as the `camunda-sdk-automation` app, which bypasses the branch rulesets,
 and reads the repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (the newest `stable/N`).
