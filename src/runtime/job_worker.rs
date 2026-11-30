@@ -2554,6 +2554,14 @@ mod tests {
                 || stub.completions() >= 3 * attempts,
             )
             .await;
+            // The stub counts a completion when the request arrives, but the exhaustion
+            // warning is logged only after that last response is processed. Stopping the
+            // worker before then can drop job 3's warning, so wait for it.
+            wait_for(client.clock(), "job 3's exhaustion warning", || {
+                String::from_utf8_lossy(&logs.lock().unwrap())
+                    .contains("job 3: completeJob outcome unknown after")
+            })
+            .await;
             handle.stop();
             shutdown_within(handle, "the worker to shut down after unknown outcomes").await;
 
