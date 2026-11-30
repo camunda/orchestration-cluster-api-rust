@@ -977,8 +977,7 @@ impl CamundaClient {
                 let result = result.map_err(CamundaError::from);
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
-                result?;
-                Ok(retry::Attempt::Sent)
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -1040,8 +1039,7 @@ impl CamundaClient {
                 let result = result.map_err(CamundaError::from);
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
-                result?;
-                Ok(retry::Attempt::Sent)
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -1106,8 +1104,7 @@ impl CamundaClient {
                 let result = result.map_err(CamundaError::from);
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
-                result?;
-                Ok(retry::Attempt::Sent)
+                finish_attempt(result, pre_dispatch_known)
             }
         })
         .await
@@ -1292,7 +1289,7 @@ tokio::task_local! {
 fn observed_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let _ = REDIRECTED.try_with(|r| r.set(true));
-        if attempt.previous().len() >= 10 {
+        if attempt.previous().len() > 10 {
             attempt.error("too many redirects")
         } else {
             attempt.follow()
@@ -1340,6 +1337,22 @@ fn preflight_job_command<B: serde::Serialize>(
     }
     req.build().map_err(CamundaError::Network)?;
     Ok(())
+}
+
+/// Map a terminal attempt's result for the retry loop. A connect failure that is not known
+/// to be pre-dispatch (a redirect was followed, or the client cannot report redirects) has
+/// an unknown outcome: the original request was sent, so it must not be retried as safe.
+fn finish_attempt(
+    result: std::result::Result<(), CamundaError>,
+    pre_dispatch_known: bool,
+) -> Result<retry::Attempt> {
+    match result {
+        Ok(()) => Ok(retry::Attempt::Sent),
+        Err(CamundaError::Network(e)) if e.is_connect() && !pre_dispatch_known => {
+            Ok(retry::Attempt::Unknown(CamundaError::Network(e)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Settle a handler command's ledger entry after an attempt. A connect failure is

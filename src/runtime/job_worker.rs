@@ -2318,6 +2318,59 @@ mod tests {
         );
     }
 
+    /// Issue #232: an unfenced fail redirected to a refused connection has an unknown
+    /// outcome (the original request was sent), so it is not retried as a safe connect
+    /// failure: the original endpoint is called exactly once.
+    #[tokio::test]
+    async fn an_unfenced_redirected_fail_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    let _ = sock.read(&mut tmp).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: \
+                         http://{dead_addr}/v2/jobs/1/failure\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let client = CamundaClient::new(
+            super::super::client::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "false"),
+        )
+        .expect("client builds");
+        let result = bounded(
+            "the unfenced redirected fail",
+            client.fail_job("1", Some(models::JobFailRequest::default())),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the redirect target refuses the connection"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no retry of an unknown outcome"
+        );
+    }
+
     /// Issue #232: tracking is keyed by job key and lease token. With two overlapping
     /// activations, a command sent from outside any handler scope (a spawned task) marks
     /// only the activation holding its lease token; a stale token marks neither.
