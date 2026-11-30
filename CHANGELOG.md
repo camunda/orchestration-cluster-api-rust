@@ -1,3 +1,10 @@
+# [11.0.0-alpha.12](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.11...v11.0.0-alpha.12) (2026-11-30)
+
+
+### Bug Fixes
+
+* **worker:** key handler command tracking by lease token and record pre-dispatch failures as not sent ([#234](https://github.com/camunda/orchestration-cluster-api-rust/issues/234)) ([8d95770](https://github.com/camunda/orchestration-cluster-api-rust/commit/8d9577063ef688a16bea72aa888518dc12e18c87)), closes [#232](https://github.com/camunda/orchestration-cluster-api-rust/issues/232)
+
 # [11.0.0-alpha.11](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.10...v11.0.0-alpha.11) (2026-11-30)
 
 
