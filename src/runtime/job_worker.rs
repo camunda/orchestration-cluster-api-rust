@@ -1104,7 +1104,7 @@ async fn run_job_falcon(
     handler: JobHandler,
 ) {
     let key = job.key().to_string();
-    let activation = ledger.register(&key);
+    let activation = ledger.register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(&activation, &action) {
         log_skipped_command(&key, sent);
@@ -1185,7 +1185,9 @@ async fn run_job(
     // can present it back and be accepted for a leased job.
     let lease_token = job.lease_token().map(str::to_owned);
     let deadline_ms = job.inner.deadline;
-    let activation = client.command_ledger().register(&key);
+    let activation = client
+        .command_ledger()
+        .register(&key, lease_token.as_deref());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(&activation, &action) {
         log_skipped_command(&key, sent);
@@ -2212,7 +2214,7 @@ mod tests {
                 .with("CAMUNDA_FALCON", "false"),
         )
         .expect("client builds");
-        let activation = client.command_ledger().register("1");
+        let activation = client.command_ledger().register("1", None);
         for result in [
             activation.scope(client.complete_job("1", None)).await,
             activation.scope(client.fail_job("1", None)).await,
@@ -2223,6 +2225,87 @@ mod tests {
             assert!(result.is_err(), "authentication cannot succeed");
         }
         assert_eq!(activation.terminal_command_sent(), None);
+    }
+
+    /// Issue #232: a handler command that fails before dispatch (the connection is
+    /// refused) is recorded as not-sent: it is retryable and never suppresses the worker's
+    /// automatic command.
+    #[tokio::test]
+    async fn a_handler_command_that_fails_before_dispatch_is_not_sent() {
+        use super::super::command_ledger::DispatchState;
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let client = CamundaClient::new(
+            super::super::client::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", rest)
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "false"),
+        )
+        .expect("client builds");
+        let activation = client.command_ledger().register("1", Some("tok"));
+        let request = models::JobFailRequest {
+            job_lease_token: Some(Some(models::JobLeaseToken::assume_exists("tok"))),
+            ..Default::default()
+        };
+        let result = bounded(
+            "the refused fail",
+            activation.scope(client.fail_job("1", Some(request))),
+        )
+        .await;
+        assert!(result.is_err(), "the connection is refused");
+        assert_eq!(
+            activation.commands(),
+            vec![(TerminalCommand::Fail, DispatchState::NotSent)]
+        );
+        assert_eq!(activation.terminal_command_sent(), None);
+        assert_eq!(
+            skip_automatic_command(&activation, &JobAction::complete()),
+            None
+        );
+    }
+
+    /// Issue #232: tracking is keyed by job key and lease token. With two overlapping
+    /// activations, a command sent from outside any handler scope (a spawned task) marks
+    /// only the activation holding its lease token; a stale token marks neither.
+    #[tokio::test]
+    async fn overlapping_leased_activations_are_matched_by_lease_token() {
+        use super::super::command_ledger::DispatchState;
+        let (client, mut rest) = recording_rest_server_with_status(504).await;
+        let a = client.command_ledger().register("1", Some("a"));
+        let b = client.command_ledger().register("1", Some("b"));
+        let fail = |token: &str| models::JobFailRequest {
+            job_lease_token: Some(Some(models::JobLeaseToken::assume_exists(token))),
+            ..Default::default()
+        };
+        let spawned = {
+            let client = client.clone();
+            let request = fail("b");
+            tokio::spawn(async move { client.fail_job("1", Some(request)).await })
+        };
+        assert!(bounded("b's fail", spawned).await.unwrap().is_err());
+        assert_eq!(a.terminal_command_sent(), None);
+        assert_eq!(
+            b.commands(),
+            vec![(TerminalCommand::Fail, DispatchState::Unknown)],
+            "an unknown outcome counts as sent"
+        );
+        // No automatic command (in particular no failJob) follows an unknown outcome.
+        assert_eq!(
+            skip_automatic_command(&b, &JobAction::fail("threw")),
+            Some(TerminalCommand::Fail)
+        );
+        let _ = a.scope(client.fail_job("1", Some(fail("stale")))).await;
+        assert_eq!(
+            a.terminal_command_sent(),
+            None,
+            "a stale token marks nothing"
+        );
+        drop((a, b));
+        assert!(client.command_ledger().is_empty());
+        // A fenced fail is retried after an unknown outcome; every attempt is a failure.
+        let lines = drain_lines(&mut rest);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains("/jobs/1/failure")));
     }
 
     /// Issue #228 (Falcon): a handler that sends a terminal command itself gets no

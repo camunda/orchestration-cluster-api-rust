@@ -919,15 +919,20 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobCompletionRequest>,
     ) -> Result<()> {
-        let fenced = request
+        let lease = request
             .as_ref()
-            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+            .and_then(|r| r.job_lease_token.clone().flatten())
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::Complete, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::Complete);
+        let pending = self.ledger.pending(
+            job_key,
+            lease,
+            super::command_ledger::TerminalCommand::Complete,
+        );
         self.complete_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -976,15 +981,18 @@ impl CamundaClient {
         job_key: &str,
         request: Option<models::JobFailRequest>,
     ) -> Result<()> {
-        let fenced = request
+        let lease = request
             .as_ref()
-            .is_some_and(|r| matches!(r.job_lease_token, Some(Some(_))));
+            .and_then(|r| r.job_lease_token.clone().flatten())
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::Fail, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::Fail);
+        let pending =
+            self.ledger
+                .pending(job_key, lease, super::command_ledger::TerminalCommand::Fail);
         self.fail_job_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -1032,13 +1040,21 @@ impl CamundaClient {
         job_key: &str,
         request: models::JobErrorRequest,
     ) -> Result<()> {
-        let fenced = matches!(request.job_lease_token, Some(Some(_)));
+        let lease = request
+            .job_lease_token
+            .clone()
+            .flatten()
+            .map(|t| t.value().to_owned());
+        let lease = lease.as_deref();
+        let fenced = lease.is_some();
         let policy = self.direct_policy(retry::JobCommandKind::ThrowError, fenced);
         // Recorded right before dispatch, so an unknown outcome also stops the worker's own
         // command, but a command that never left the client (e.g. failed auth) does not.
-        let pending = self
-            .ledger
-            .pending(job_key, super::command_ledger::TerminalCommand::ThrowError);
+        let pending = self.ledger.pending(
+            job_key,
+            lease,
+            super::command_ledger::TerminalCommand::ThrowError,
+        );
         self.throw_job_error_with(job_key, request, policy, Some(&pending))
             .await
             .into_result()
@@ -1246,18 +1262,22 @@ impl super::clock::ClockController for CamundaClient {
     }
 }
 
-/// Keep or revert a handler command's ledger marks after an attempt: only a connect
-/// failure (the request never left the client) reverts them. Every HTTP response,
-/// including a retryable 429/503, means the command was sent, so the marks stay.
+/// Settle a handler command's ledger entry after an attempt. A connect failure (the
+/// request never left the client) is not-sent, so it never suppresses the worker's own
+/// command. Every HTTP response, including a retryable 429/503, means it was sent; an
+/// unknown outcome (504, a post-send network error) counts as sent too.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
 ) {
+    use super::command_ledger::DispatchState;
     let Some(pending) = pending else { return };
-    match result {
-        Err(CamundaError::Network(e)) if e.is_connect() => pending.discard(),
-        _ => pending.confirm(),
-    }
+    pending.settle(match result {
+        Err(CamundaError::Network(e)) if e.is_connect() => DispatchState::NotSent,
+        Err(e) if retry::is_unknown_outcome(e) => DispatchState::Unknown,
+        Ok(()) | Err(CamundaError::Api { .. }) => DispatchState::Sent,
+        Err(_) => DispatchState::Unknown,
+    });
 }
 
 #[cfg(test)]
@@ -1269,13 +1289,13 @@ mod tests {
         use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
         for status in [429u16, 503] {
             let ledger = CommandLedger::default();
-            let act = ledger.register("1");
-            let pending = ledger.pending("1", TerminalCommand::Complete);
+            let act = ledger.register("1", None);
+            let pending = ledger.pending("1", None, TerminalCommand::Complete);
             pending.record();
             let err = super::CamundaError::Api { status, body: None };
             super::settle_pending(Some(&pending), &Err(err));
             pending.record();
-            pending.discard();
+            pending.settle(crate::runtime::command_ledger::DispatchState::NotSent);
             assert_eq!(
                 act.terminal_command_sent(),
                 Some(TerminalCommand::Complete),
