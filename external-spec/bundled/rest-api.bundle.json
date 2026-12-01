@@ -29544,7 +29544,8 @@
           "USER",
           "USER_TASK",
           "VARIABLE",
-          "CLIENT"
+          "CLIENT",
+          "PROBE"
         ]
       },
       "AuditLogOperationTypeEnum": {
@@ -46660,7 +46661,7 @@
           },
           "variables": {
             "additionalProperties": true,
-            "description": "All the variables visible in the root scope.",
+            "description": "The result variables of the process instance. Only filled when the request sets\n`awaitCompletion` to `true`; otherwise this is an empty object. Use `fetchVariables`\nto limit which variables are returned.\n",
             "type": "object"
           },
           "processDefinitionKey": {
@@ -51963,6 +51964,7 @@
           "JOB_FAILURE",
           "JOB_ERROR",
           "EXECUTION_LISTENER_COMPLETION",
+          "TASK_LISTENER_COMPLETION",
           "MESSAGE_CORRELATION",
           "SIGNAL_BROADCAST",
           "CONDITIONAL_EVALUATION",

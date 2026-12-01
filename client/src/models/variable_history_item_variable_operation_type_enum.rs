@@ -31,6 +31,8 @@ pub enum VariableHistoryItemVariableOperationTypeEnum {
     JobError,
     #[serde(rename = "EXECUTION_LISTENER_COMPLETION")]
     ExecutionListenerCompletion,
+    #[serde(rename = "TASK_LISTENER_COMPLETION")]
+    TaskListenerCompletion,
     #[serde(rename = "MESSAGE_CORRELATION")]
     MessageCorrelation,
     #[serde(rename = "SIGNAL_BROADCAST")]
@@ -80,6 +82,7 @@ impl std::fmt::Display for VariableHistoryItemVariableOperationTypeEnum {
             Self::JobFailure => write!(f, "JOB_FAILURE"),
             Self::JobError => write!(f, "JOB_ERROR"),
             Self::ExecutionListenerCompletion => write!(f, "EXECUTION_LISTENER_COMPLETION"),
+            Self::TaskListenerCompletion => write!(f, "TASK_LISTENER_COMPLETION"),
             Self::MessageCorrelation => write!(f, "MESSAGE_CORRELATION"),
             Self::SignalBroadcast => write!(f, "SIGNAL_BROADCAST"),
             Self::ConditionalEvaluation => write!(f, "CONDITIONAL_EVALUATION"),
