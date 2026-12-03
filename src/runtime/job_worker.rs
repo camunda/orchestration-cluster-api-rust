@@ -3709,6 +3709,40 @@ mod tests {
             }
         }
 
+        /// Capture WARN and above on the current thread until the guard drops.
+        ///
+        /// A per-thread subscriber alone is flaky under the parallel test harness. While
+        /// it is the only live dispatcher, tracing-core takes a "just one" shortcut: a
+        /// callsite first hit on another thread (another test, with no subscriber) caches
+        /// `Interest::never` for every thread, so this subscriber never sees that event
+        /// (tokio-rs/tracing#3611). Two dispatchers that live for the whole process keep
+        /// the shortcut off, so every registration consults every live subscriber.
+        fn capture_warnings() -> (
+            Arc<std::sync::Mutex<Vec<u8>>>,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            static KEEP_INTEREST_RESOLUTION_GLOBAL: std::sync::LazyLock<[tracing::Dispatch; 2]> =
+                std::sync::LazyLock::new(|| {
+                    std::array::from_fn(|_| {
+                        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new())
+                    })
+                });
+            std::sync::LazyLock::force(&KEEP_INTEREST_RESOLUTION_GLOBAL);
+
+            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_writer({
+                        let logs = logs.clone();
+                        move || LogSink(logs.clone())
+                    })
+                    .finish(),
+            );
+            (logs, guard)
+        }
+
         /// Await a worker's graceful shutdown under the same bound as [`wait_for`], so a
         /// shutdown that stalls fails the test with a named reason instead of hanging the
         /// suite. `tokio::time::timeout` is an I/O bound, not cadence, so it is not banned.
@@ -3750,17 +3784,7 @@ mod tests {
             // Capture warnings so the panic *reporting* is asserted as well as the survival.
             // The default subscriber is per-thread and `#[tokio::test]` runs the worker and
             // its handler tasks on this thread, so the guard sees them all.
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
+            let (logs, _log_guard) = capture_warnings();
 
             let panicked = Arc::new(AtomicUsize::new(0));
             let completed = Arc::new(AtomicUsize::new(0));
@@ -3916,17 +3940,7 @@ mod tests {
             .await;
             let client = stub.client();
 
-            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let _log_guard = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_max_level(tracing::Level::WARN)
-                    .with_writer({
-                        let logs = logs.clone();
-                        move || LogSink(logs.clone())
-                    })
-                    .finish(),
-            );
+            let (logs, _log_guard) = capture_warnings();
 
             // One slot: serving job 3 requires the slots of jobs 1 and 2 to be released.
             let worker =
