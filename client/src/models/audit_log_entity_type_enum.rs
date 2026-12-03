@@ -45,6 +45,8 @@ pub enum AuditLogEntityTypeEnum {
     Variable,
     #[serde(rename = "CLIENT")]
     Client,
+    #[serde(rename = "PROBE")]
+    Probe,
 }
 
 impl std::fmt::Display for AuditLogEntityTypeEnum {
@@ -65,6 +67,7 @@ impl std::fmt::Display for AuditLogEntityTypeEnum {
             Self::UserTask => write!(f, "USER_TASK"),
             Self::Variable => write!(f, "VARIABLE"),
             Self::Client => write!(f, "CLIENT"),
+            Self::Probe => write!(f, "PROBE"),
         }
     }
 }

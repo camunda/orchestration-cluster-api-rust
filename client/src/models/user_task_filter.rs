@@ -83,6 +83,12 @@ pub struct UserTaskFilter {
     /// The key of the process instance.
     #[serde(rename = "processInstanceKey", skip_serializing_if = "Option::is_none")]
     pub process_instance_key: Option<Box<models::ProcessInstanceKeyFilterProperty>>,
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. Filters user tasks belonging to a specific call hierarchy, including user tasks of called process instances. User tasks created before version 8.9 do not have a root process instance key and are not matched by this filter.
+    #[serde(
+        rename = "rootProcessInstanceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKeyFilterProperty>>,
     /// The key of the element instance.
     #[serde(rename = "elementInstanceKey", skip_serializing_if = "Option::is_none")]
     pub element_instance_key: Option<Box<models::ElementInstanceKey>>,
@@ -118,6 +124,7 @@ impl UserTaskFilter {
             user_task_key: None,
             process_definition_key: None,
             process_instance_key: None,
+            root_process_instance_key: None,
             element_instance_key: None,
             tags: None,
             dollar_or: None,
