@@ -12,6 +12,7 @@
 | JobFailure | JOB_FAILURE |
 | JobError | JOB_ERROR |
 | ExecutionListenerCompletion | EXECUTION_LISTENER_COMPLETION |
+| TaskListenerCompletion | TASK_LISTENER_COMPLETION |
 | MessageCorrelation | MESSAGE_CORRELATION |
 | SignalBroadcast | SIGNAL_BROADCAST |
 | ConditionalEvaluation | CONDITIONAL_EVALUATION |
