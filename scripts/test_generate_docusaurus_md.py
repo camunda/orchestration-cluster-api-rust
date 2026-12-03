@@ -391,6 +391,14 @@ class LinkRewritingTest(unittest.TestCase):
         self.assertIn("orchestration-cluster-api-rest", out)
         self.assertNotIn("camunda-api-rest", out)
 
+    def test_folder_named_pages_link_to_the_nested_file(self):
+        out = gen._rewrite_docs_links(
+            "[x](https://docs.camunda.io/docs/components/modeler/bpmn/ad-hoc-subprocesses/)", 2
+        )
+        self.assertEqual(
+            out, "[x](../../components/modeler/bpmn/ad-hoc-subprocesses/ad-hoc-subprocesses.md)"
+        )
+
     def test_depth_controls_the_relative_prefix(self):
         for depth in (1, 2, 3):
             with self.subTest(depth=depth):
