@@ -61,9 +61,15 @@ async fn default_client_negotiates_x25519mlkem768() {
             .with("CAMUNDA_MTLS_CA", cert_pem),
     )
     .unwrap();
-    // The response is irrelevant; the request only has to complete a TLS handshake.
-    let _ = client.get_license().await;
-
-    let group = rx.await.expect("TLS handshake did not complete");
+    // The response is irrelevant; the request only has to complete a TLS handshake. Bound
+    // both the request and the receive: if the request fails before reaching the listener
+    // (e.g. an inherited proxy), the server task never sends and `rx` would wait forever.
+    let (request, received) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(client.get_license(), rx)
+    })
+    .await
+    .expect("TLS handshake timed out");
+    let group = received
+        .unwrap_or_else(|_| panic!("TLS handshake did not complete; request result: {request:?}"));
     assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
 }
