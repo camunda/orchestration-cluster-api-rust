@@ -4,7 +4,10 @@
 //! key enable mutual TLS, and a CA certificate enables trusting a private certificate
 //! authority. Inline PEM values take precedence over `*_PATH` file locations.
 //!
-//! The TLS backend is selected by crate feature: `native-tls` (default) or `rustls`.
+//! The TLS backend is selected by crate feature: `rustls` (default, aws-lc-rs provider,
+//! prefers the post-quantum hybrid X25519MLKEM768) or `native-tls`. This module never pins
+//! TLS versions, key-exchange groups or cipher suites; `tests/tls_pinning_guard.rs` fails
+//! if SDK code does.
 
 use super::config::TlsConfig;
 use super::errors::{CamundaError, Result};
@@ -92,7 +95,7 @@ fn build_identity(
     _passphrase: Option<&str>,
 ) -> Result<reqwest::Identity> {
     Err(CamundaError::config(
-        "mutual TLS requires a TLS backend; build with the `native-tls` (default) or `rustls` feature",
+        "mutual TLS requires a TLS backend; build with the `rustls` (default) or `native-tls` feature",
     ))
 }
 
@@ -252,7 +255,8 @@ mod tests {
     /// added. Which behaviour is correct (and whether the SDK should validate the PEM itself
     /// so both backends agree) is a decision beyond this test-coverage change, so the test
     /// pins what actually happens today and makes any future change to it visible in a diff.
-    /// CI builds default features only, so without this the `rustls` side goes unexercised.
+    /// CI builds default features (`rustls`) only, so the `native-tls` test above runs only in
+    /// a `--no-default-features --features native-tls` build.
     #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
     #[test]
     fn malformed_ca_pem_is_accepted_at_configuration_time_on_rustls() {
