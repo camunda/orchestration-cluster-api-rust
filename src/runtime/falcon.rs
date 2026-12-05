@@ -84,7 +84,16 @@ pub fn command_stream_enabled() -> bool {
 /// disabled by config, when the gateway is not reachable over plaintext `ws://`, or on
 /// any error — in every case the caller falls back to REST, so detection never fails a
 /// request.
-pub async fn detect(rest_address: &str, exact: bool, http: &reqwest::Client) -> Option<FalconCaps> {
+///
+/// `bearer` is the static bearer token (the `BEARER` strategy): when set the probe carries
+/// `Authorization: Bearer <token>`, which a Nano >= 0.16.0 gateway requires from
+/// non-loopback peers.
+pub async fn detect(
+    rest_address: &str,
+    exact: bool,
+    http: &reqwest::Client,
+    bearer: Option<&str>,
+) -> Option<FalconCaps> {
     if !command_stream_enabled() {
         return None;
     }
@@ -93,7 +102,11 @@ pub async fn detect(rest_address: &str, exact: bool, http: &reqwest::Client) -> 
         return None;
     }
     let url = format!("{}/topology", rest_address.trim_end_matches('/'));
-    let resp = http.get(&url).send().await.ok()?;
+    let mut req = http.get(&url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -245,8 +258,18 @@ type DialPair = (
 /// alive (it discards them before the client hooks); every other text frame is forwarded
 /// as parsed JSON. When the socket closes or errors, the frame channel ends (`recv()`
 /// yields `None`), which the supervisor treats as a disconnect.
-async fn dial(url: &str) -> Result<DialPair> {
-    let (ws, _resp) = tokio_tungstenite::connect_async(url)
+async fn dial(url: &str, bearer: Option<&str>) -> Result<DialPair> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| CamundaError::Config(format!("falcon connect failed: {e}")))?;
+    if let Some(token) = bearer {
+        let value = format!("Bearer {token}").parse().map_err(|_| {
+            CamundaError::Config("falcon connect failed: invalid bearer token header".into())
+        })?;
+        request.headers_mut().insert("authorization", value);
+    }
+    let (ws, _resp) = tokio_tungstenite::connect_async(request)
         .await
         .map_err(|e| CamundaError::Config(format!("falcon connect failed: {e}")))?;
     let (mut sink, mut stream) = ws.split();
@@ -360,6 +383,8 @@ struct LinkInner {
     connects: AtomicU64,
     /// Picks the endpoint to dial on each (re)connect.
     random: Arc<dyn Random>,
+    /// Static bearer token sent on every WebSocket upgrade (`BEARER` strategy).
+    bearer: Option<String>,
 }
 
 /// A command-stream link that transparently fails over across a directory of nodes.
@@ -381,6 +406,7 @@ impl SupervisedLink {
         endpoints: Vec<String>,
         hooks: LinkHooks,
         random: Arc<dyn Random>,
+        bearer: Option<String>,
     ) -> Result<SupervisedLink> {
         debug_assert!(!endpoints.is_empty());
         let inner = Arc::new(LinkInner {
@@ -389,6 +415,7 @@ impl SupervisedLink {
             current: Mutex::new(None),
             connects: AtomicU64::new(0),
             random,
+            bearer,
         });
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let sup = inner.clone();
@@ -444,7 +471,7 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
             inner.random.next_f64(),
         )
         .to_string();
-        match dial(&url).await {
+        match dial(&url, inner.bearer.as_deref()).await {
             Ok((tx, mut frames)) => {
                 *inner.writer.lock().unwrap() = Some(tx.clone());
                 *inner.current.lock().unwrap() = Some(url.clone());
@@ -603,6 +630,7 @@ impl FalconProducer {
     pub async fn start(
         endpoints: Vec<String>,
         random: Arc<dyn Random>,
+        bearer: Option<String>,
     ) -> Result<Arc<FalconProducer>> {
         let shared = Arc::new(ProducerShared {
             credits: AtomicI64::new(0),
@@ -620,7 +648,7 @@ impl FalconProducer {
             on_connect: Box::new(|_tx| {}),
             on_disconnect: Box::new(move || disc_shared.on_disconnect()),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
 
         Ok(Arc::new(FalconProducer {
             link,
@@ -796,6 +824,15 @@ pub struct FalconStreamWorker {
     job_type: String,
 }
 
+/// How a command-stream link dials: the endpoint picker and the optional static bearer
+/// token sent on every WebSocket upgrade.
+pub struct LinkSettings {
+    /// Picks the endpoint to dial on each (re)connect.
+    pub random: Arc<dyn Random>,
+    /// Static bearer token (`BEARER` strategy).
+    pub bearer: Option<String>,
+}
+
 impl FalconStreamWorker {
     /// Connect over the failover directory `endpoints` (≥1), subscribe to `job_type`, and
     /// start buffering pushed jobs. On failover the subscription is automatically re-sent to
@@ -807,8 +844,9 @@ impl FalconStreamWorker {
         fetch_variable: Option<Vec<String>>,
         timeout_ms: Option<u64>,
         worker: Option<String>,
-        random: Arc<dyn Random>,
+        link: LinkSettings,
     ) -> Result<FalconStreamWorker> {
+        let LinkSettings { random, bearer } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
 
         let on_frame = move |frame: &Value| {
@@ -848,7 +886,7 @@ impl FalconStreamWorker {
             on_connect: Box::new(on_connect),
             on_disconnect: Box::new(|| {}),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
 
         Ok(FalconStreamWorker {
             link,
@@ -1116,13 +1154,13 @@ mod tests {
         let eps = vec!["ws://127.0.0.1:1/falcon".to_string(), live];
 
         assert!(
-            FalconProducer::start(eps.clone(), Arc::new(Fixed(0.9)))
+            FalconProducer::start(eps.clone(), Arc::new(Fixed(0.9)), None)
                 .await
                 .is_ok(),
             "a draw selecting the live node should connect"
         );
         assert!(
-            FalconProducer::start(eps, Arc::new(Fixed(0.1)))
+            FalconProducer::start(eps, Arc::new(Fixed(0.1)), None)
                 .await
                 .is_err(),
             "a draw selecting the dead node should fail the first dial"
@@ -1145,5 +1183,85 @@ mod tests {
             link_idle_inner(15_000, Some(1_234)),
             Duration::from_millis(1_234)
         );
+    }
+
+    /// The topology probe carries the static bearer token when one is configured.
+    #[tokio::test]
+    async fn detect_sends_the_bearer_token_on_the_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"brokers":[],"nano":{"falconPath":"/falcon"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        let caps = detect(
+            &format!("http://{addr}/v2"),
+            false,
+            &reqwest::Client::new(),
+            Some("probe-token"),
+        )
+        .await;
+        let head = server.await.unwrap();
+        assert!(
+            head.contains("authorization: bearer probe-token"),
+            "probe lacked the bearer header: {head}"
+        );
+        // Detection itself is unaffected by the header (and is skipped if disabled by env).
+        if command_stream_enabled() {
+            assert!(caps.is_some());
+        }
+    }
+
+    /// The Falcon WebSocket upgrade request carries the static bearer token.
+    // The handshake callback's `Err` type is fixed by tungstenite's `Callback` trait.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn falcon_upgrade_sends_the_bearer_token() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/falcon", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = oneshot::channel::<Option<String>>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen_tx = Some(seen_tx);
+            let cb = |req: &Request, resp: Response| {
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                if let Some(tx) = seen_tx.take() {
+                    let _ = tx.send(auth);
+                }
+                Ok(resp)
+            };
+            if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await {
+                while ws.next().await.is_some() {}
+            }
+        });
+        let _producer = FalconProducer::start(
+            vec![url],
+            Arc::new(Fixed(0.5)),
+            Some("ws-token".to_string()),
+        )
+        .await
+        .expect("connects");
+        assert_eq!(seen_rx.await.unwrap().as_deref(), Some("Bearer ws-token"));
     }
 }

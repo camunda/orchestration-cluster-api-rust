@@ -1,10 +1,12 @@
 //! Authentication strategies and token management.
 //!
-//! Supports three strategies, selected via `CAMUNDA_AUTH_STRATEGY`:
+//! Supports four strategies, selected via `CAMUNDA_AUTH_STRATEGY`:
 //!
 //! * [`AuthStrategy::OAuth`] — OAuth 2.0 client-credentials grant. Tokens are fetched
 //!   from `CAMUNDA_OAUTH_URL`, cached in memory, and refreshed shortly before expiry.
 //! * [`AuthStrategy::Basic`] — HTTP Basic authentication.
+//! * [`AuthStrategy::Bearer`] — a static bearer token (`CAMUNDA_BEARER_TOKEN`), e.g. a
+//!   Nano gateway's `NANOBPM_API_TOKEN`. Never refreshed.
 //! * [`AuthStrategy::None`] — no authentication (e.g. local development).
 
 use std::path::PathBuf;
@@ -28,6 +30,8 @@ pub enum AuthStrategy {
     OAuth,
     /// HTTP Basic authentication.
     Basic,
+    /// Static bearer token (`CAMUNDA_BEARER_TOKEN`), sent as `Authorization: Bearer`.
+    Bearer,
     /// No authentication.
     None,
 }
@@ -39,9 +43,10 @@ impl FromStr for AuthStrategy {
         match s.trim().to_ascii_uppercase().as_str() {
             "OAUTH" => Ok(AuthStrategy::OAuth),
             "BASIC" => Ok(AuthStrategy::Basic),
+            "BEARER" => Ok(AuthStrategy::Bearer),
             "NONE" | "" => Ok(AuthStrategy::None),
             other => Err(CamundaError::config(format!(
-                "unknown CAMUNDA_AUTH_STRATEGY {other:?} (expected OAUTH, BASIC or NONE)"
+                "unknown CAMUNDA_AUTH_STRATEGY {other:?} (expected OAUTH, BASIC, BEARER or NONE)"
             ))),
         }
     }
@@ -132,6 +137,8 @@ struct Inner {
     // Basic
     basic_username: Option<String>,
     basic_password: Option<String>,
+    // Bearer
+    bearer_token: Option<String>,
     // Shared HTTP client for token requests.
     http: reqwest::Client,
     cache: Mutex<Option<CachedToken>>,
@@ -157,6 +164,7 @@ impl Authentication {
                 scope: config.oauth_scope.clone(),
                 basic_username: config.basic_auth_username.clone(),
                 basic_password: config.basic_auth_password.clone(),
+                bearer_token: config.bearer_token.clone(),
                 http,
                 cache: Mutex::new(None),
                 oauth_cache_dir: config.oauth_cache_dir.clone().map(PathBuf::from),
@@ -170,6 +178,16 @@ impl Authentication {
         self.inner.strategy
     }
 
+    /// The static bearer token, when the strategy is [`AuthStrategy::Bearer`]. Used to
+    /// authenticate requests that bypass the generated client (topology probe, Falcon
+    /// WebSocket upgrade).
+    pub(crate) fn static_bearer_token(&self) -> Option<&str> {
+        match self.inner.strategy {
+            AuthStrategy::Bearer => self.inner.bearer_token.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Apply authentication to a generated-client [`Configuration`], refreshing the
     /// OAuth token if necessary.
     pub async fn apply(&self, config: &mut Configuration) -> Result<()> {
@@ -180,6 +198,9 @@ impl Authentication {
                     self.inner.basic_username.clone().unwrap_or_default(),
                     self.inner.basic_password.clone(),
                 ));
+            }
+            AuthStrategy::Bearer => {
+                config.bearer_access_token = self.inner.bearer_token.clone();
             }
             AuthStrategy::OAuth => {
                 let token = self.access_token().await?;
@@ -580,6 +601,7 @@ mod tests {
                     scope: None,
                     basic_username: None,
                     basic_password: None,
+                    bearer_token: None,
                     http: reqwest::Client::new(),
                     cache: Mutex::new(None),
                     oauth_cache_dir: None,
@@ -712,6 +734,7 @@ mod tests {
                     scope: None,
                     basic_username: None,
                     basic_password: None,
+                    bearer_token: None,
                     http: reqwest::Client::new(),
                     cache: Mutex::new(None),
                     oauth_cache_dir: Some(dir.to_path_buf()),
@@ -926,6 +949,7 @@ mod tests {
                 scope: None,
                 basic_username: None,
                 basic_password: None,
+                bearer_token: None,
                 http: reqwest::Client::new(),
                 // Pre-seed the in-memory cache so `apply` resolves without network I/O.
                 cache: Mutex::new(Some(CachedToken {
@@ -1108,6 +1132,7 @@ mod tests {
                     scope: None,
                     basic_username: None,
                     basic_password: None,
+                    bearer_token: None,
                     http: reqwest::Client::new(),
                     cache: Mutex::new(None),
                     oauth_cache_dir: cache_dir,

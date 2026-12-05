@@ -1067,7 +1067,10 @@ impl JobWorker {
             self.config.fetch_variables.clone(),
             Some(self.config.job_timeout_ms.max(0) as u64),
             Some(self.config.worker_name.clone()),
-            self.client.random().clone(),
+            super::falcon::LinkSettings {
+                random: self.client.random().clone(),
+                bearer: self.client.auth().static_bearer_token().map(str::to_owned),
+            },
         )
         .await
         {
@@ -2588,7 +2591,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Arc::new(super::super::random::LiveRandom),
+                super::super::falcon::LinkSettings {
+                    random: Arc::new(super::super::random::LiveRandom),
+                    bearer: None,
+                },
             ),
         )
         .await

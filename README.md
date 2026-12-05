@@ -133,17 +133,56 @@ let client = CamundaClient::new(
 
 ## Authentication
 
-The strategy is chosen by `CAMUNDA_AUTH_STRATEGY` (or inferred from the presence of OAuth
-credentials):
+The strategy is chosen by `CAMUNDA_AUTH_STRATEGY`. When it is unset, it is inferred: OAuth
+credentials select `OAUTH`, otherwise a `CAMUNDA_BEARER_TOKEN` alone selects `BEARER`,
+otherwise `NONE`.
 
 | Strategy | Required configuration |
 | --- | --- |
 | `OAUTH` | `CAMUNDA_CLIENT_ID`, `CAMUNDA_CLIENT_SECRET`, `CAMUNDA_OAUTH_URL`, optional `CAMUNDA_TOKEN_AUDIENCE`, `CAMUNDA_OAUTH_SCOPE` |
 | `BASIC` | `CAMUNDA_BASIC_AUTH_USERNAME`, `CAMUNDA_BASIC_AUTH_PASSWORD` |
+| `BEARER` | `CAMUNDA_BEARER_TOKEN` (a static token; never refreshed) |
 | `NONE`  | — (local development) |
 
 OAuth uses the client-credentials grant. Tokens are cached in memory and refreshed shortly
 before expiry.
+
+`BEARER` sends `Authorization: Bearer <CAMUNDA_BEARER_TOKEN>` on every request: all REST
+operations, the `/v2/topology` capability probe and the Falcon WebSocket upgrade. Selecting
+it without a token fails client construction. The token is redacted from `Debug` output.
+
+### Connecting to a remote Nano (>= 0.16.0)
+
+Nano 0.16.0 listens on loopback only by default. To bind to another address the server
+needs `NANOBPM_API_TOKEN`, and every non-loopback request must then carry that token as a
+bearer token. Start the server with the token and give the SDK the same value:
+
+```sh
+# server
+export NANOBPM_API_TOKEN=change-me   # then start the Nano server, bound beyond loopback
+# client
+export CAMUNDA_REST_ADDRESS=http://nano.internal:8080
+export CAMUNDA_AUTH_STRATEGY=BEARER   # optional: inferred from the token alone
+export CAMUNDA_BEARER_TOKEN=change-me
+```
+
+<!-- snippet-source: examples/readme.rs | regions: RemoteNano -->
+```rust
+use camunda_orchestration_sdk::{CamundaClient, CamundaOptions};
+
+// The server was started with NANOBPM_API_TOKEN set to the same value.
+let token = std::env::var("NANOBPM_API_TOKEN")?;
+let client = CamundaClient::new(
+    CamundaOptions::new()
+        .with("CAMUNDA_REST_ADDRESS", "http://nano.internal:8080")
+        .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+        .with("CAMUNDA_BEARER_TOKEN", token),
+)?;
+```
+
+If you pass your own HTTP client with `CamundaOptions::with_http_client`, operations that
+the API marks unauthenticated (such as `/status`) are sent without the token; add it as a
+default header on that client.
 
 ## Configuration reference
 
@@ -152,12 +191,13 @@ before expiry.
 | `CAMUNDA_REST_ADDRESS` | Base cluster address. `/v2` is appended automatically. |
 | `CAMUNDA_REST_ADDRESS_EXACT` | When truthy (`true`/`1`/`yes`/`on`), use `CAMUNDA_REST_ADDRESS` as-is — no `/v2` suffix appended (only trailing slashes are trimmed). For gateway/reverse-proxy setups. |
 | `ZEEBE_REST_ADDRESS` | Alias for `CAMUNDA_REST_ADDRESS`. |
-| `CAMUNDA_AUTH_STRATEGY` | `OAUTH` \| `BASIC` \| `NONE`. |
+| `CAMUNDA_AUTH_STRATEGY` | `OAUTH` \| `BASIC` \| `BEARER` \| `NONE`. |
 | `CAMUNDA_CLIENT_ID` / `CAMUNDA_CLIENT_SECRET` | OAuth client credentials. |
 | `CAMUNDA_OAUTH_URL` | OAuth token endpoint. |
 | `CAMUNDA_TOKEN_AUDIENCE` | OAuth `audience` parameter. |
 | `CAMUNDA_OAUTH_SCOPE` | OAuth `scope` parameter. |
 | `CAMUNDA_BASIC_AUTH_USERNAME` / `CAMUNDA_BASIC_AUTH_PASSWORD` | Basic-auth credentials. |
+| `CAMUNDA_BEARER_TOKEN` | Static bearer token for the `BEARER` strategy (e.g. a Nano server's `NANOBPM_API_TOKEN`). Secret: redacted in `Debug` output. |
 | `CAMUNDA_DEFAULT_TENANT_ID` | Default tenant id (alias `CAMUNDA_TENANT_ID`). Injected into deploys, instance creation, messages, signals, decisions, and worker activation when none is set. |
 | `CAMUNDA_SDK_BACKPRESSURE_PROFILE` | Adaptive backpressure profile: `BALANCED` (default, adaptive gating) or `LEGACY` (observe-only, no gating). |
 | `CAMUNDA_OAUTH_CACHE_DIR` | Directory for the cross-process OAuth token cache. Unset disables disk caching (in-memory only). |
