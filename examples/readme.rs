@@ -45,6 +45,23 @@ fn programmatic_overrides() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn remote_nano_bearer() -> Result<(), Box<dyn std::error::Error>> {
+    // region RemoteNano
+    use camunda_orchestration_sdk::{CamundaClient, CamundaOptions};
+
+    // The same value the server was started with as NANOBPM_API_TOKEN.
+    let token = std::env::var("CAMUNDA_BEARER_TOKEN")?;
+    let client = CamundaClient::new(
+        CamundaOptions::new()
+            .with("CAMUNDA_REST_ADDRESS", "http://nano.internal:8080")
+            .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+            .with("CAMUNDA_BEARER_TOKEN", token),
+    )?;
+    // endregion RemoteNano
+    let _ = client;
+    Ok(())
+}
+
 async fn job_worker() -> Result<(), Box<dyn std::error::Error>> {
     use camunda_orchestration_sdk::CamundaClient;
     let client = CamundaClient::from_env()?;
