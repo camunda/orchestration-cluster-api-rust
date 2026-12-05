@@ -42,6 +42,12 @@ pub struct CamundaOptions {
     pub config: HashMap<String, String>,
     /// A pre-built `reqwest::Client` to use for all requests (including OAuth token
     /// fetches). When `None`, a default client is created.
+    ///
+    /// Under the `BEARER` auth strategy, a custom client must carry the
+    /// `Authorization: Bearer <token>` header itself (e.g. via
+    /// `reqwest::ClientBuilder::default_headers`): the SDK attaches the token to operations
+    /// the spec marks unauthenticated (`/status`, `/topology`, …) only on the client it
+    /// builds, and a Nano >= 0.16.0 gateway rejects those calls without it.
     pub http_client: Option<reqwest::Client>,
     /// The clock the client's cadence resolves through. When `None`, real time is used.
     pub clock: Option<Arc<dyn Clock>>,
@@ -65,7 +71,8 @@ impl CamundaOptions {
         self
     }
 
-    /// Use a custom `reqwest::Client`.
+    /// Use a custom `reqwest::Client`. See [`http_client`](Self::http_client) for the
+    /// header a custom client must carry under the `BEARER` auth strategy.
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
