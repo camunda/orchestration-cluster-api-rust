@@ -933,6 +933,34 @@ mod tests {
         }
     }
 
+    /// The static BEARER token must reach `bearer_access_token`, which the generated
+    /// operations read, so a custom `http_client` without default headers still sends it.
+    #[tokio::test]
+    async fn bearer_token_is_applied_as_bearer_access_token() {
+        let clock = super::super::clock::live_clock();
+        let auth = Authentication {
+            inner: Arc::new(Inner {
+                strategy: AuthStrategy::Bearer,
+                oauth_url: None,
+                client_id: None,
+                client_secret: None,
+                audience: None,
+                scope: None,
+                basic_username: None,
+                basic_password: None,
+                bearer_token: Some("static-token-xyz".to_string()),
+                http: reqwest::Client::new(),
+                cache: Mutex::new(None),
+                oauth_cache_dir: None,
+                clock,
+            }),
+        };
+        let mut cfg = Configuration::default();
+        auth.apply(&mut cfg).await.unwrap();
+        assert_eq!(cfg.bearer_access_token.as_deref(), Some("static-token-xyz"));
+        assert!(cfg.basic_auth.is_none());
+    }
+
     /// OAuth tokens must be written to `bearer_access_token` — the only field the
     /// generated operations actually read. Writing them to `oauth_access_token` (a dead
     /// field) would send no `Authorization` header and fail against an OAuth cluster.

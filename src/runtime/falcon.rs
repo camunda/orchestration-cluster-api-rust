@@ -97,6 +97,17 @@ pub async fn detect(
     if !command_stream_enabled() {
         return None;
     }
+    probe_topology(rest_address, exact, http, bearer).await
+}
+
+/// The environment-independent part of [`detect`]: probe `/topology` regardless of the
+/// `CAMUNDA_FALCON` / `CAMUNDA_FORCE_REST` flags.
+async fn probe_topology(
+    rest_address: &str,
+    exact: bool,
+    http: &reqwest::Client,
+    bearer: Option<&str>,
+) -> Option<FalconCaps> {
     // Plaintext ws only: a TLS gateway can't be upgraded here.
     if rest_address.trim_start().starts_with("https://") {
         return None;
@@ -1210,22 +1221,24 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
             String::from_utf8_lossy(&head).to_ascii_lowercase()
         });
-        let caps = detect(
+        // `probe_topology` ignores the env flags, so parallel flag-mutating tests cannot
+        // make it skip the connection and leave the server blocked in `accept()`.
+        let caps = probe_topology(
             &format!("http://{addr}/v2"),
             false,
             &reqwest::Client::new(),
             Some("probe-token"),
         )
         .await;
-        let head = server.await.unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("probe server timed out")
+            .unwrap();
         assert!(
             head.contains("authorization: bearer probe-token"),
             "probe lacked the bearer header: {head}"
         );
-        // Detection itself is unaffected by the header (and is skipped if disabled by env).
-        if command_stream_enabled() {
-            assert!(caps.is_some());
-        }
+        assert!(caps.is_some());
     }
 
     /// The Falcon WebSocket upgrade request carries the static bearer token.
