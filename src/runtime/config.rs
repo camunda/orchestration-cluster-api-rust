@@ -134,6 +134,10 @@ pub struct CamundaConfig {
     pub basic_auth_username: Option<String>,
     /// Basic-auth password.
     pub basic_auth_password: Option<String>,
+    /// Static bearer token (`CAMUNDA_BEARER_TOKEN`) for the `BEARER` strategy. Sent as
+    /// `Authorization: Bearer <token>` on every request, including the topology probe and
+    /// the Falcon WebSocket upgrade. Never refreshed.
+    pub bearer_token: Option<String>,
     /// Default tenant id applied to operations that accept one.
     pub default_tenant_id: Option<String>,
     /// Adaptive backpressure profile (`CAMUNDA_SDK_BACKPRESSURE_PROFILE`).
@@ -174,6 +178,7 @@ impl std::fmt::Debug for CamundaConfig {
             .field("oauth_cache_dir", &self.oauth_cache_dir)
             .field("basic_auth_username", &self.basic_auth_username)
             .field("basic_auth_password", &Redacted(&self.basic_auth_password))
+            .field("bearer_token", &Redacted(&self.bearer_token))
             .field("default_tenant_id", &self.default_tenant_id)
             .field("backpressure_profile", &self.backpressure_profile)
             .field("log_level", &self.log_level)
@@ -444,12 +449,17 @@ impl CamundaConfig {
             get("CAMUNDA_CLIENT_SECRET").or_else(|| get("CAMUNDA_CLIENT_AUTH_CLIENTSECRET"));
         let oauth_url = get("CAMUNDA_OAUTH_URL");
 
-        // Strategy: explicit, otherwise inferred (OAuth creds present -> OAUTH, else NONE).
+        let bearer_token = get("CAMUNDA_BEARER_TOKEN");
+
+        // Strategy: explicit, otherwise inferred (OAuth creds present -> OAUTH, else a
+        // bearer token present -> BEARER, else NONE).
         let auth_strategy = match get("CAMUNDA_AUTH_STRATEGY") {
             Some(s) => s.parse::<AuthStrategy>()?,
             None => {
                 if oauth_url.is_some() && client_id.is_some() && client_secret.is_some() {
                     AuthStrategy::OAuth
+                } else if bearer_token.is_some() {
+                    AuthStrategy::Bearer
                 } else {
                     AuthStrategy::None
                 }
@@ -468,6 +478,7 @@ impl CamundaConfig {
             oauth_cache_dir: get("CAMUNDA_OAUTH_CACHE_DIR"),
             basic_auth_username: get("CAMUNDA_BASIC_AUTH_USERNAME"),
             basic_auth_password: get("CAMUNDA_BASIC_AUTH_PASSWORD"),
+            bearer_token,
             default_tenant_id: get("CAMUNDA_DEFAULT_TENANT_ID")
                 .or_else(|| get("CAMUNDA_TENANT_ID")),
             backpressure_profile: match get("CAMUNDA_SDK_BACKPRESSURE_PROFILE") {
@@ -550,6 +561,17 @@ impl CamundaConfig {
                 if self.basic_auth_username.is_none() || self.basic_auth_password.is_none() {
                     return Err(CamundaError::config(
                         "BASIC strategy requires CAMUNDA_BASIC_AUTH_USERNAME and CAMUNDA_BASIC_AUTH_PASSWORD",
+                    ));
+                }
+            }
+            AuthStrategy::Bearer => {
+                if self
+                    .bearer_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty())
+                {
+                    return Err(CamundaError::config(
+                        "BEARER strategy requires CAMUNDA_BEARER_TOKEN (a static bearer token, e.g. the server's NANOBPM_API_TOKEN)",
                     ));
                 }
             }
@@ -706,6 +728,7 @@ mod tests {
             "CAMUNDA_BASIC_AUTH_PASSWORD",
             "SENTINEL-BASIC-PASSWORD-9e107d",
         ),
+        ("CAMUNDA_BEARER_TOKEN", "SENTINEL-BEARER-TOKEN-a87ff679"),
         ("CAMUNDA_MTLS_KEY", "SENTINEL-MTLS-KEY-e4d909c2"),
         ("CAMUNDA_MTLS_CERT", "SENTINEL-MTLS-CERT-0cc175b9"),
         // Not a credential by intent, but the field holds an unparsed user-supplied string:
@@ -956,5 +979,48 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ok.auth_strategy, AuthStrategy::Basic);
+    }
+
+    #[test]
+    fn bearer_explicit_with_token() {
+        let c = cfg(&[
+            ("CAMUNDA_AUTH_STRATEGY", "bearer"),
+            ("CAMUNDA_BEARER_TOKEN", "tok"),
+        ])
+        .unwrap();
+        assert_eq!(c.auth_strategy, AuthStrategy::Bearer);
+        assert_eq!(c.bearer_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn bearer_inferred_from_token_alone() {
+        let c = cfg(&[("CAMUNDA_BEARER_TOKEN", "tok")]).unwrap();
+        assert_eq!(c.auth_strategy, AuthStrategy::Bearer);
+    }
+
+    #[test]
+    fn oauth_inference_takes_precedence_over_bearer_token() {
+        let c = cfg(&[
+            ("CAMUNDA_CLIENT_ID", "id"),
+            ("CAMUNDA_CLIENT_SECRET", "secret"),
+            ("CAMUNDA_OAUTH_URL", "https://login.example/token"),
+            ("CAMUNDA_BEARER_TOKEN", "tok"),
+        ])
+        .unwrap();
+        assert_eq!(c.auth_strategy, AuthStrategy::OAuth);
+    }
+
+    #[test]
+    fn bearer_without_token_is_a_config_error() {
+        for pairs in [
+            vec![("CAMUNDA_AUTH_STRATEGY", "BEARER")],
+            vec![
+                ("CAMUNDA_AUTH_STRATEGY", "BEARER"),
+                ("CAMUNDA_BEARER_TOKEN", "  "),
+            ],
+        ] {
+            let err = cfg(&pairs).unwrap_err();
+            assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
+        }
     }
 }

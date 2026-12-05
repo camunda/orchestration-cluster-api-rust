@@ -42,6 +42,12 @@ pub struct CamundaOptions {
     pub config: HashMap<String, String>,
     /// A pre-built `reqwest::Client` to use for all requests (including OAuth token
     /// fetches). When `None`, a default client is created.
+    ///
+    /// Under the `BEARER` auth strategy, a custom client must carry the
+    /// `Authorization: Bearer <token>` header itself (e.g. via
+    /// `reqwest::ClientBuilder::default_headers`): the SDK attaches the token to operations
+    /// the spec marks unauthenticated (`/status`, `/topology`, …) only on the client it
+    /// builds, and a Nano >= 0.16.0 gateway rejects those calls without it.
     pub http_client: Option<reqwest::Client>,
     /// The clock the client's cadence resolves through. When `None`, real time is used.
     pub clock: Option<Arc<dyn Clock>>,
@@ -65,7 +71,8 @@ impl CamundaOptions {
         self
     }
 
-    /// Use a custom `reqwest::Client`.
+    /// Use a custom `reqwest::Client`. See [`http_client`](Self::http_client) for the
+    /// header a custom client must carry under the `BEARER` auth strategy.
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
@@ -145,7 +152,10 @@ impl CamundaClient {
         let http = match options.http_client {
             Some(client) => client,
             None => tls::apply_tls(
-                reqwest::Client::builder().redirect(observed_redirect_policy()),
+                bearer_default_headers(
+                    reqwest::Client::builder().redirect(observed_redirect_policy()),
+                    &config,
+                )?,
                 &config.tls,
             )?
             .build()
@@ -381,6 +391,7 @@ impl CamundaClient {
                     &self.config.rest_address,
                     self.config.rest_address_exact,
                     &self.http,
+                    self.auth.static_bearer_token(),
                 )
                 .await
             })
@@ -395,7 +406,12 @@ impl CamundaClient {
         self.falcon
             .producer
             .get_or_try_init(|| async {
-                FalconProducer::start(endpoints, self.random.clone()).await
+                FalconProducer::start(
+                    endpoints,
+                    self.random.clone(),
+                    self.auth.static_bearer_token().map(str::to_owned),
+                )
+                .await
             })
             .await
     }
@@ -1307,6 +1323,30 @@ async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) 
         .await
 }
 
+/// Under the `BEARER` strategy, attach the static token as a default header on the SDK's
+/// HTTP client. Operations the spec marks unauthenticated (`/status`, `/topology`, …) skip
+/// the generated client's bearer handling, but a Nano >= 0.16.0 gateway requires the token
+/// on every request from a non-loopback peer. The header is marked sensitive.
+fn bearer_default_headers(
+    builder: reqwest::ClientBuilder,
+    config: &CamundaConfig,
+) -> Result<reqwest::ClientBuilder> {
+    if config.auth_strategy != super::auth::AuthStrategy::Bearer {
+        return Ok(builder);
+    }
+    let Some(token) = config.bearer_token.as_deref() else {
+        return Ok(builder);
+    };
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            CamundaError::config("CAMUNDA_BEARER_TOKEN is not a valid HTTP header value")
+        })?;
+    value.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    Ok(builder.default_headers(headers))
+}
+
 /// Build a terminal job command's request exactly as the generated operation does (same
 /// URL, headers and body). The generated operation builds the request before dispatch, so
 /// a failure here (e.g. an invalid auth header) never left the client; it is returned
@@ -1916,5 +1956,57 @@ mod tests {
             polled.load(Ordering::SeqCst),
             "op future must run once a permit is available"
         );
+    }
+
+    // --- Static bearer token (BEARER strategy) -------------------------------
+
+    /// With `CAMUNDA_AUTH_STRATEGY=BEARER` a REST operation carries the static token.
+    #[tokio::test]
+    async fn bearer_strategy_sends_the_token_on_rest_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        let client = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+                .with("CAMUNDA_BEARER_TOKEN", "static-token-123"),
+        )
+        .expect("client builds");
+        client.get_status().await.expect("status call succeeds");
+        let head = server.await.unwrap();
+        assert!(
+            head.contains("authorization: bearer static-token-123"),
+            "REST request lacked the bearer header: {head}"
+        );
+    }
+
+    /// `BEARER` without a token fails at client construction.
+    #[test]
+    fn bearer_strategy_without_token_fails_client_construction() {
+        let err = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+                .with("CAMUNDA_BEARER_TOKEN", ""),
+        )
+        .err()
+        .expect("construction must fail");
+        assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
     }
 }

@@ -3801,7 +3801,7 @@ impl CamundaClient {
         .await
     }
 
-    /// Look up an active user task (alpha) (`POST /user-tasks/{userTaskKey}/lookup`).
+    /// Look up an active user task (`POST /user-tasks/{userTaskKey}/lookup`).
     pub async fn lookup_user_task(
         &self,
         params: camunda_orchestration_api_client::apis::user_task_api::LookupUserTaskParams,
