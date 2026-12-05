@@ -1189,8 +1189,9 @@ impl super::clock::ClockController for CamundaClient {
     }
 }
 
-/// Keep or revert a handler command's ledger marks after an attempt: only a connect
-/// failure (the request never left the client) reverts them. Every HTTP response,
+/// Keep or revert a handler command's ledger marks after an attempt: only a failure before
+/// dispatch (a connect error, or a request-builder error such as an invalid URL or header)
+/// reverts them. Every HTTP response,
 /// including a retryable 429/503, means the command was sent, so the marks stay.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
@@ -1198,7 +1199,7 @@ fn settle_pending(
 ) {
     let Some(pending) = pending else { return };
     match result {
-        Err(CamundaError::Network(e)) if e.is_connect() => pending.discard(),
+        Err(CamundaError::Network(e)) if e.is_connect() || e.is_builder() => pending.discard(),
         _ => pending.confirm(),
     }
 }
@@ -1225,6 +1226,24 @@ mod tests {
                 "status {status}"
             );
         }
+    }
+
+    /// A request-builder error (invalid URL or header) happens before anything is sent, so
+    /// it reverts the marks and the worker still sends its automatic command.
+    #[test]
+    fn request_builder_errors_discard_ledger_marks() {
+        use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
+        let err = reqwest::Client::new()
+            .get("not a url")
+            .build()
+            .expect_err("an invalid URL fails to build");
+        assert!(err.is_builder());
+        let ledger = CommandLedger::default();
+        let act = ledger.register("1");
+        let pending = ledger.pending("1", TerminalCommand::Complete);
+        pending.record();
+        super::settle_pending(Some(&pending), &Err(super::CamundaError::Network(err)));
+        assert_eq!(act.terminal_command_sent(), None);
     }
 
     /// Issue #221: explicit job-command retry settings replace lower-priority values before
