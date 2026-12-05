@@ -49,8 +49,8 @@ fn remote_nano_bearer() -> Result<(), Box<dyn std::error::Error>> {
     // region RemoteNano
     use camunda_orchestration_sdk::{CamundaClient, CamundaOptions};
 
-    // The server was started with NANOBPM_API_TOKEN set to the same value.
-    let token = std::env::var("NANOBPM_API_TOKEN")?;
+    // The same value the server was started with as NANOBPM_API_TOKEN.
+    let token = std::env::var("CAMUNDA_BEARER_TOKEN")?;
     let client = CamundaClient::new(
         CamundaOptions::new()
             .with("CAMUNDA_REST_ADDRESS", "http://nano.internal:8080")

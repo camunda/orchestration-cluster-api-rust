@@ -155,23 +155,25 @@ it without a token fails client construction. The token is redacted from `Debug`
 
 Nano 0.16.0 listens on loopback only by default. To bind to another address the server
 needs `NANOBPM_API_TOKEN`, and every non-loopback request must then carry that token as a
-bearer token. Start the server with the token and give the SDK the same value:
+bearer token. The server rejects tokens shorter than 32 characters, so generate a random
+one, start the server with it, and give the SDK the same value:
 
 ```sh
+TOKEN=$(openssl rand -hex 32)   # 64 characters; share it with the client securely
 # server
-export NANOBPM_API_TOKEN=change-me   # then start the Nano server, bound beyond loopback
+export NANOBPM_API_TOKEN="$TOKEN"   # then start the Nano server, bound beyond loopback
 # client
 export CAMUNDA_REST_ADDRESS=http://nano.internal:8080
 export CAMUNDA_AUTH_STRATEGY=BEARER   # optional: inferred from the token alone
-export CAMUNDA_BEARER_TOKEN=change-me
+export CAMUNDA_BEARER_TOKEN="$TOKEN"
 ```
 
 <!-- snippet-source: examples/readme.rs | regions: RemoteNano -->
 ```rust
 use camunda_orchestration_sdk::{CamundaClient, CamundaOptions};
 
-// The server was started with NANOBPM_API_TOKEN set to the same value.
-let token = std::env::var("NANOBPM_API_TOKEN")?;
+// The same value the server was started with as NANOBPM_API_TOKEN.
+let token = std::env::var("CAMUNDA_BEARER_TOKEN")?;
 let client = CamundaClient::new(
     CamundaOptions::new()
         .with("CAMUNDA_REST_ADDRESS", "http://nano.internal:8080")
