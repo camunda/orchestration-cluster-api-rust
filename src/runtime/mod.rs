@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backpressure;
 pub mod client;
 pub mod clock;
+mod command_ledger;
 pub mod config;
 pub mod errors;
 pub mod eventual;
