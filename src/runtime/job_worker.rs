@@ -683,10 +683,7 @@ impl JobWorker {
     /// Wrap an activated job for the handler. The single place a job's clock is chosen,
     /// so the REST and Falcon paths cannot drift apart on which clock handlers observe.
     fn wrap_job(&self, activated: models::ActivatedJobResult) -> Job {
-        Job {
-            inner: activated,
-            clock: self.client.clock().clone(),
-        }
+        wrap_job(&self.client, activated)
     }
 
     /// Invoke the configured `on_ready` callback, if any. Each run path calls this
@@ -1082,40 +1079,129 @@ impl JobWorker {
         // gateway will now push jobs to this worker. Fire before entering the loop.
         self.fire_ready();
 
-        loop {
-            if self.stop.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            let Some(activated) = worker.next_job(Duration::from_millis(500)).await else {
-                continue;
-            };
-            let job = self.wrap_job(activated);
-            let handler = handler.clone();
-            let worker = worker.clone();
-            let ledger = self.client.command_ledger().clone();
-            tokio::spawn(run_job_falcon(ledger, worker, job, handler));
-        }
+        let ctx = FalconCommandCtx {
+            retry: self
+                .config
+                .effective_job_command_retry(self.client.config().job_command_retry),
+            ack_timeout: falcon_ack_timeout(self.config.request_timeout_ms),
+        };
+        let capacity = self.config.max_jobs_to_activate.max(1) as usize;
+        run_falcon_dispatch(&self.client, worker, handler, capacity, ctx, &self.stop).await;
+        Ok(())
     }
 }
 
+/// The Falcon dispatch loop: take pushed jobs and run each on its own task until `stop`.
+///
+/// One permit per job, held until the job's command is acknowledged (or the job is left),
+/// mirroring the REST path: jobs in flight plus unacknowledged commands never exceed
+/// `capacity` (`max_jobs_to_activate`), even if a reconnect re-grants the credit window.
+async fn run_falcon_dispatch(
+    client: &CamundaClient,
+    worker: Arc<super::falcon::FalconStreamWorker>,
+    handler: JobHandler,
+    capacity: usize,
+    ctx: FalconCommandCtx,
+    stop: &AtomicBool,
+) {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(capacity.max(1)));
+    // In-flight jobs (handler + command + ack wait). Tracked so shutdown drains them
+    // instead of returning while a command is still unsettled.
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    loop {
+        JobWorker::reap_finished(&mut tasks);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("job-worker semaphore is never closed");
+        // Shutdown may have been requested while we were parked waiting for a permit.
+        if stop.load(Ordering::SeqCst) {
+            drop(permit);
+            break;
+        }
+        let Some(activated) = worker.next_job(Duration::from_millis(500)).await else {
+            continue;
+        };
+        let job = wrap_job(client, activated);
+        let handler = handler.clone();
+        let worker = worker.clone();
+        let client = client.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            run_job_falcon(&client, worker, job, handler, ctx).await;
+        });
+    }
+    JobWorker::drain_all(&mut tasks).await;
+}
+
+/// Wrap an activated job for its handler, with the client's clock. The single place a
+/// [`Job`] is built, so every delivery path hands handlers the same clock.
+fn wrap_job(client: &CamundaClient, activated: models::ActivatedJobResult) -> Job {
+    Job {
+        inner: activated,
+        clock: client.clock().clone(),
+    }
+}
+
+/// The ack timeout of a Falcon job command: the worker's request timeout (a non-positive
+/// value falls back to the default).
+fn falcon_ack_timeout(request_timeout_ms: i64) -> Duration {
+    if request_timeout_ms > 0 {
+        Duration::from_millis(request_timeout_ms as u64)
+    } else {
+        super::falcon::DEFAULT_JOB_COMMAND_ACK_TIMEOUT
+    }
+}
+
+/// What the Falcon path needs to send a job command under the job-command retry rule.
+#[derive(Debug, Clone, Copy)]
+struct FalconCommandCtx {
+    retry: JobCommandRetryConfig,
+    /// How long to wait for the command's `commandResult` before its outcome is unknown.
+    ack_timeout: Duration,
+}
+
 /// Run one Falcon-path job: the handler, then its command-stream frame -- unless the
-/// handler already sent a terminal command for the job itself.
+/// handler already sent a terminal command for the job itself. The job settles (its
+/// delivery credit is replenished) only once the command is acknowledged, fails, or its
+/// outcome becomes unknown.
 async fn run_job_falcon(
-    ledger: super::command_ledger::CommandLedger,
+    client: &CamundaClient,
     worker: Arc<super::falcon::FalconStreamWorker>,
     job: Job,
     handler: JobHandler,
+    ctx: FalconCommandCtx,
 ) {
+    // Settle the delivery credit exactly once on every exit, including a panicking
+    // handler or an aborted task: a leaked credit would shrink every later resubscribe.
+    let _settle = SettleOnDrop(worker.clone());
     let key = job.key().to_string();
-    let activation = ledger.register(&key, job.lease_token());
+    let deadline_ms = job.inner.deadline;
+    let activation = client.command_ledger().register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(activation, &action) {
         log_skipped_command(&key, sent);
-        // No frame is sent, so replenish the consumed delivery credit directly.
-        worker.replenish(1);
+        // No frame is sent; `_settle` replenishes the consumed delivery credit.
         return;
     }
-    apply_action_falcon(&worker, &key, action);
+    let outcome = apply_action_falcon(client, &worker, &key, Some(deadline_ms), ctx, action).await;
+    match outcome {
+        JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
+        JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
+    }
+}
+
+/// Replenishes one Falcon delivery credit when dropped, so a job settles on every path.
+struct SettleOnDrop(Arc<super::falcon::FalconStreamWorker>);
+
+impl Drop for SettleOnDrop {
+    fn drop(&mut self) {
+        self.0.replenish(1);
+    }
 }
 
 /// Falcon worker startup outcomes distinguishable from normal loop errors.
@@ -1130,47 +1216,70 @@ pub(crate) const FALCON_JOB_RESULT_UNSUPPORTED: &str = "Job results (user task \
 corrections or denial, ad-hoc sub-process results) cannot be sent over the Falcon command \
 stream; set CAMUNDA_FORCE_REST=true to use the REST transport";
 
-/// Translate a [`JobAction`] into a fire-and-forget command-stream frame (each frame
-/// also replenishes one delivery credit).
-fn apply_action_falcon(
+/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
+/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
+/// the delivery credit: the caller does, once the returned outcome is known.
+async fn apply_action_falcon(
+    client: &CamundaClient,
     worker: &super::falcon::FalconStreamWorker,
     job_key: &str,
+    deadline_ms: Option<i64>,
+    ctx: FalconCommandCtx,
     action: JobAction,
-) {
-    match action {
-        JobAction::Leave => {
-            // No completion frame would be sent, so replenish the consumed credit
-            // directly to keep the delivery window full.
-            worker.replenish(1);
-        }
-        JobAction::Complete { variables } => {
-            worker.complete(job_key, variables.and_then(value_to_obj));
-        }
-        JobAction::CompleteWithResult { .. } => {
-            // The command stream's completeJob frame has no result field. Completing
-            // without the result would silently approve a denied task, so fail instead.
-            worker.fail(
+) -> JobCommandOutcome {
+    use super::falcon::{complete_frame, fail_frame, throw_error_frame};
+    let (kind, frame) = match action {
+        JobAction::Leave => return JobCommandOutcome::Done,
+        JobAction::Complete { variables } => (
+            JobCommandKind::Complete,
+            complete_frame(job_key, variables.and_then(value_to_obj)),
+        ),
+        // The command stream's completeJob frame has no result field. Completing without
+        // the result would silently approve a denied task, so fail instead.
+        JobAction::CompleteWithResult { .. } => (
+            JobCommandKind::Fail,
+            fail_frame(
                 job_key,
                 None,
                 Some(FALCON_JOB_RESULT_UNSUPPORTED.to_string()),
-            );
-        }
+            ),
+        ),
         JobAction::Fail {
             error_message,
             retries,
             variables: _,
             retry_backoff_ms: _,
-        } => {
-            worker.fail(job_key, retries, Some(error_message));
-        }
+        } => (
+            JobCommandKind::Fail,
+            fail_frame(job_key, retries, Some(error_message)),
+        ),
         JobAction::Error {
             error_code,
             error_message,
             variables: _,
-        } => {
-            worker.throw_error(job_key, &error_code, error_message);
-        }
-    }
+        } => (
+            JobCommandKind::ThrowError,
+            throw_error_frame(job_key, &error_code, error_message),
+        ),
+    };
+    // Command-stream frames carry no lease token, so they are unfenced.
+    let policy = JobCommandPolicy {
+        kind,
+        fenced: false,
+        retry: ctx.retry,
+        deadline_ms,
+    };
+    client
+        .job_command(job_key, policy, |cutoff| {
+            let frame = frame.clone();
+            async move {
+                if cutoff.passed(client.clock().as_ref()) {
+                    return Ok(super::retry::Attempt::PastCutoff);
+                }
+                worker.send_command(frame, ctx.ack_timeout).await
+            }
+        })
+        .await
 }
 
 /// Run one REST-path job: the handler, then the worker's automatic command for the
@@ -1947,7 +2056,7 @@ mod tests {
 
         // Stream path: a fail frame naming the serialization failure.
         let (worker, mut frames) = falcon_worker().await;
-        apply_action_falcon(&worker, "8", action());
+        falcon_apply(&client, &worker, "8", action()).await;
         let frame = bounded("the fail frame", frames.recv()).await.unwrap();
         assert_eq!(frame["type"], "failJob");
         assert_eq!(frame["jobKey"], "8");
@@ -2437,13 +2546,7 @@ mod tests {
             inner: fake_activated(),
             clock: client.clock().clone(),
         };
-        run_job_falcon(
-            client.command_ledger().clone(),
-            Arc::new(worker),
-            job,
-            handler,
-        )
-        .await;
+        run_job_falcon(&client, Arc::new(worker), job, handler, falcon_ctx()).await;
         let lines = drain_lines(&mut rest);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("/jobs/1/completion"), "{lines:?}");
@@ -2557,16 +2660,80 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
     }
 
-    /// A Falcon stream worker subscribed to a local stub gateway, and the frames the stub
-    /// receives after the subscribe.
+    /// How the stub gateway answers job commands.
+    #[derive(Clone, Copy)]
+    enum StubAck {
+        /// Ack every job command at once with this status.
+        Auto(u16),
+        /// Never ack on its own; the test answers through [`FalconStub::send`].
+        Hold,
+    }
+
+    /// The test side of a stub Falcon gateway.
+    struct FalconStub {
+        /// Frames the stub received after the subscribe.
+        frames: tokio::sync::mpsc::UnboundedReceiver<Value>,
+        /// Frames for the stub to send; `{"type": "close"}` closes the socket.
+        out: tokio::sync::mpsc::UnboundedSender<Value>,
+    }
+
+    impl FalconStub {
+        fn send(&self, frame: Value) {
+            self.out.send(frame).unwrap();
+        }
+
+        /// Ack the command `frame` with `status`.
+        fn ack(&self, frame: &Value, status: u16) {
+            self.send(serde_json::json!({
+                "type": "commandResult",
+                "corr": frame["corr"],
+                "status": status,
+                "body": if status < 300 { Value::Null } else { serde_json::json!("rejected") },
+            }));
+        }
+
+        /// The next frame of `kind`, skipping others.
+        async fn next_of(&mut self, kind: &str) -> Value {
+            loop {
+                let frame = bounded("a frame", self.frames.recv()).await.unwrap();
+                if frame["type"] == kind {
+                    return frame;
+                }
+            }
+        }
+
+        /// Whether a frame of `kind` arrives within 200 ms.
+        async fn sees_within_200ms(&mut self, kind: &str) -> bool {
+            tokio::time::timeout(Duration::from_millis(200), self.next_of(kind))
+                .await
+                .is_ok()
+        }
+    }
+
+    /// A Falcon stream worker subscribed to a local stub gateway that acks job commands
+    /// with 204, and the frames the stub receives after the subscribe.
     async fn falcon_worker() -> (
         super::super::falcon::FalconStreamWorker,
         tokio::sync::mpsc::UnboundedReceiver<Value>,
     ) {
-        use futures_util::StreamExt;
+        let (worker, stub) = falcon_stub(1, StubAck::Auto(204)).await;
+        // Keep the stub's sender alive for the socket's life.
+        std::mem::forget(stub.out);
+        (worker, stub.frames)
+    }
+
+    /// A Falcon stream worker subscribed with `credits` to a stub gateway answering job
+    /// commands per `ack`.
+    async fn falcon_stub(
+        credits: i64,
+        ack: StubAck,
+    ) -> (super::super::falcon::FalconStreamWorker, FalconStub) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}/falcon", listener.local_addr().unwrap());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
             let Ok((sock, _)) = listener.accept().await else {
                 return;
@@ -2574,10 +2741,33 @@ mod tests {
             let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
                 return;
             };
-            while let Some(Ok(msg)) = ws.next().await {
-                if let Ok(text) = msg.into_text() {
-                    if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+            loop {
+                tokio::select! {
+                    msg = ws.next() => {
+                        let Some(Ok(msg)) = msg else { return };
+                        let Ok(text) = msg.into_text() else { continue };
+                        let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
+                        let is_command = matches!(
+                            frame["type"].as_str(),
+                            Some("completeJob" | "failJob" | "throwError")
+                        );
+                        if let (true, StubAck::Auto(status)) = (is_command, ack) {
+                            let reply = serde_json::json!({
+                                "type": "commandResult",
+                                "corr": frame["corr"],
+                                "status": status,
+                            });
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
                         let _ = tx.send(frame);
+                    }
+                    out = out_rx.recv() => {
+                        let Some(out) = out else { continue };
+                        if out["type"] == "close" {
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        let _ = ws.send(Message::Text(out.to_string().into())).await;
                     }
                 }
             }
@@ -2587,7 +2777,7 @@ mod tests {
             super::super::falcon::FalconStreamWorker::subscribe(
                 vec![endpoint],
                 "t",
-                1,
+                credits,
                 None,
                 None,
                 None,
@@ -2601,28 +2791,50 @@ mod tests {
         .expect("the stream connects to the stub");
         let subscribe = bounded("the subscribe frame", rx.recv()).await.unwrap();
         assert_eq!(subscribe["type"], "subscribe");
-        (worker, rx)
+        (
+            worker,
+            FalconStub {
+                frames: rx,
+                out: out_tx,
+            },
+        )
+    }
+
+    /// The Falcon command context the tests use: the default retry rule, a 2 s ack timeout.
+    fn falcon_ctx() -> FalconCommandCtx {
+        FalconCommandCtx {
+            retry: JobCommandRetryConfig::default(),
+            ack_timeout: Duration::from_secs(2),
+        }
+    }
+
+    /// Send `action` for job `key` on the stream path, under the test context.
+    async fn falcon_apply(
+        client: &CamundaClient,
+        worker: &super::super::falcon::FalconStreamWorker,
+        key: &str,
+        action: JobAction,
+    ) -> JobCommandOutcome {
+        apply_action_falcon(client, worker, key, None, falcon_ctx(), action).await
     }
 
     #[tokio::test]
     async fn stream_path_fails_result_completions() {
         use super::super::job_result::UserTaskResult;
+        let (client, _rest) = recording_rest_server().await;
         let (worker, mut frames) = falcon_worker().await;
 
         let action = JobAction::complete_with_result(UserTaskResult::deny("no"));
-        apply_action_falcon(&worker, "42", action);
+        let outcome = falcon_apply(&client, &worker, "42", action).await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
 
         // The job is failed, never completed (that would approve a denied task); the fail
-        // frame names the limitation and the workaround. `apply_action_falcon` has no
-        // client, so nothing can go over REST.
+        // frame names the limitation and the workaround.
         let fail = bounded("the fail frame", frames.recv()).await.unwrap();
         assert_eq!(fail["type"], "failJob");
         assert_eq!(fail["jobKey"], "42");
         assert_eq!(fail["errorMessage"], FALCON_JOB_RESULT_UNSUPPORTED);
         assert!(fail.get("retries").is_none());
-        let credit = bounded("the credit frame", frames.recv()).await.unwrap();
-        assert_eq!(credit["type"], "jobCredits");
-        assert_eq!(credit["n"], 1);
         assert!(
             FALCON_JOB_RESULT_UNSUPPORTED.contains("CAMUNDA_FORCE_REST=true"),
             "the message names the workaround"
@@ -2631,14 +2843,17 @@ mod tests {
 
     #[tokio::test]
     async fn stream_path_sends_plain_completions_as_frames() {
+        let (client, _rest) = recording_rest_server().await;
         let (worker, mut frames) = falcon_worker().await;
 
-        apply_action_falcon(&worker, "1", JobAction::complete());
-        apply_action_falcon(
+        falcon_apply(&client, &worker, "1", JobAction::complete()).await;
+        falcon_apply(
+            &client,
             &worker,
             "2",
             JobAction::complete_with(serde_json::json!({ "ok": true })),
-        );
+        )
+        .await;
 
         let mut completes = Vec::new();
         while completes.len() < 2 {
@@ -2653,6 +2868,314 @@ mod tests {
         assert!(completes[0].get("variables").is_none());
         assert_eq!(completes[1]["jobKey"], "2");
         assert_eq!(completes[1]["variables"], serde_json::json!({ "ok": true }));
+        // Each command carries its own non-zero correlation id.
+        let (c1, c2) = (completes[0]["corr"].as_u64(), completes[1]["corr"].as_u64());
+        assert!(c1.is_some_and(|c| c > 0) && c2.is_some_and(|c| c > 0) && c1 != c2);
+    }
+
+    /// Issue #254: the job command resolves, and the credit is returned, only once the
+    /// gateway acknowledges it.
+    #[tokio::test]
+    async fn falcon_command_settles_only_on_its_ack() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        let handler: JobHandler = Arc::new(|_job: Job| Box::pin(async { JobAction::complete() }));
+        let job = Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        let run_client = client.clone();
+        let run_worker = worker.clone();
+        let run = tokio::spawn(async move {
+            run_job_falcon(&run_client, run_worker, job, handler, falcon_ctx()).await;
+        });
+
+        let complete = stub.next_of("completeJob").await;
+        assert!(
+            !stub.sees_within_200ms("jobCredits").await,
+            "no credit before the ack"
+        );
+        assert!(!run.is_finished(), "the job is unsettled before the ack");
+        assert_eq!(worker.unacknowledged(), 1);
+
+        stub.ack(&complete, 204);
+        bounded("the job to settle", run).await.unwrap();
+        let credit = stub.next_of("jobCredits").await;
+        assert_eq!(credit["n"], 1);
+        assert_eq!(worker.unacknowledged(), 0);
+    }
+
+    /// Issue #254: a rejected ack is attributed to its job and follows the retry rule --
+    /// a 503 (not applied) is retried, a 404 is not.
+    #[tokio::test]
+    async fn falcon_rejected_ack_follows_the_retry_rule() {
+        let (client, _rest) = recording_rest_server_with_status(204).await;
+        let (worker, mut stub) = falcon_stub(2, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "5", None, falcon_ctx(), JobAction::complete()).await
+        });
+        let first = stub.next_of("completeJob").await;
+        assert_eq!(first["jobKey"], "5");
+        stub.ack(&first, 503);
+        let retry = stub.next_of("completeJob").await;
+        assert_eq!(retry["jobKey"], "5");
+        assert_ne!(retry["corr"], first["corr"], "a retry is a new command");
+        stub.ack(&retry, 204);
+        let outcome = bounded("the retried command", run).await.unwrap();
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "6", None, falcon_ctx(), JobAction::complete()).await
+        });
+        let cmd = stub.next_of("completeJob").await;
+        stub.ack(&cmd, 404);
+        let outcome = bounded("the rejected command", run).await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                JobCommandOutcome::Failed(CamundaError::Api { status: 404, .. })
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            !stub.sees_within_200ms("completeJob").await,
+            "a 404 is not retried"
+        );
+    }
+
+    /// Issue #254: a link drop with the ack outstanding is an unknown outcome, never success.
+    #[tokio::test]
+    async fn falcon_link_drop_with_pending_ack_is_not_success() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "9", None, falcon_ctx(), JobAction::fail("boom")).await
+        });
+        stub.next_of("failJob").await;
+        stub.send(serde_json::json!({"type": "close"}));
+        let outcome = bounded("the dropped command", run).await.unwrap();
+        match outcome {
+            JobCommandOutcome::Failed(e) | JobCommandOutcome::Exhausted(e) => assert!(
+                e.to_string().contains("outcome unknown") || e.to_string().contains("not sent"),
+                "{e}"
+            ),
+            JobCommandOutcome::Done => panic!("a dropped ack must not report success"),
+        }
+        assert_eq!(worker.unacknowledged(), 0);
+    }
+
+    /// Issue #254: while acks are outstanding the worker holds at most `max-parallel`
+    /// jobs, even though the gateway keeps pushing.
+    #[tokio::test]
+    async fn falcon_worker_bounds_jobs_while_acks_are_outstanding() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(2, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        // An over-eager gateway pushes more jobs than the credit window.
+        for key in 1..=5 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = started.clone();
+        let handler: JobHandler = Arc::new(move |_job: Job| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { JobAction::complete() })
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, w, s) = (client.clone(), worker.clone(), stop.clone());
+        let dispatch = tokio::spawn(async move {
+            run_falcon_dispatch(&c, w, handler, 2, falcon_ctx(), &s).await;
+        });
+
+        let a = stub.next_of("completeJob").await;
+        let b = stub.next_of("completeJob").await;
+        assert!(
+            !stub.sees_within_200ms("completeJob").await,
+            "no third job while two acks are outstanding"
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.unacknowledged(), 2);
+
+        stub.ack(&a, 204);
+        let c3 = stub.next_of("completeJob").await;
+        assert_eq!(started.load(Ordering::SeqCst), 3);
+        stub.ack(&b, 204);
+        stub.ack(&c3, 204);
+        stop.store(true, Ordering::SeqCst);
+        bounded("the dispatch loop to stop", dispatch)
+            .await
+            .unwrap();
+    }
+
+    /// Issue #254: a healthy connection that never acks is an unknown outcome after the
+    /// ack timeout -- never success, no retry with unfenced retries off -- the pending entry
+    /// is cleared, the job's credit is returned, and a late ack touches nothing.
+    #[tokio::test]
+    async fn falcon_ack_timeout_on_a_healthy_link_is_unknown_and_settles() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        let ctx = FalconCommandCtx {
+            retry: JobCommandRetryConfig {
+                unfenced_fail_and_error: UnfencedFailAndError::Off,
+                ..JobCommandRetryConfig::default()
+            },
+            ack_timeout: Duration::from_millis(200),
+        };
+
+        // The command outcome itself.
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "11", None, ctx, JobAction::fail("boom")).await
+        });
+        let held = stub.next_of("failJob").await;
+        let outcome = bounded("the timed-out command", run).await.unwrap();
+        match outcome {
+            JobCommandOutcome::Failed(e) | JobCommandOutcome::Exhausted(e) => {
+                assert!(e.to_string().contains("outcome unknown"), "{e}")
+            }
+            JobCommandOutcome::Done => panic!("an unacknowledged command must not succeed"),
+        }
+        assert!(
+            !stub.sees_within_200ms("failJob").await,
+            "no retry with unfenced retries off"
+        );
+        assert_eq!(worker.unacknowledged(), 0, "the pending entry is cleared");
+
+        // The whole job: the slot's credit is returned once the outcome is unknown.
+        let handler: JobHandler = Arc::new(|_job: Job| Box::pin(async { JobAction::fail("x") }));
+        let job = Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move { run_job_falcon(&c, w, job, handler, ctx).await });
+        stub.next_of("failJob").await;
+        bounded("the job to settle", run).await.unwrap();
+        assert_eq!(stub.next_of("jobCredits").await["n"], 1);
+        assert_eq!(worker.unacknowledged(), 0);
+
+        // A late ack for the timed-out command does not settle a newer one.
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "12", None, falcon_ctx(), JobAction::complete()).await
+        });
+        let fresh = stub.next_of("completeJob").await;
+        stub.ack(&held, 204);
+        assert!(
+            !stub.sees_within_200ms("jobCredits").await && !run.is_finished(),
+            "a late ack is isolated from other commands"
+        );
+        stub.ack(&fresh, 204);
+        let outcome = bounded("the fresh command", run).await.unwrap();
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+    }
+
+    /// Issue #254: cancelling an ack wait (an aborted worker task) clears its pending entry.
+    #[tokio::test]
+    async fn falcon_cancelled_ack_wait_clears_its_pending_entry() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        let (w, c) = (worker.clone(), client.clone());
+        let run = tokio::spawn(async move {
+            apply_action_falcon(&c, &w, "13", None, falcon_ctx(), JobAction::complete()).await
+        });
+        stub.next_of("completeJob").await;
+        assert_eq!(worker.unacknowledged(), 1);
+        run.abort();
+        let _ = run.await;
+        assert_eq!(worker.unacknowledged(), 0);
+    }
+
+    /// Issue #254: a panicking handler (or an aborted job task) still settles its delivery
+    /// credit, so later resubscribes keep the full window.
+    #[tokio::test]
+    async fn falcon_panicking_or_aborted_job_returns_its_credit() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, stub) = falcon_stub(2, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        for key in 1..=2 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the jobs to buffer", async {
+            while worker.subscribe_credits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let job = || Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        let panics: JobHandler = Arc::new(|_job: Job| Box::pin(async { panic!("handler boom") }));
+        let (w, c, j) = (worker.clone(), client.clone(), job());
+        let run = tokio::spawn(async move { run_job_falcon(&c, w, j, panics, falcon_ctx()).await });
+        assert!(run.await.unwrap_err().is_panic());
+        assert_eq!(worker.subscribe_credits(), 1, "panic returned its credit");
+        // The handler signals once it runs, so the abort lands after the settle guard exists
+        // (aborting before the first poll would drop the task without ever running it).
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let hangs: JobHandler = Arc::new(move |_job: Job| {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Box::pin(std::future::pending::<JobAction>())
+        });
+        let (w, c, j) = (worker.clone(), client.clone(), job());
+        let run = tokio::spawn(async move { run_job_falcon(&c, w, j, hangs, falcon_ctx()).await });
+        bounded("the hanging handler to start", started_rx)
+            .await
+            .unwrap();
+        run.abort();
+        let _ = run.await;
+        assert_eq!(worker.subscribe_credits(), 2, "abort returned its credit");
+    }
+
+    /// Issue #254: deliveries not yet settled (buffered or running) hold their credit, so a
+    /// reconnect's subscribe re-grants only the rest of the window, not the full window.
+    #[tokio::test]
+    async fn falcon_resubscribe_grants_only_unheld_credits() {
+        let (worker, stub) = falcon_stub(3, StubAck::Hold).await;
+        assert_eq!(worker.subscribe_credits(), 3);
+        for key in 1..=2 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the jobs to buffer", async {
+            while worker.subscribe_credits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // Buffered jobs (not yet taken) still count; settling returns their credit.
+        worker.replenish(1);
+        assert_eq!(worker.subscribe_credits(), 2);
+        // An over-eager gateway can push past the window; never grant a negative credit.
+        for _ in 0..5 {
+            let job = serde_json::to_value(fake_activated()).unwrap();
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the overflow to buffer", async {
+            while worker.subscribe_credits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 
     /// Build an activation-response body whose single job carries one variable nested

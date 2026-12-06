@@ -36,6 +36,7 @@ use camunda_orchestration_api_client::models;
 
 use super::errors::{CamundaError, Result};
 use super::random::Random;
+use super::retry::Attempt;
 
 /// Default Falcon command-stream path advertised by a nanobpmn gateway.
 const DEFAULT_COMMAND_STREAM_PATH: &str = "/falcon";
@@ -451,6 +452,20 @@ impl SupervisedLink {
             None => Err(CamundaError::Config("falcon stream reconnecting".into())),
         }
     }
+
+    /// Run `settle` and then send `msg`, both under the writer lock that a (re)connect
+    /// holds while it publishes the writer and runs `on_connect`. While disconnected,
+    /// `settle` still runs and nothing is sent: the next connect's snapshot covers it.
+    fn send_settled(&self, settle: impl FnOnce(), msg: Message) -> Result<()> {
+        let guard = self.inner.writer.lock().unwrap();
+        settle();
+        match guard.as_ref() {
+            Some(tx) => tx
+                .send(msg)
+                .map_err(|_| CamundaError::Config("falcon stream closed".into())),
+            None => Err(CamundaError::Config("falcon stream reconnecting".into())),
+        }
+    }
 }
 
 /// Pick the endpoint the uniform draw `u` in `[0, 1)` selects, avoiding `avoid` (the node
@@ -484,7 +499,14 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
         .to_string();
         match dial(&url, inner.bearer.as_deref()).await {
             Ok((tx, mut frames)) => {
-                *inner.writer.lock().unwrap() = Some(tx.clone());
+                {
+                    // Publish the writer and run `on_connect` under one writer lock, so a
+                    // concurrent `send_settled` either lands before the subscribe snapshot
+                    // (and is counted in it) or after it (on this connection) -- never both.
+                    let mut writer = inner.writer.lock().unwrap();
+                    *writer = Some(tx.clone());
+                    (hooks.on_connect)(&tx);
+                }
                 *inner.current.lock().unwrap() = Some(url.clone());
                 let n = inner.connects.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
@@ -494,7 +516,6 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                 } else {
                     tracing::info!(endpoint = %url, failovers = n - 1, "falcon link reconnected");
                 }
-                (hooks.on_connect)(&tx);
 
                 // Pump frames; a read-idle timeout means the node went away silently.
                 loop {
@@ -823,16 +844,93 @@ impl FalconProducer {
 // Stream job worker
 // ----------------------------------------------------------------------------
 
+/// How long a job command waits for its `commandResult` when the caller gives no bound.
+pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Job commands sent on the worker link and still waiting for their `commandResult`, keyed
+/// by `corr`. Shared between the worker's public surface and the link hooks.
+#[derive(Default)]
+struct WorkerCommands {
+    pending: Mutex<HashMap<u64, oneshot::Sender<(u16, Value)>>>,
+}
+
+impl WorkerCommands {
+    /// Settle the command a `commandResult` frame acknowledges.
+    fn on_result(&self, frame: &Value) {
+        let Some(corr) = frame.get("corr").and_then(Value::as_u64) else {
+            return;
+        };
+        let status = frame.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
+        let body = frame.get("body").cloned().unwrap_or(Value::Null);
+        if let Some(tx) = self.pending.lock().unwrap().remove(&corr) {
+            let _ = tx.send((status, body));
+        }
+    }
+
+    /// The link dropped: every unacknowledged command now has an unknown outcome. Dropping
+    /// the senders wakes each waiter with a closed channel.
+    fn on_disconnect(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+}
+
 /// A push-based job worker over a single command-stream socket.
 ///
 /// Subscribes to one job type with an initial credit batch; the gateway pushes matching
-/// jobs (each consuming a delivery credit). After acting on a job, the caller replenishes
-/// one credit via [`FalconStreamWorker::replenish`], keeping in-flight work bounded by the
-/// initial credit window (= `max_jobs_to_activate`).
+/// jobs (each consuming a delivery credit). A job command (complete / fail / throwError)
+/// carries a unique `corr` and settles only when the gateway acknowledges it with the
+/// matching `commandResult`; only then is the job's delivery credit replenished. So jobs in
+/// flight plus unacknowledged commands stay bounded by the initial credit window
+/// (= `max_jobs_to_activate`).
 pub struct FalconStreamWorker {
     link: SupervisedLink,
     jobs: tokio::sync::Mutex<mpsc::UnboundedReceiver<models::ActivatedJobResult>>,
     job_type: String,
+    next_corr: AtomicU64,
+    commands: Arc<WorkerCommands>,
+    credits: Arc<DeliveryCredits>,
+}
+
+/// Delivery-credit accounting for one worker: the configured window and the jobs delivered
+/// but not yet settled (buffered, running, or awaiting their command's ack).
+struct DeliveryCredits {
+    window: i64,
+    outstanding: std::sync::atomic::AtomicI64,
+}
+
+impl DeliveryCredits {
+    /// Credits to grant on a (re)subscribe: the window minus every delivery not yet
+    /// settled. A reconnect must not re-grant the full window while jobs from the previous
+    /// connection are still held, or the local job queue grows without bound; those jobs
+    /// return their credit on the new connection once they settle.
+    fn subscribe_credits(&self) -> i64 {
+        (self.window - self.outstanding.load(Ordering::SeqCst).max(0)).max(0)
+    }
+
+    fn delivered(&self) {
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn settled(&self, n: i64) {
+        let _ = self
+            .outstanding
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v - n).max(0)));
+    }
+}
+
+/// Removes a job command's correlation entry when its ack wait ends for any reason,
+/// including cancellation (an aborted worker task), so `pending` never leaks an entry.
+struct PendingGuard<'a> {
+    commands: &'a WorkerCommands,
+    corr: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.commands.pending.lock() {
+            pending.remove(&self.corr);
+        }
+    }
 }
 
 /// How a command-stream link dials: the endpoint picker and the optional static bearer
@@ -859,19 +957,30 @@ impl FalconStreamWorker {
     ) -> Result<FalconStreamWorker> {
         let LinkSettings { random, bearer } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
+        let commands = Arc::new(WorkerCommands::default());
+        let credits = Arc::new(DeliveryCredits {
+            window: job_credits,
+            outstanding: std::sync::atomic::AtomicI64::new(0),
+        });
 
-        let on_frame = move |frame: &Value| {
-            if frame.get("type").and_then(Value::as_str) == Some("job") {
+        let frame_credits = credits.clone();
+        let frame_commands = commands.clone();
+        let on_frame = move |frame: &Value| match frame.get("type").and_then(Value::as_str) {
+            Some("job") => {
                 if let Some(job) = frame.get("job").cloned() {
                     if let Ok(activated) = serde_json::from_value::<models::ActivatedJobResult>(job)
                     {
+                        frame_credits.delivered();
                         let _ = jobs_tx.send(activated);
                     }
                 }
             }
+            Some("commandResult") => frame_commands.on_result(frame),
+            _ => {}
         };
 
-        // Build the subscribe frame once; (re)send it on every (re)connection.
+        // Build the subscribe frame once; (re)send it on every (re)connection with the
+        // credits not held by unsettled deliveries.
         let mut sub = json!({
             "type": "subscribe",
             "jobType": job_type,
@@ -887,15 +996,18 @@ impl FalconStreamWorker {
         if let Some(w) = worker {
             obj.insert("worker".into(), json!(w));
         }
-        let sub_text = sub.to_string();
+        let connect_credits = credits.clone();
         let on_connect = move |tx: &mpsc::UnboundedSender<Message>| {
-            let _ = tx.send(Message::Text(sub_text.clone().into()));
+            let mut frame = sub.clone();
+            frame["jobCredits"] = json!(connect_credits.subscribe_credits());
+            let _ = tx.send(Message::Text(frame.to_string().into()));
         };
 
+        let disc_commands = commands.clone();
         let hooks = LinkHooks {
             on_frame: Box::new(on_frame),
             on_connect: Box::new(on_connect),
-            on_disconnect: Box::new(|| {}),
+            on_disconnect: Box::new(move || disc_commands.on_disconnect()),
         };
         let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
 
@@ -903,6 +1015,9 @@ impl FalconStreamWorker {
             link,
             jobs: tokio::sync::Mutex::new(jobs_rx),
             job_type: job_type.to_string(),
+            next_corr: AtomicU64::new(1),
+            commands,
+            credits,
         })
     }
 
@@ -917,53 +1032,144 @@ impl FalconStreamWorker {
     /// Grant the gateway `n` more delivery credits for this worker's job type.
     pub fn replenish(&self, n: i64) {
         let frame = json!({"type": "jobCredits", "jobType": self.job_type, "n": n});
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
+        let credits = &self.credits;
+        let _ = self.link.send_settled(
+            || credits.settled(n),
+            Message::Text(frame.to_string().into()),
+        );
     }
 
-    /// Complete a job (fire-and-forget) and replenish one credit.
-    pub fn complete(&self, job_key: &str, variables: Option<Map<String, Value>>) {
-        let mut frame = json!({"type": "completeJob", "corr": 0, "jobKey": job_key});
-        if let Some(vars) = variables {
-            frame
-                .as_object_mut()
-                .unwrap()
-                .insert("variables".into(), Value::Object(vars));
+    /// Send one job-command frame with a fresh non-zero `corr` and wait for its
+    /// `commandResult`. This is one attempt of the job-command retry rule:
+    ///
+    /// * 2xx ack -> [`Attempt::Sent`];
+    /// * non-2xx ack -> `Err(CamundaError::Api { status, body })`;
+    /// * link not connected (nothing sent) -> a synthetic `503`, i.e. *not applied*;
+    /// * link dropped before the ack, or no ack within `ack_timeout` ->
+    ///   [`Attempt::Unknown`]: the command may have been applied, never report success.
+    ///
+    /// Does not replenish the delivery credit: the caller settles the job.
+    pub(crate) async fn send_command(
+        &self,
+        mut frame: Value,
+        ack_timeout: Duration,
+    ) -> Result<Attempt> {
+        let corr = self.next_corr.fetch_add(1, Ordering::SeqCst);
+        frame
+            .as_object_mut()
+            .expect("job command frames are objects")
+            .insert("corr".into(), json!(corr));
+        let (tx, rx) = oneshot::channel();
+        {
+            // Hold the pending-map lock across registration *and* enqueueing, so a
+            // disconnect (which clears this map after dropping the writer) cannot clear
+            // the waiter between the two and let the frame go out on the replacement
+            // connection with no waiter for its ack. Lock order: pending -> writer; the
+            // disconnect path releases the writer before taking pending, so no deadlock.
+            let mut pending = self.commands.pending.lock().unwrap();
+            if let Err(e) = self.link.send(Message::Text(frame.to_string().into())) {
+                // Nothing left the client: the command was not applied, so it may be retried.
+                return Err(CamundaError::Api {
+                    status: 503,
+                    body: Some(format!("{e}; job command not sent")),
+                });
+            }
+            pending.insert(corr, tx);
         }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+        let _guard = PendingGuard {
+            commands: &self.commands,
+            corr,
+        };
+        match tokio::time::timeout(ack_timeout, rx).await {
+            Ok(Ok((status, body))) => {
+                if (200..300).contains(&status) {
+                    Ok(Attempt::Sent)
+                } else {
+                    let detail = match body {
+                        Value::Null => None,
+                        Value::String(s) => Some(s),
+                        other => Some(other.to_string()),
+                    };
+                    Err(CamundaError::Api {
+                        status,
+                        body: detail,
+                    })
+                }
+            }
+            Ok(Err(_)) => Ok(Attempt::Unknown(CamundaError::Config(
+                "falcon link dropped before the job command was acknowledged; outcome unknown"
+                    .into(),
+            ))),
+            Err(_) => {
+                // `_guard` removes the correlation entry, so a late ack finds no waiter.
+                Ok(Attempt::Unknown(CamundaError::Config(format!(
+                    "no falcon commandResult within {} ms; outcome unknown",
+                    ack_timeout.as_millis()
+                ))))
+            }
+        }
     }
 
-    /// Fail a job (fire-and-forget) and replenish one credit.
-    pub fn fail(&self, job_key: &str, retries: Option<i32>, error_message: Option<String>) {
-        let mut frame = json!({"type": "failJob", "corr": 0, "jobKey": job_key});
-        let obj = frame.as_object_mut().unwrap();
-        if let Some(r) = retries {
-            obj.insert("retries".into(), json!(r));
-        }
-        if let Some(m) = error_message {
-            obj.insert("errorMessage".into(), json!(m));
-        }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+    /// Number of job commands sent and not yet acknowledged (tests / observability).
+    #[cfg(test)]
+    pub(crate) fn unacknowledged(&self) -> usize {
+        self.commands.pending.lock().unwrap().len()
     }
 
-    /// Throw a BPMN error from a job (fire-and-forget) and replenish one credit.
-    pub fn throw_error(&self, job_key: &str, error_code: &str, error_message: Option<String>) {
-        let mut frame = json!({
-            "type": "throwError",
-            "corr": 0,
-            "jobKey": job_key,
-            "errorCode": error_code,
-        });
-        if let Some(m) = error_message {
-            frame
-                .as_object_mut()
-                .unwrap()
-                .insert("errorMessage".into(), json!(m));
-        }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+    /// Credits a (re)subscribe would grant now (tests / observability).
+    #[cfg(test)]
+    pub(crate) fn subscribe_credits(&self) -> i64 {
+        self.credits.subscribe_credits()
     }
+}
+
+/// A `completeJob` frame (without `corr`; [`FalconStreamWorker::send_command`] assigns it).
+pub(crate) fn complete_frame(job_key: &str, variables: Option<Map<String, Value>>) -> Value {
+    let mut frame = json!({"type": "completeJob", "jobKey": job_key});
+    if let Some(vars) = variables {
+        frame
+            .as_object_mut()
+            .unwrap()
+            .insert("variables".into(), Value::Object(vars));
+    }
+    frame
+}
+
+/// A `failJob` frame (without `corr`).
+pub(crate) fn fail_frame(
+    job_key: &str,
+    retries: Option<i32>,
+    error_message: Option<String>,
+) -> Value {
+    let mut frame = json!({"type": "failJob", "jobKey": job_key});
+    let obj = frame.as_object_mut().unwrap();
+    if let Some(r) = retries {
+        obj.insert("retries".into(), json!(r));
+    }
+    if let Some(m) = error_message {
+        obj.insert("errorMessage".into(), json!(m));
+    }
+    frame
+}
+
+/// A `throwError` frame (without `corr`).
+pub(crate) fn throw_error_frame(
+    job_key: &str,
+    error_code: &str,
+    error_message: Option<String>,
+) -> Value {
+    let mut frame = json!({
+        "type": "throwError",
+        "jobKey": job_key,
+        "errorCode": error_code,
+    });
+    if let Some(m) = error_message {
+        frame
+            .as_object_mut()
+            .unwrap()
+            .insert("errorMessage".into(), json!(m));
+    }
+    frame
 }
 
 #[cfg(test)]
@@ -1145,6 +1351,54 @@ mod tests {
             pick_endpoint(&one, Some("ws://solo/cs"), 0.5),
             "ws://solo/cs"
         );
+    }
+
+    /// A settlement racing a reconnect must not grant its credit twice: while the
+    /// connect holds the writer lock (publishing the writer and sending the subscribe
+    /// snapshot), `send_settled` blocks, so its settle lands after the snapshot and its
+    /// credit is sent exactly once, on the new connection.
+    #[test]
+    fn settlement_is_serialized_with_the_reconnect_snapshot() {
+        let link = Arc::new(SupervisedLink {
+            inner: Arc::new(LinkInner {
+                writer: Mutex::new(None),
+                endpoints: vec!["ws://x/cs".into()],
+                current: Mutex::new(None),
+                connects: AtomicU64::new(0),
+                random: Arc::new(Fixed(0.0)),
+                bearer: None,
+            }),
+        });
+        let credits = Arc::new(DeliveryCredits {
+            window: 2,
+            outstanding: std::sync::atomic::AtomicI64::new(2),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+
+        // Reconnect in progress: writer lock held across publish + snapshot.
+        let mut writer = link.inner.writer.lock().unwrap();
+        *writer = Some(tx.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (l2, c2) = (link.clone(), credits.clone());
+        let settler = std::thread::spawn(move || {
+            let _ = l2.send_settled(|| c2.settled(1), Message::Text("credit".into()));
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "settlement must wait for the reconnect snapshot"
+        );
+        let snapshot = credits.subscribe_credits();
+        drop(writer);
+        settler.join().unwrap();
+
+        assert_eq!(snapshot, 0, "both jobs still held at snapshot time");
+        let mut sent = 0;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 1, "the settled credit is granted once");
+        assert_eq!(credits.subscribe_credits(), 1);
     }
 
     /// The supervisor dials the endpoint the injected source selects. With one dead and
