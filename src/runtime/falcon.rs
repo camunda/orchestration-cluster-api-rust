@@ -36,6 +36,7 @@ use camunda_orchestration_api_client::models;
 
 use super::errors::{CamundaError, Result};
 use super::random::Random;
+use super::retry::Attempt;
 
 /// Default Falcon command-stream path advertised by a nanobpmn gateway.
 const DEFAULT_COMMAND_STREAM_PATH: &str = "/falcon";
@@ -823,16 +824,50 @@ impl FalconProducer {
 // Stream job worker
 // ----------------------------------------------------------------------------
 
+/// How long a job command waits for its `commandResult` when the caller gives no bound.
+pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Job commands sent on the worker link and still waiting for their `commandResult`, keyed
+/// by `corr`. Shared between the worker's public surface and the link hooks.
+#[derive(Default)]
+struct WorkerCommands {
+    pending: Mutex<HashMap<u64, oneshot::Sender<(u16, Value)>>>,
+}
+
+impl WorkerCommands {
+    /// Settle the command a `commandResult` frame acknowledges.
+    fn on_result(&self, frame: &Value) {
+        let Some(corr) = frame.get("corr").and_then(Value::as_u64) else {
+            return;
+        };
+        let status = frame.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
+        let body = frame.get("body").cloned().unwrap_or(Value::Null);
+        if let Some(tx) = self.pending.lock().unwrap().remove(&corr) {
+            let _ = tx.send((status, body));
+        }
+    }
+
+    /// The link dropped: every unacknowledged command now has an unknown outcome. Dropping
+    /// the senders wakes each waiter with a closed channel.
+    fn on_disconnect(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+}
+
 /// A push-based job worker over a single command-stream socket.
 ///
 /// Subscribes to one job type with an initial credit batch; the gateway pushes matching
-/// jobs (each consuming a delivery credit). After acting on a job, the caller replenishes
-/// one credit via [`FalconStreamWorker::replenish`], keeping in-flight work bounded by the
-/// initial credit window (= `max_jobs_to_activate`).
+/// jobs (each consuming a delivery credit). A job command (complete / fail / throwError)
+/// carries a unique `corr` and settles only when the gateway acknowledges it with the
+/// matching `commandResult`; only then is the job's delivery credit replenished. So jobs in
+/// flight plus unacknowledged commands stay bounded by the initial credit window
+/// (= `max_jobs_to_activate`).
 pub struct FalconStreamWorker {
     link: SupervisedLink,
     jobs: tokio::sync::Mutex<mpsc::UnboundedReceiver<models::ActivatedJobResult>>,
     job_type: String,
+    next_corr: AtomicU64,
+    commands: Arc<WorkerCommands>,
 }
 
 /// How a command-stream link dials: the endpoint picker and the optional static bearer
@@ -859,9 +894,11 @@ impl FalconStreamWorker {
     ) -> Result<FalconStreamWorker> {
         let LinkSettings { random, bearer } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
+        let commands = Arc::new(WorkerCommands::default());
 
-        let on_frame = move |frame: &Value| {
-            if frame.get("type").and_then(Value::as_str) == Some("job") {
+        let frame_commands = commands.clone();
+        let on_frame = move |frame: &Value| match frame.get("type").and_then(Value::as_str) {
+            Some("job") => {
                 if let Some(job) = frame.get("job").cloned() {
                     if let Ok(activated) = serde_json::from_value::<models::ActivatedJobResult>(job)
                     {
@@ -869,6 +906,8 @@ impl FalconStreamWorker {
                     }
                 }
             }
+            Some("commandResult") => frame_commands.on_result(frame),
+            _ => {}
         };
 
         // Build the subscribe frame once; (re)send it on every (re)connection.
@@ -892,10 +931,11 @@ impl FalconStreamWorker {
             let _ = tx.send(Message::Text(sub_text.clone().into()));
         };
 
+        let disc_commands = commands.clone();
         let hooks = LinkHooks {
             on_frame: Box::new(on_frame),
             on_connect: Box::new(on_connect),
-            on_disconnect: Box::new(|| {}),
+            on_disconnect: Box::new(move || disc_commands.on_disconnect()),
         };
         let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
 
@@ -903,6 +943,8 @@ impl FalconStreamWorker {
             link,
             jobs: tokio::sync::Mutex::new(jobs_rx),
             job_type: job_type.to_string(),
+            next_corr: AtomicU64::new(1),
+            commands,
         })
     }
 
@@ -920,50 +962,120 @@ impl FalconStreamWorker {
         let _ = self.link.send(Message::Text(frame.to_string().into()));
     }
 
-    /// Complete a job (fire-and-forget) and replenish one credit.
-    pub fn complete(&self, job_key: &str, variables: Option<Map<String, Value>>) {
-        let mut frame = json!({"type": "completeJob", "corr": 0, "jobKey": job_key});
-        if let Some(vars) = variables {
-            frame
-                .as_object_mut()
-                .unwrap()
-                .insert("variables".into(), Value::Object(vars));
+    /// Send one job-command frame with a fresh non-zero `corr` and wait for its
+    /// `commandResult`. This is one attempt of the job-command retry rule:
+    ///
+    /// * 2xx ack -> [`Attempt::Sent`];
+    /// * non-2xx ack -> `Err(CamundaError::Api { status, body })`;
+    /// * link not connected (nothing sent) -> a synthetic `503`, i.e. *not applied*;
+    /// * link dropped before the ack, or no ack within `ack_timeout` ->
+    ///   [`Attempt::Unknown`]: the command may have been applied, never report success.
+    ///
+    /// Does not replenish the delivery credit: the caller settles the job.
+    pub(crate) async fn send_command(
+        &self,
+        mut frame: Value,
+        ack_timeout: Duration,
+    ) -> Result<Attempt> {
+        let corr = self.next_corr.fetch_add(1, Ordering::SeqCst);
+        frame
+            .as_object_mut()
+            .expect("job command frames are objects")
+            .insert("corr".into(), json!(corr));
+        let (tx, rx) = oneshot::channel();
+        self.commands.pending.lock().unwrap().insert(corr, tx);
+        if let Err(e) = self.link.send(Message::Text(frame.to_string().into())) {
+            self.commands.pending.lock().unwrap().remove(&corr);
+            // Nothing left the client: the command was not applied, so it may be retried.
+            return Err(CamundaError::Api {
+                status: 503,
+                body: Some(format!("{e}; job command not sent")),
+            });
         }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+        match tokio::time::timeout(ack_timeout, rx).await {
+            Ok(Ok((status, body))) => {
+                if (200..300).contains(&status) {
+                    Ok(Attempt::Sent)
+                } else {
+                    let detail = match body {
+                        Value::Null => None,
+                        Value::String(s) => Some(s),
+                        other => Some(other.to_string()),
+                    };
+                    Err(CamundaError::Api {
+                        status,
+                        body: detail,
+                    })
+                }
+            }
+            Ok(Err(_)) => Ok(Attempt::Unknown(CamundaError::Config(
+                "falcon link dropped before the job command was acknowledged; outcome unknown"
+                    .into(),
+            ))),
+            Err(_) => {
+                self.commands.pending.lock().unwrap().remove(&corr);
+                Ok(Attempt::Unknown(CamundaError::Config(format!(
+                    "no falcon commandResult within {} ms; outcome unknown",
+                    ack_timeout.as_millis()
+                ))))
+            }
+        }
     }
 
-    /// Fail a job (fire-and-forget) and replenish one credit.
-    pub fn fail(&self, job_key: &str, retries: Option<i32>, error_message: Option<String>) {
-        let mut frame = json!({"type": "failJob", "corr": 0, "jobKey": job_key});
-        let obj = frame.as_object_mut().unwrap();
-        if let Some(r) = retries {
-            obj.insert("retries".into(), json!(r));
-        }
-        if let Some(m) = error_message {
-            obj.insert("errorMessage".into(), json!(m));
-        }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+    /// Number of job commands sent and not yet acknowledged (tests / observability).
+    #[cfg(test)]
+    pub(crate) fn unacknowledged(&self) -> usize {
+        self.commands.pending.lock().unwrap().len()
     }
+}
 
-    /// Throw a BPMN error from a job (fire-and-forget) and replenish one credit.
-    pub fn throw_error(&self, job_key: &str, error_code: &str, error_message: Option<String>) {
-        let mut frame = json!({
-            "type": "throwError",
-            "corr": 0,
-            "jobKey": job_key,
-            "errorCode": error_code,
-        });
-        if let Some(m) = error_message {
-            frame
-                .as_object_mut()
-                .unwrap()
-                .insert("errorMessage".into(), json!(m));
-        }
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
-        self.replenish(1);
+/// A `completeJob` frame (without `corr`; [`FalconStreamWorker::send_command`] assigns it).
+pub(crate) fn complete_frame(job_key: &str, variables: Option<Map<String, Value>>) -> Value {
+    let mut frame = json!({"type": "completeJob", "jobKey": job_key});
+    if let Some(vars) = variables {
+        frame
+            .as_object_mut()
+            .unwrap()
+            .insert("variables".into(), Value::Object(vars));
     }
+    frame
+}
+
+/// A `failJob` frame (without `corr`).
+pub(crate) fn fail_frame(
+    job_key: &str,
+    retries: Option<i32>,
+    error_message: Option<String>,
+) -> Value {
+    let mut frame = json!({"type": "failJob", "jobKey": job_key});
+    let obj = frame.as_object_mut().unwrap();
+    if let Some(r) = retries {
+        obj.insert("retries".into(), json!(r));
+    }
+    if let Some(m) = error_message {
+        obj.insert("errorMessage".into(), json!(m));
+    }
+    frame
+}
+
+/// A `throwError` frame (without `corr`).
+pub(crate) fn throw_error_frame(
+    job_key: &str,
+    error_code: &str,
+    error_message: Option<String>,
+) -> Value {
+    let mut frame = json!({
+        "type": "throwError",
+        "jobKey": job_key,
+        "errorCode": error_code,
+    });
+    if let Some(m) = error_message {
+        frame
+            .as_object_mut()
+            .unwrap()
+            .insert("errorMessage".into(), json!(m));
+    }
+    frame
 }
 
 #[cfg(test)]
