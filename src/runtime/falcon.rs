@@ -868,6 +868,49 @@ pub struct FalconStreamWorker {
     job_type: String,
     next_corr: AtomicU64,
     commands: Arc<WorkerCommands>,
+    credits: Arc<DeliveryCredits>,
+}
+
+/// Delivery-credit accounting for one worker: the configured window and the jobs delivered
+/// but not yet settled (buffered, running, or awaiting their command's ack).
+struct DeliveryCredits {
+    window: i64,
+    outstanding: std::sync::atomic::AtomicI64,
+}
+
+impl DeliveryCredits {
+    /// Credits to grant on a (re)subscribe: the window minus every delivery not yet
+    /// settled. A reconnect must not re-grant the full window while jobs from the previous
+    /// connection are still held, or the local job queue grows without bound; those jobs
+    /// return their credit on the new connection once they settle.
+    fn subscribe_credits(&self) -> i64 {
+        (self.window - self.outstanding.load(Ordering::SeqCst).max(0)).max(0)
+    }
+
+    fn delivered(&self) {
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn settled(&self, n: i64) {
+        let _ = self
+            .outstanding
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v - n).max(0)));
+    }
+}
+
+/// Removes a job command's correlation entry when its ack wait ends for any reason,
+/// including cancellation (an aborted worker task), so `pending` never leaks an entry.
+struct PendingGuard<'a> {
+    commands: &'a WorkerCommands,
+    corr: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.commands.pending.lock() {
+            pending.remove(&self.corr);
+        }
+    }
 }
 
 /// How a command-stream link dials: the endpoint picker and the optional static bearer
@@ -895,13 +938,19 @@ impl FalconStreamWorker {
         let LinkSettings { random, bearer } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
         let commands = Arc::new(WorkerCommands::default());
+        let credits = Arc::new(DeliveryCredits {
+            window: job_credits,
+            outstanding: std::sync::atomic::AtomicI64::new(0),
+        });
 
+        let frame_credits = credits.clone();
         let frame_commands = commands.clone();
         let on_frame = move |frame: &Value| match frame.get("type").and_then(Value::as_str) {
             Some("job") => {
                 if let Some(job) = frame.get("job").cloned() {
                     if let Ok(activated) = serde_json::from_value::<models::ActivatedJobResult>(job)
                     {
+                        frame_credits.delivered();
                         let _ = jobs_tx.send(activated);
                     }
                 }
@@ -910,7 +959,8 @@ impl FalconStreamWorker {
             _ => {}
         };
 
-        // Build the subscribe frame once; (re)send it on every (re)connection.
+        // Build the subscribe frame once; (re)send it on every (re)connection with the
+        // credits not held by unsettled deliveries.
         let mut sub = json!({
             "type": "subscribe",
             "jobType": job_type,
@@ -926,9 +976,11 @@ impl FalconStreamWorker {
         if let Some(w) = worker {
             obj.insert("worker".into(), json!(w));
         }
-        let sub_text = sub.to_string();
+        let connect_credits = credits.clone();
         let on_connect = move |tx: &mpsc::UnboundedSender<Message>| {
-            let _ = tx.send(Message::Text(sub_text.clone().into()));
+            let mut frame = sub.clone();
+            frame["jobCredits"] = json!(connect_credits.subscribe_credits());
+            let _ = tx.send(Message::Text(frame.to_string().into()));
         };
 
         let disc_commands = commands.clone();
@@ -945,6 +997,7 @@ impl FalconStreamWorker {
             job_type: job_type.to_string(),
             next_corr: AtomicU64::new(1),
             commands,
+            credits,
         })
     }
 
@@ -958,6 +1011,7 @@ impl FalconStreamWorker {
 
     /// Grant the gateway `n` more delivery credits for this worker's job type.
     pub fn replenish(&self, n: i64) {
+        self.credits.settled(n);
         let frame = json!({"type": "jobCredits", "jobType": self.job_type, "n": n});
         let _ = self.link.send(Message::Text(frame.to_string().into()));
     }
@@ -999,6 +1053,10 @@ impl FalconStreamWorker {
             }
             pending.insert(corr, tx);
         }
+        let _guard = PendingGuard {
+            commands: &self.commands,
+            corr,
+        };
         match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok((status, body))) => {
                 if (200..300).contains(&status) {
@@ -1020,7 +1078,7 @@ impl FalconStreamWorker {
                     .into(),
             ))),
             Err(_) => {
-                self.commands.pending.lock().unwrap().remove(&corr);
+                // `_guard` removes the correlation entry, so a late ack finds no waiter.
                 Ok(Attempt::Unknown(CamundaError::Config(format!(
                     "no falcon commandResult within {} ms; outcome unknown",
                     ack_timeout.as_millis()
@@ -1033,6 +1091,12 @@ impl FalconStreamWorker {
     #[cfg(test)]
     pub(crate) fn unacknowledged(&self) -> usize {
         self.commands.pending.lock().unwrap().len()
+    }
+
+    /// Credits a (re)subscribe would grant now (tests / observability).
+    #[cfg(test)]
+    pub(crate) fn subscribe_credits(&self) -> i64 {
+        self.credits.subscribe_credits()
     }
 }
 
