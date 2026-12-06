@@ -452,6 +452,20 @@ impl SupervisedLink {
             None => Err(CamundaError::Config("falcon stream reconnecting".into())),
         }
     }
+
+    /// Run `settle` and then send `msg`, both under the writer lock that a (re)connect
+    /// holds while it publishes the writer and runs `on_connect`. While disconnected,
+    /// `settle` still runs and nothing is sent: the next connect's snapshot covers it.
+    fn send_settled(&self, settle: impl FnOnce(), msg: Message) -> Result<()> {
+        let guard = self.inner.writer.lock().unwrap();
+        settle();
+        match guard.as_ref() {
+            Some(tx) => tx
+                .send(msg)
+                .map_err(|_| CamundaError::Config("falcon stream closed".into())),
+            None => Err(CamundaError::Config("falcon stream reconnecting".into())),
+        }
+    }
 }
 
 /// Pick the endpoint the uniform draw `u` in `[0, 1)` selects, avoiding `avoid` (the node
@@ -485,7 +499,14 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
         .to_string();
         match dial(&url, inner.bearer.as_deref()).await {
             Ok((tx, mut frames)) => {
-                *inner.writer.lock().unwrap() = Some(tx.clone());
+                {
+                    // Publish the writer and run `on_connect` under one writer lock, so a
+                    // concurrent `send_settled` either lands before the subscribe snapshot
+                    // (and is counted in it) or after it (on this connection) -- never both.
+                    let mut writer = inner.writer.lock().unwrap();
+                    *writer = Some(tx.clone());
+                    (hooks.on_connect)(&tx);
+                }
                 *inner.current.lock().unwrap() = Some(url.clone());
                 let n = inner.connects.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
@@ -495,7 +516,6 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                 } else {
                     tracing::info!(endpoint = %url, failovers = n - 1, "falcon link reconnected");
                 }
-                (hooks.on_connect)(&tx);
 
                 // Pump frames; a read-idle timeout means the node went away silently.
                 loop {
@@ -1011,9 +1031,12 @@ impl FalconStreamWorker {
 
     /// Grant the gateway `n` more delivery credits for this worker's job type.
     pub fn replenish(&self, n: i64) {
-        self.credits.settled(n);
         let frame = json!({"type": "jobCredits", "jobType": self.job_type, "n": n});
-        let _ = self.link.send(Message::Text(frame.to_string().into()));
+        let credits = &self.credits;
+        let _ = self.link.send_settled(
+            || credits.settled(n),
+            Message::Text(frame.to_string().into()),
+        );
     }
 
     /// Send one job-command frame with a fresh non-zero `corr` and wait for its
@@ -1328,6 +1351,54 @@ mod tests {
             pick_endpoint(&one, Some("ws://solo/cs"), 0.5),
             "ws://solo/cs"
         );
+    }
+
+    /// A settlement racing a reconnect must not grant its credit twice: while the
+    /// connect holds the writer lock (publishing the writer and sending the subscribe
+    /// snapshot), `send_settled` blocks, so its settle lands after the snapshot and its
+    /// credit is sent exactly once, on the new connection.
+    #[test]
+    fn settlement_is_serialized_with_the_reconnect_snapshot() {
+        let link = Arc::new(SupervisedLink {
+            inner: Arc::new(LinkInner {
+                writer: Mutex::new(None),
+                endpoints: vec!["ws://x/cs".into()],
+                current: Mutex::new(None),
+                connects: AtomicU64::new(0),
+                random: Arc::new(Fixed(0.0)),
+                bearer: None,
+            }),
+        });
+        let credits = Arc::new(DeliveryCredits {
+            window: 2,
+            outstanding: std::sync::atomic::AtomicI64::new(2),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+
+        // Reconnect in progress: writer lock held across publish + snapshot.
+        let mut writer = link.inner.writer.lock().unwrap();
+        *writer = Some(tx.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (l2, c2) = (link.clone(), credits.clone());
+        let settler = std::thread::spawn(move || {
+            let _ = l2.send_settled(|| c2.settled(1), Message::Text("credit".into()));
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "settlement must wait for the reconnect snapshot"
+        );
+        let snapshot = credits.subscribe_credits();
+        drop(writer);
+        settler.join().unwrap();
+
+        assert_eq!(snapshot, 0, "both jobs still held at snapshot time");
+        let mut sent = 0;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 1, "the settled credit is granted once");
+        assert_eq!(credits.subscribe_credits(), 1);
     }
 
     /// The supervisor dials the endpoint the injected source selects. With one dead and
