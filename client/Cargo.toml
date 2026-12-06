@@ -10,6 +10,7 @@ repository = "https://github.com/camunda/orchestration-cluster-api-rust"
 edition = "2021"
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"], optional = true }
 regex = "^1"
 serde = { version = "^1.0", features = ["derive"] }
 serde_with = { version = "^3.8", default-features = false, features = ["base64", "std", "macros"] }
@@ -22,6 +23,6 @@ tokio-util = { version = "^0.7", features = ["codec"] }
 reqwest = { version = "^0.13", default-features = false, features = ["json", "multipart", "stream", "query", "form"] }
 
 [features]
-default = ["native-tls"]
+default = ["rustls"]
 native-tls = ["reqwest/native-tls"]
-rustls = ["reqwest/rustls"]
+rustls = ["reqwest/rustls", "dep:rustls"]

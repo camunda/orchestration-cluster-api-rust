@@ -36,10 +36,34 @@ from scripts.hooks import hook_15_rfc3339_datetime_query
 from scripts.hooks import hook_16_operation_servers
 from scripts.hooks import hook_17_scalar_allof_wrappers
 from scripts.hooks import hook_19_clearable_date_time
+from scripts.hooks import hook_20_client_default_tls
 from scripts.hooks.common import Context, snake_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
+
+
+class ClientDefaultTlsTest(unittest.TestCase):
+    GENERATED = (
+        '[dependencies]\nreqwest = { version = "^0.13" }\n\n'
+        '[features]\ndefault = ["native-tls"]\n'
+        'native-tls = ["reqwest/native-tls"]\nrustls = ["reqwest/rustls"]\n'
+    )
+
+    def test_rustls_becomes_default_with_post_quantum_preferred(self):
+        out = hook_20_client_default_tls.transform(self.GENERATED)
+        self.assertIn('default = ["rustls"]', out)
+        self.assertIn('native-tls = ["reqwest/native-tls"]', out)
+        self.assertIn(hook_20_client_default_tls.RUSTLS_FEATURE, out)
+        self.assertIn('"prefer-post-quantum"', out)
+
+    def test_idempotent(self):
+        once = hook_20_client_default_tls.transform(self.GENERATED)
+        self.assertEqual(once, hook_20_client_default_tls.transform(once))
+
+    def test_unexpected_shape_fails(self):
+        with self.assertRaises(SystemExit):
+            hook_20_client_default_tls.transform('[dependencies]\n[features]\ndefault = []\n')
 
 
 class GuardOptionalJsonBodyTest(unittest.TestCase):
