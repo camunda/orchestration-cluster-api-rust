@@ -82,39 +82,68 @@ fn weak_key_kind(key_pem: &[u8]) -> Option<String> {
     match label.as_str() {
         "EC PRIVATE KEY" => ec_weak(&der),
         "RSA PRIVATE KEY" => rsa_weak(&der),
-        "PRIVATE KEY" => {
-            if contains(&der, OID_EC_PUBLIC_KEY) {
-                ec_weak(&der)
-            } else if contains(&der, OID_RSA_ENCRYPTION) {
-                // PrivateKeyInfo ::= SEQUENCE { version, algorithm, OCTET STRING privateKey }
-                let body = der_seq_body(&der)?;
-                let (_, rest) = der_next(body)?; // version
-                let (_, rest) = der_next(rest)?; // algorithm
-                let (inner, _) = der_next(rest)?; // OCTET STRING
-                if inner.0 != 0x04 {
-                    return None;
-                }
-                rsa_weak(inner.1)
-            } else {
-                None
-            }
-        }
+        "PRIVATE KEY" => pkcs8_weak(&der),
         _ => None,
     }
 }
 
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-const OID_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-const OID_RSA_ENCRYPTION: &[u8] = &[
-    0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
-];
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+const OID_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+/// PrivateKeyInfo ::= SEQUENCE { version INTEGER, algorithm AlgorithmIdentifier,
+/// privateKey OCTET STRING, ... }. Only the AlgorithmIdentifier is inspected for the
+/// algorithm and curve, never the private-key bytes.
+fn pkcs8_weak(der: &[u8]) -> Option<String> {
+    let body = der_seq_body(der)?;
+    let ((tag, _), rest) = der_next(body)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let ((tag, alg), rest) = der_next(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let ((tag, oid), params) = der_next(alg)?;
+    if tag != 0x06 {
+        return None;
+    }
+    let ((tag, private_key), _) = der_next(rest)?;
+    if tag != 0x04 {
+        return None;
+    }
+    if oid == OID_EC_PUBLIC_KEY {
+        let ((tag, curve), _) = der_next(params)?;
+        (tag == 0x06 && curve == OID_P256).then(|| "EC P-256".to_string())
+    } else if oid == OID_RSA_ENCRYPTION {
+        rsa_weak(private_key)
+    } else {
+        None
+    }
 }
 
+/// ECPrivateKey ::= SEQUENCE { version INTEGER, privateKey OCTET STRING,
+/// parameters [0] ECParameters OPTIONAL, publicKey [1] BIT STRING OPTIONAL }.
+/// Only the `[0]` named-curve parameter is inspected.
 fn ec_weak(der: &[u8]) -> Option<String> {
-    contains(der, OID_P256).then(|| "EC P-256".to_string())
+    let body = der_seq_body(der)?;
+    let ((tag, _), rest) = der_next(body)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let ((tag, _), mut rest) = der_next(rest)?;
+    if tag != 0x04 {
+        return None;
+    }
+    while !rest.is_empty() {
+        let ((tag, value), next) = der_next(rest)?;
+        if tag == 0xA0 {
+            let ((tag, curve), _) = der_next(value)?;
+            return (tag == 0x06 && curve == OID_P256).then(|| "EC P-256".to_string());
+        }
+        rest = next;
+    }
+    None
 }
 
 /// RSAPrivateKey ::= SEQUENCE { version INTEGER, modulus INTEGER, ... }
@@ -364,13 +393,52 @@ mod tests {
         let strong = pem("RSA PRIVATE KEY", &rsa_pkcs1(3072));
         assert_eq!(weak_key_kind(strong.as_bytes()), None);
         // PKCS#8 wrapping of the same 2048-bit key.
-        let mut alg = OID_RSA_ENCRYPTION.to_vec();
+        let mut alg = tlv(0x06, OID_RSA_ENCRYPTION);
         alg.extend([0x05, 0x00]);
         let mut body = vec![0x02, 0x01, 0x00];
         body.extend(tlv(0x30, &alg));
         body.extend(tlv(0x04, &rsa_pkcs1(2048)));
         let pkcs8 = pem("PRIVATE KEY", &tlv(0x30, &body));
         assert_eq!(weak_key_kind(pkcs8.as_bytes()).as_deref(), Some("RSA-2048"));
+    }
+
+    /// Private-key bytes that happen to contain algorithm/curve OIDs must not drive the
+    /// classification: only the AlgorithmIdentifier / SEC1 parameters count.
+    #[test]
+    fn oid_bytes_inside_private_key_are_ignored() {
+        let mut planted = tlv(0x06, OID_EC_PUBLIC_KEY);
+        planted.extend(tlv(0x06, OID_P256));
+        planted.extend(tlv(0x06, OID_RSA_ENCRYPTION));
+        // PKCS#8 P-384 whose scalar contains the P-256 OID.
+        let p384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+        let mut alg = tlv(0x06, OID_EC_PUBLIC_KEY);
+        alg.extend(tlv(0x06, p384));
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &planted));
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x30, &alg));
+        body.extend(tlv(0x04, &tlv(0x30, &sec1)));
+        let key = pem("PRIVATE KEY", &tlv(0x30, &body));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // PKCS#8 Ed25519 whose seed contains both EC OIDs and the RSA OID.
+        let alg = tlv(0x06, &[0x2B, 0x65, 0x70]);
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x30, &alg));
+        body.extend(tlv(0x04, &tlv(0x04, &planted)));
+        let key = pem("PRIVATE KEY", &tlv(0x30, &body));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // SEC1 P-384 whose private key contains the P-256 OID.
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &planted));
+        sec1.extend(tlv(0xA0, &tlv(0x06, p384)));
+        let key = pem("EC PRIVATE KEY", &tlv(0x30, &sec1));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // Same SEC1 shape with a P-256 parameter is flagged.
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &[1u8; 32]));
+        sec1.extend(tlv(0xA0, &tlv(0x06, OID_P256)));
+        let key = pem("EC PRIVATE KEY", &tlv(0x30, &sec1));
+        assert_eq!(weak_key_kind(key.as_bytes()).as_deref(), Some("EC P-256"));
     }
 
     #[test]

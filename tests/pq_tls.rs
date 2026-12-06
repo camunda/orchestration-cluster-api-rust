@@ -34,17 +34,31 @@ async fn default_client_still_connects_to_p256_chain() {
     );
 }
 
-/// Serve one TLS handshake with a self-signed certificate (the CA itself) of key type
-/// `alg`, send one SDK request at it, and return the negotiated key-exchange group.
+/// Serve one TLS handshake with a `localhost` leaf issued by a separate CA, both of key
+/// type `alg`; the client trusts only the CA. Send one SDK request and return the
+/// negotiated key-exchange group.
 async fn negotiate(alg: &'static rcgen::SignatureAlgorithm) -> Option<NamedGroup> {
-    let signing_key = rcgen::KeyPair::generate_for(alg).unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+    let ca_key = rcgen::KeyPair::generate_for(alg).unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "pq_tls test CA");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let leaf_key = rcgen::KeyPair::generate_for(alg).unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
         .unwrap()
-        .self_signed(&signing_key)
+        .signed_by(&leaf_key, &issuer)
         .unwrap();
-    let cert_pem = cert.pem();
-    let cert_der = cert.der().clone();
-    let key_der = rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+    let cert_pem = ca_cert.pem();
+    let cert_der = leaf.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
