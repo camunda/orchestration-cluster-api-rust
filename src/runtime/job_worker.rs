@@ -3125,10 +3125,21 @@ mod tests {
         let run = tokio::spawn(async move { run_job_falcon(&c, w, j, panics, falcon_ctx()).await });
         assert!(run.await.unwrap_err().is_panic());
         assert_eq!(worker.subscribe_credits(), 1, "panic returned its credit");
-        let hangs: JobHandler = Arc::new(|_job: Job| Box::pin(std::future::pending::<JobAction>()));
+        // The handler signals once it runs, so the abort lands after the settle guard exists
+        // (aborting before the first poll would drop the task without ever running it).
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let hangs: JobHandler = Arc::new(move |_job: Job| {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Box::pin(std::future::pending::<JobAction>())
+        });
         let (w, c, j) = (worker.clone(), client.clone(), job());
         let run = tokio::spawn(async move { run_job_falcon(&c, w, j, hangs, falcon_ctx()).await });
-        tokio::task::yield_now().await;
+        bounded("the hanging handler to start", started_rx)
+            .await
+            .unwrap();
         run.abort();
         let _ = run.await;
         assert_eq!(worker.subscribe_credits(), 2, "abort returned its credit");
