@@ -983,14 +983,21 @@ impl FalconStreamWorker {
             .expect("job command frames are objects")
             .insert("corr".into(), json!(corr));
         let (tx, rx) = oneshot::channel();
-        self.commands.pending.lock().unwrap().insert(corr, tx);
-        if let Err(e) = self.link.send(Message::Text(frame.to_string().into())) {
-            self.commands.pending.lock().unwrap().remove(&corr);
-            // Nothing left the client: the command was not applied, so it may be retried.
-            return Err(CamundaError::Api {
-                status: 503,
-                body: Some(format!("{e}; job command not sent")),
-            });
+        {
+            // Hold the pending-map lock across registration *and* enqueueing, so a
+            // disconnect (which clears this map after dropping the writer) cannot clear
+            // the waiter between the two and let the frame go out on the replacement
+            // connection with no waiter for its ack. Lock order: pending -> writer; the
+            // disconnect path releases the writer before taking pending, so no deadlock.
+            let mut pending = self.commands.pending.lock().unwrap();
+            if let Err(e) = self.link.send(Message::Text(frame.to_string().into())) {
+                // Nothing left the client: the command was not applied, so it may be retried.
+                return Err(CamundaError::Api {
+                    status: 503,
+                    body: Some(format!("{e}; job command not sent")),
+                });
+            }
+            pending.insert(corr, tx);
         }
         match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok((status, body))) => {

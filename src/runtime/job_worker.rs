@@ -1105,15 +1105,24 @@ async fn run_falcon_dispatch(
     stop: &AtomicBool,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(capacity.max(1)));
+    // In-flight jobs (handler + command + ack wait). Tracked so shutdown drains them
+    // instead of returning while a command is still unsettled.
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
+        JobWorker::reap_finished(&mut tasks);
         if stop.load(Ordering::SeqCst) {
-            return;
+            break;
         }
         let permit = semaphore
             .clone()
             .acquire_owned()
             .await
             .expect("job-worker semaphore is never closed");
+        // Shutdown may have been requested while we were parked waiting for a permit.
+        if stop.load(Ordering::SeqCst) {
+            drop(permit);
+            break;
+        }
         let Some(activated) = worker.next_job(Duration::from_millis(500)).await else {
             continue;
         };
@@ -1121,11 +1130,12 @@ async fn run_falcon_dispatch(
         let handler = handler.clone();
         let worker = worker.clone();
         let client = client.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             run_job_falcon(&client, worker, job, handler, ctx).await;
         });
     }
+    JobWorker::drain_all(&mut tasks).await;
 }
 
 /// Wrap an activated job for its handler, with the client's clock. The single place a
