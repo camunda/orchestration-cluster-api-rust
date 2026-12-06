@@ -1176,21 +1176,31 @@ async fn run_job_falcon(
     handler: JobHandler,
     ctx: FalconCommandCtx,
 ) {
+    // Settle the delivery credit exactly once on every exit, including a panicking
+    // handler or an aborted task: a leaked credit would shrink every later resubscribe.
+    let _settle = SettleOnDrop(worker.clone());
     let key = job.key().to_string();
     let deadline_ms = job.inner.deadline;
     let activation = client.command_ledger().register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(activation, &action) {
         log_skipped_command(&key, sent);
-        // No frame is sent, so replenish the consumed delivery credit directly.
-        worker.replenish(1);
+        // No frame is sent; `_settle` replenishes the consumed delivery credit.
         return;
     }
     let outcome = apply_action_falcon(client, &worker, &key, Some(deadline_ms), ctx, action).await;
-    worker.replenish(1);
     match outcome {
         JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
         JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
+    }
+}
+
+/// Replenishes one Falcon delivery credit when dropped, so a job settles on every path.
+struct SettleOnDrop(Arc<super::falcon::FalconStreamWorker>);
+
+impl Drop for SettleOnDrop {
+    fn drop(&mut self) {
+        self.0.replenish(1);
     }
 }
 
@@ -3086,6 +3096,42 @@ mod tests {
         run.abort();
         let _ = run.await;
         assert_eq!(worker.unacknowledged(), 0);
+    }
+
+    /// Issue #254: a panicking handler (or an aborted job task) still settles its delivery
+    /// credit, so later resubscribes keep the full window.
+    #[tokio::test]
+    async fn falcon_panicking_or_aborted_job_returns_its_credit() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, stub) = falcon_stub(2, StubAck::Hold).await;
+        let worker = Arc::new(worker);
+        for key in 1..=2 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the jobs to buffer", async {
+            while worker.subscribe_credits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let job = || Job {
+            inner: fake_activated(),
+            clock: client.clock().clone(),
+        };
+        let panics: JobHandler = Arc::new(|_job: Job| Box::pin(async { panic!("handler boom") }));
+        let (w, c, j) = (worker.clone(), client.clone(), job());
+        let run = tokio::spawn(async move { run_job_falcon(&c, w, j, panics, falcon_ctx()).await });
+        assert!(run.await.unwrap_err().is_panic());
+        assert_eq!(worker.subscribe_credits(), 1, "panic returned its credit");
+        let hangs: JobHandler = Arc::new(|_job: Job| Box::pin(std::future::pending::<JobAction>()));
+        let (w, c, j) = (worker.clone(), client.clone(), job());
+        let run = tokio::spawn(async move { run_job_falcon(&c, w, j, hangs, falcon_ctx()).await });
+        tokio::task::yield_now().await;
+        run.abort();
+        let _ = run.await;
+        assert_eq!(worker.subscribe_credits(), 2, "abort returned its credit");
     }
 
     /// Issue #254: deliveries not yet settled (buffered or running) hold their credit, so a
