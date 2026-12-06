@@ -1304,7 +1304,9 @@ fn finish_attempt(
 /// reports redirects. After a redirect the original request was sent and answered, so it
 /// counts as sent. Every HTTP response, including a retryable 429/503, means it was sent;
 /// an unknown outcome (504, a post-send network error) counts as sent too. A
-/// request-builder error (invalid URL or header) never left the client, so it is not-sent.
+/// request-builder error is never not-sent here: the preflight already built the identical
+/// request, so a builder error at dispatch comes from redirect handling (an unparseable or
+/// non-HTTP `Location`) after the original request reached the server.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
@@ -1316,7 +1318,6 @@ fn settle_pending(
         Err(CamundaError::Network(e)) if e.is_connect() && pre_dispatch_known => {
             DispatchState::NotSent
         }
-        Err(CamundaError::Network(e)) if e.is_builder() => DispatchState::NotSent,
         Err(e) if retry::is_unknown_outcome(e) => DispatchState::Unknown,
         Ok(()) | Err(CamundaError::Api { .. }) => DispatchState::Sent,
         Err(_) => DispatchState::Unknown,
@@ -1347,26 +1348,75 @@ mod tests {
         }
     }
 
-    /// A request-builder error (invalid URL or header) happens before anything is sent, so
-    /// it reverts the marks and the worker still sends its automatic command.
+    /// A builder error at dispatch arises only after the preflight built the same request,
+    /// i.e. from redirect handling after the original request was sent, so it keeps the
+    /// marks and the worker skips its automatic command.
     #[test]
-    fn request_builder_errors_discard_ledger_marks() {
+    fn dispatch_builder_errors_keep_ledger_marks() {
         use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
         let err = reqwest::Client::new()
             .get("not a url")
             .build()
             .expect_err("an invalid URL fails to build");
         assert!(err.is_builder());
-        let ledger = CommandLedger::default();
-        let act = ledger.register("1", None);
-        let pending = ledger.pending("1", None, TerminalCommand::Complete);
-        pending.record();
-        super::settle_pending(
-            Some(&pending),
-            &Err(super::CamundaError::Network(err)),
-            true,
-        );
-        assert_eq!(act.terminal_command_sent(), None);
+        for known in [true, false] {
+            let ledger = CommandLedger::default();
+            let act = ledger.register("1", None);
+            let pending = ledger.pending("1", None, TerminalCommand::Complete);
+            pending.record();
+            let err = reqwest::Client::new().get("not a url").build().unwrap_err();
+            super::settle_pending(
+                Some(&pending),
+                &Err(super::CamundaError::Network(err)),
+                known,
+            );
+            assert_eq!(act.terminal_command_sent(), Some(TerminalCommand::Complete));
+        }
+    }
+
+    /// A terminal POST answered with a redirect to an unsupported (`ftp://`)
+    /// target reached the server; reqwest reports a builder error, which must not be
+    /// downgraded to not-sent.
+    #[tokio::test]
+    async fn rejected_redirect_targets_are_not_not_sent() {
+        use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for location in ["ftp://example.invalid/x"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            let loc = location.to_string();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            let client = reqwest::Client::builder()
+                .redirect(super::observed_redirect_policy())
+                .build()
+                .unwrap();
+            let (result, redirected) =
+                super::observe_redirects(client.post(&url).body("{}").send()).await;
+            server.await.unwrap();
+            let err = result.expect_err("the redirect target is rejected");
+            let ledger = CommandLedger::default();
+            let act = ledger.register("1", None);
+            let pending = ledger.pending("1", None, TerminalCommand::Complete);
+            pending.record();
+            super::settle_pending(
+                Some(&pending),
+                &Err(super::CamundaError::Network(err)),
+                !redirected,
+            );
+            assert_eq!(
+                act.terminal_command_sent(),
+                Some(TerminalCommand::Complete),
+                "location {location}"
+            );
+        }
     }
 
     /// Issue #232: a request that cannot be built (an invalid auth header) fails before
