@@ -16,6 +16,11 @@ on:
         required: false
         default: ""
 
+# Least privilege: no job writes to the repo; the commitlint reusable workflow and
+# artifact upload need only read access.
+permissions:
+  contents: read
+
 # The Rust toolchain (channel + components) is pinned by rust-toolchain.toml, so every
 # step below uses the same compiler/rustfmt/clippy as local `make` targets.
 jobs:
