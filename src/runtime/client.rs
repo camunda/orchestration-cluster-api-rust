@@ -212,6 +212,10 @@ impl CamundaClient {
     /// Install a formatting `tracing` subscriber filtered to the configured
     /// `CAMUNDA_SDK_LOG_LEVEL`. No-op if a global subscriber is already set or logging is
     /// off. Returns `true` if this call installed the subscriber.
+    ///
+    /// Events emitted during construction (such as the weak mTLS key warning) happen
+    /// before this can run. To see them, call [`crate::logging::try_init`] with the
+    /// configured level (or install your own subscriber) before `CamundaClient::new`.
     pub fn init_logging(&self) -> bool {
         super::logging::try_init(self.config.log_level)
     }

@@ -34,6 +34,7 @@ pub(crate) fn apply_tls(
     let key_pem = read_pem(&tls.key, &tls.key_path, "client key")?;
     match (cert_pem, key_pem) {
         (Some(cert), Some(key)) => {
+            warn_on_weak_key(&key);
             let identity = build_identity(&cert, &key, tls.key_passphrase.as_deref())?;
             builder = builder.identity(identity);
         }
@@ -59,6 +60,189 @@ fn read_pem(inline: &Option<String>, path: &Option<String>, what: &str) -> Resul
         return Ok(Some(bytes));
     }
     Ok(None)
+}
+
+/// Log one warning when the client key is EC P-256 or RSA under 3072 bits (CNSA 1.0
+/// recommends ECDSA P-384 or RSA-3072+). Advisory only: the key is never rejected, and
+/// unrecognised or encrypted material is silently skipped.
+///
+/// This runs inside `CamundaClient::new`, so the warning reaches only a subscriber that
+/// is already installed: install your own, or call [`crate::logging::try_init`], before
+/// constructing the client. `CamundaClient::init_logging` runs too late to see it.
+fn warn_on_weak_key(key_pem: &[u8]) {
+    if let Some(kind) = weak_key_kind(key_pem) {
+        tracing::warn!(
+            key_type = %kind,
+            "mTLS client key is {kind}; CNSA 1.0 recommends ECDSA P-384 or RSA-3072+ \
+             (Chrome distrusts P-256 CA keys from 2027-03-15). The key is still used."
+        );
+    }
+}
+
+/// Classify a PEM private key. Returns a description when it is weak by CNSA 1.0.
+fn weak_key_kind(key_pem: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(key_pem).ok()?;
+    let (label, der) = first_pem_block(text)?;
+    match label.as_str() {
+        "EC PRIVATE KEY" => ec_weak(&der),
+        "RSA PRIVATE KEY" => rsa_weak(&der),
+        "PRIVATE KEY" => pkcs8_weak(&der),
+        _ => None,
+    }
+}
+
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+const OID_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+
+/// PrivateKeyInfo ::= SEQUENCE { version INTEGER, algorithm AlgorithmIdentifier,
+/// privateKey OCTET STRING, ... }. Only the AlgorithmIdentifier is inspected for the
+/// algorithm and curve, never the private-key bytes.
+fn pkcs8_weak(der: &[u8]) -> Option<String> {
+    let body = der_seq_body(der)?;
+    let ((tag, _), rest) = der_next(body)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let ((tag, alg), rest) = der_next(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let ((tag, oid), params) = der_next(alg)?;
+    if tag != 0x06 {
+        return None;
+    }
+    let ((tag, private_key), _) = der_next(rest)?;
+    if tag != 0x04 {
+        return None;
+    }
+    if oid == OID_EC_PUBLIC_KEY {
+        let ((tag, curve), _) = der_next(params)?;
+        (tag == 0x06 && curve == OID_P256).then(|| "EC P-256".to_string())
+    } else if oid == OID_RSA_ENCRYPTION {
+        rsa_weak(private_key)
+    } else {
+        None
+    }
+}
+
+/// ECPrivateKey ::= SEQUENCE { version INTEGER, privateKey OCTET STRING,
+/// parameters [0] ECParameters OPTIONAL, publicKey [1] BIT STRING OPTIONAL }.
+/// Only the `[0]` named-curve parameter is inspected.
+fn ec_weak(der: &[u8]) -> Option<String> {
+    let body = der_seq_body(der)?;
+    let ((tag, _), rest) = der_next(body)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let ((tag, _), mut rest) = der_next(rest)?;
+    if tag != 0x04 {
+        return None;
+    }
+    while !rest.is_empty() {
+        let ((tag, value), next) = der_next(rest)?;
+        if tag == 0xA0 {
+            let ((tag, curve), _) = der_next(value)?;
+            return (tag == 0x06 && curve == OID_P256).then(|| "EC P-256".to_string());
+        }
+        rest = next;
+    }
+    None
+}
+
+/// RSAPrivateKey ::= SEQUENCE { version INTEGER, modulus INTEGER, ... }
+fn rsa_weak(der: &[u8]) -> Option<String> {
+    let body = der_seq_body(der)?;
+    let (_, rest) = der_next(body)?;
+    let ((tag, modulus), _) = der_next(rest)?;
+    if tag != 0x02 {
+        return None;
+    }
+    let first = modulus.iter().position(|&b| b != 0)?;
+    let m = &modulus[first..];
+    let bits = (m.len() - 1) * 8 + (8 - m[0].leading_zeros() as usize);
+    (bits < 3072).then(|| format!("RSA-{bits}"))
+}
+
+fn der_seq_body(der: &[u8]) -> Option<&[u8]> {
+    let ((tag, body), _) = der_next(der)?;
+    (tag == 0x30).then_some(body)
+}
+
+/// One DER element `(tag, content)` followed by the remaining input.
+type DerSplit<'a> = ((u8, &'a [u8]), &'a [u8]);
+
+/// Split one DER TLV off the front: `((tag, value), rest)`.
+fn der_next(der: &[u8]) -> Option<DerSplit<'_>> {
+    let tag = *der.first()?;
+    let first = *der.get(1)? as usize;
+    let (len, hdr) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let n = first & 0x7F;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *der.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let end = hdr.checked_add(len)?;
+    Some(((tag, der.get(hdr..end)?), &der[end..]))
+}
+
+/// The first PEM block whose label ends in `PRIVATE KEY`, base64-decoded.
+fn first_pem_block(text: &str) -> Option<(String, Vec<u8>)> {
+    let mut lines = text.lines().map(str::trim);
+    let label = loop {
+        let line = lines.next()?;
+        if let Some(l) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|l| l.strip_suffix("-----"))
+        {
+            if l.ends_with("PRIVATE KEY") {
+                break l.to_string();
+            }
+        }
+    };
+    let mut b64 = String::new();
+    for line in lines {
+        if line.starts_with("-----END ") {
+            break;
+        }
+        if line.contains(':') {
+            // Encrypted legacy PEM headers (Proc-Type / DEK-Info): cannot inspect.
+            return None;
+        }
+        b64.push_str(line);
+    }
+    Some((label, base64_decode(&b64)?))
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut nbits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+            acc &= (1 << nbits) - 1;
+        }
+    }
+    Some(out)
 }
 
 #[cfg(feature = "native-tls")]
@@ -145,6 +329,190 @@ mod tests {
             Err(other) => panic!("expected CamundaError::Config, got {other:?}"),
             Ok(_) => panic!("expected the misconfiguration to be rejected"),
         }
+    }
+
+    fn key_pem(alg: &'static rcgen::SignatureAlgorithm) -> String {
+        rcgen::KeyPair::generate_for(alg).unwrap().serialize_pem()
+    }
+
+    #[test]
+    fn p256_key_is_flagged_as_weak() {
+        assert_eq!(
+            weak_key_kind(key_pem(&rcgen::PKCS_ECDSA_P256_SHA256).as_bytes()).as_deref(),
+            Some("EC P-256")
+        );
+    }
+
+    #[test]
+    fn p384_and_ed25519_keys_are_not_flagged() {
+        assert_eq!(
+            weak_key_kind(key_pem(&rcgen::PKCS_ECDSA_P384_SHA384).as_bytes()),
+            None
+        );
+        assert_eq!(
+            weak_key_kind(key_pem(&rcgen::PKCS_ED25519).as_bytes()),
+            None
+        );
+    }
+
+    /// Minimal PKCS#1 / PKCS#8 RSA shells: only the modulus length matters here.
+    fn rsa_pkcs1(bits: usize) -> Vec<u8> {
+        let mut modulus = vec![0x00, 0x80];
+        modulus.extend(std::iter::repeat_n(0u8, bits / 8 - 1));
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x02, &modulus));
+        tlv(0x30, &body)
+    }
+
+    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = value.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            out.extend([0x82, (len >> 8) as u8, len as u8]);
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b = String::new();
+        for chunk in der.chunks(3) {
+            let n = chunk.iter().fold(0u32, |a, &x| (a << 8) | x as u32) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                b.push(if i <= chunk.len() {
+                    T[(n >> (18 - 6 * i)) as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        format!("-----BEGIN {label}-----\n{b}\n-----END {label}-----\n")
+    }
+
+    #[test]
+    fn rsa_key_size_is_classified() {
+        let weak = pem("RSA PRIVATE KEY", &rsa_pkcs1(2048));
+        assert_eq!(weak_key_kind(weak.as_bytes()).as_deref(), Some("RSA-2048"));
+        let strong = pem("RSA PRIVATE KEY", &rsa_pkcs1(3072));
+        assert_eq!(weak_key_kind(strong.as_bytes()), None);
+        // PKCS#8 wrapping of the same 2048-bit key.
+        let mut alg = tlv(0x06, OID_RSA_ENCRYPTION);
+        alg.extend([0x05, 0x00]);
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x30, &alg));
+        body.extend(tlv(0x04, &rsa_pkcs1(2048)));
+        let pkcs8 = pem("PRIVATE KEY", &tlv(0x30, &body));
+        assert_eq!(weak_key_kind(pkcs8.as_bytes()).as_deref(), Some("RSA-2048"));
+    }
+
+    /// Private-key bytes that happen to contain algorithm/curve OIDs must not drive the
+    /// classification: only the AlgorithmIdentifier / SEC1 parameters count.
+    #[test]
+    fn oid_bytes_inside_private_key_are_ignored() {
+        let mut planted = tlv(0x06, OID_EC_PUBLIC_KEY);
+        planted.extend(tlv(0x06, OID_P256));
+        planted.extend(tlv(0x06, OID_RSA_ENCRYPTION));
+        // PKCS#8 P-384 whose scalar contains the P-256 OID.
+        let p384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+        let mut alg = tlv(0x06, OID_EC_PUBLIC_KEY);
+        alg.extend(tlv(0x06, p384));
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &planted));
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x30, &alg));
+        body.extend(tlv(0x04, &tlv(0x30, &sec1)));
+        let key = pem("PRIVATE KEY", &tlv(0x30, &body));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // PKCS#8 Ed25519 whose seed contains both EC OIDs and the RSA OID.
+        let alg = tlv(0x06, &[0x2B, 0x65, 0x70]);
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend(tlv(0x30, &alg));
+        body.extend(tlv(0x04, &tlv(0x04, &planted)));
+        let key = pem("PRIVATE KEY", &tlv(0x30, &body));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // SEC1 P-384 whose private key contains the P-256 OID.
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &planted));
+        sec1.extend(tlv(0xA0, &tlv(0x06, p384)));
+        let key = pem("EC PRIVATE KEY", &tlv(0x30, &sec1));
+        assert_eq!(weak_key_kind(key.as_bytes()), None);
+        // Same SEC1 shape with a P-256 parameter is flagged.
+        let mut sec1 = vec![0x02, 0x01, 0x01];
+        sec1.extend(tlv(0x04, &[1u8; 32]));
+        sec1.extend(tlv(0xA0, &tlv(0x06, OID_P256)));
+        let key = pem("EC PRIVATE KEY", &tlv(0x30, &sec1));
+        assert_eq!(weak_key_kind(key.as_bytes()).as_deref(), Some("EC P-256"));
+    }
+
+    #[test]
+    fn unparseable_key_is_not_flagged() {
+        assert_eq!(weak_key_kind(GARBAGE_PEM.as_bytes()), None);
+        assert_eq!(weak_key_kind(b"not pem"), None);
+    }
+
+    /// Run `f` under a scoped subscriber and return everything it logged.
+    fn captured_logs(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn weak_client_key_emits_a_warning() {
+        let logs = captured_logs(|| {
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ECDSA_P256_SHA256).as_bytes());
+            warn_on_weak_key(&pem("RSA PRIVATE KEY", &rsa_pkcs1(2048)).into_bytes());
+        });
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("mTLS client key is EC P-256"), "{logs}");
+        assert!(logs.contains("mTLS client key is RSA-2048"), "{logs}");
+    }
+
+    #[test]
+    fn strong_client_key_emits_no_warning() {
+        let logs = captured_logs(|| {
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ECDSA_P384_SHA384).as_bytes());
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ED25519).as_bytes());
+        });
+        assert!(logs.is_empty(), "{logs}");
+    }
+
+    /// A P-256 client identity is a warning, never a rejection.
+    #[cfg(any(feature = "native-tls", feature = "rustls"))]
+    #[test]
+    fn p256_client_identity_is_accepted() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert!(apply(&TlsConfig {
+            cert: Some(cert.pem()),
+            key: Some(key.serialize_pem()),
+            ..TlsConfig::default()
+        })
+        .is_ok());
     }
 
     #[test]

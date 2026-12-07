@@ -50,6 +50,7 @@ pub use runtime::random::{LiveRandom, Random, SeededRandom};
 
 /// Eventual-consistency polling helpers ([`ConsistencyOptions`]).
 pub use runtime::eventual;
+pub use runtime::logging;
 
 /// Re-export of the generated low-level client (models, apis, configuration).
 ///

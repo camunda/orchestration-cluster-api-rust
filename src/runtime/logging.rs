@@ -9,6 +9,11 @@
 //! Call [`CamundaClient::init_logging`](super::client::CamundaClient::init_logging) (or
 //! [`try_init`]) once at startup. It is a no-op if a global subscriber is already set, so
 //! it never clobbers an application-provided one.
+//!
+//! Events emitted while the client is being constructed (for example the weak mTLS
+//! client-key warning) are only seen by a subscriber installed *before*
+//! `CamundaClient::new`: call `camunda_orchestration_sdk::logging::try_init(level)`
+//! (or install your own subscriber) first.
 
 use super::config::LogLevel;
 
