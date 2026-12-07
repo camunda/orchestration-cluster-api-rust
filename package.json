@@ -1,5 +1,6 @@
 {
   "private": true,
+  "//overrides": "cross-spawn@7 -> ^7.1.1 fixes GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f: first patched 7.1.1; pulled in by execa (semantic-release, @semantic-release/exec, @semantic-release/git)",
   "devDependencies": {
     "@camunda8/sdk-infra": "1.19.0",
     "@commitlint/cli": "21.3.0",
@@ -13,6 +14,7 @@
     "fast-uri@3": "3.1.9",
     "js-yaml@4": "4.3.2",
     "undici@6": "^6.29.1",
-    "npm@11": "^11.21.2"
+    "npm@11": "^11.21.2",
+    "cross-spawn@7": "^7.1.1"
   }
 }
