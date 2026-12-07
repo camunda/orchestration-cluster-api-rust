@@ -165,10 +165,10 @@ fn der_seq_body(der: &[u8]) -> Option<&[u8]> {
     (tag == 0x30).then_some(body)
 }
 
-/// Split one DER TLV off the front: `((tag, value), rest)`.
 /// One DER element `(tag, content)` followed by the remaining input.
 type DerSplit<'a> = ((u8, &'a [u8]), &'a [u8]);
 
+/// Split one DER TLV off the front: `((tag, value), rest)`.
 fn der_next(der: &[u8]) -> Option<DerSplit<'_>> {
     let tag = *der.first()?;
     let first = *der.get(1)? as usize;
