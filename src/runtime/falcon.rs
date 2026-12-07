@@ -334,9 +334,16 @@ pub fn ws_url(rest_address: &str, exact: bool, path: &str) -> String {
     } else {
         trimmed.strip_suffix("/v2").unwrap_or(trimmed)
     };
-    let ws_origin = if let Some(rest) = origin.strip_prefix("https://") {
+    let origin = origin.trim_start();
+    let strip_scheme = |scheme: &str| {
+        origin
+            .get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .map(|_| &origin[scheme.len()..])
+    };
+    let ws_origin = if let Some(rest) = strip_scheme("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = origin.strip_prefix("http://") {
+    } else if let Some(rest) = strip_scheme("http://") {
         format!("ws://{rest}")
     } else {
         origin.to_string()
@@ -1315,6 +1322,16 @@ mod tests {
             ws_url("https://gw.example.com/v2", false, "/falcon"),
             "wss://gw.example.com/falcon"
         );
+        // Scheme matching mirrors is_https: case-insensitive, leading whitespace ignored.
+        assert_eq!(
+            ws_url("HTTPS://localhost:8443/v2", false, "/falcon"),
+            "wss://localhost:8443/falcon"
+        );
+        assert_eq!(
+            ws_url("  https://gw.example.com", true, "/falcon"),
+            "wss://gw.example.com/falcon"
+        );
+        assert_eq!(ws_url("Http://h:1/v2", false, "/falcon"), "ws://h:1/falcon");
         // Path without leading slash is normalised.
         assert_eq!(ws_url("http://h:1/v2", false, "falcon"), "ws://h:1/falcon");
         // No /v2 suffix: origin used as-is.
