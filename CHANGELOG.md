@@ -1,3 +1,11 @@
+## [10.1.1](https://github.com/camunda/orchestration-cluster-api-rust/compare/v10.1.0...v10.1.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **worker:** key handler command tracking by lease token and record pre-dispatch failures as not sent (backport [#234](https://github.com/camunda/orchestration-cluster-api-rust/issues/234) to stable/10) ([#235](https://github.com/camunda/orchestration-cluster-api-rust/issues/235)) ([c978b29](https://github.com/camunda/orchestration-cluster-api-rust/commit/c978b29c7a62d3fe084b2a2302f5edb845a2c6ea)), closes [#232](https://github.com/camunda/orchestration-cluster-api-rust/issues/232)
+* **worker:** skip the automatic job command when the handler sent a terminal one (backport [#231](https://github.com/camunda/orchestration-cluster-api-rust/issues/231) to stable/10) ([#236](https://github.com/camunda/orchestration-cluster-api-rust/issues/236)) ([dbb0d69](https://github.com/camunda/orchestration-cluster-api-rust/commit/dbb0d692c63452abf9aa8a9ae3469afd8ee4600e))
+
 # [10.1.0](https://github.com/camunda/orchestration-cluster-api-rust/compare/v10.0.5...v10.1.0) (2026-11-30)
 
 
