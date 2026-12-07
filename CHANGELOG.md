@@ -1,3 +1,17 @@
+# [11.0.0-alpha.14](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.13...v11.0.0-alpha.14) (2026-12-07)
+
+
+### Bug Fixes
+
+* **worker:** settle Falcon job commands on their commandResult ack ([#255](https://github.com/camunda/orchestration-cluster-api-rust/issues/255)) ([1b32577](https://github.com/camunda/orchestration-cluster-api-rust/commit/1b32577a2cc15b38e455df3ee9fa1cf4e6508932)), closes [#254](https://github.com/camunda/orchestration-cluster-api-rust/issues/254)
+
+
+### Features
+
+* **auth:** static bearer token strategy (CAMUNDA_AUTH_STRATEGY=BEARER) ([#253](https://github.com/camunda/orchestration-cluster-api-rust/issues/253)) ([32822f8](https://github.com/camunda/orchestration-cluster-api-rust/commit/32822f89bc9f8309d2c327f5d8c5c465988f8ca9)), closes [#252](https://github.com/camunda/orchestration-cluster-api-rust/issues/252)
+* **tls:** CNSA 1.0 guidance, weak mTLS key warning and P-256/P-384 TLS tests ([#264](https://github.com/camunda/orchestration-cluster-api-rust/issues/264)) ([0b486fe](https://github.com/camunda/orchestration-cluster-api-rust/commit/0b486fe038b7358b6bcf10a309e374760edb72c1)), closes [#263](https://github.com/camunda/orchestration-cluster-api-rust/issues/263)
+* **tls:** make rustls (aws-lc-rs) the default TLS backend for post-quantum key exchange ([#251](https://github.com/camunda/orchestration-cluster-api-rust/issues/251)) ([04df745](https://github.com/camunda/orchestration-cluster-api-rust/commit/04df74501a5eb4c6ef198e8d187c9dc404915e3a)), closes [#250](https://github.com/camunda/orchestration-cluster-api-rust/issues/250)
+
 # [11.0.0-alpha.13](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.12...v11.0.0-alpha.13) (2026-11-30)
 
 
