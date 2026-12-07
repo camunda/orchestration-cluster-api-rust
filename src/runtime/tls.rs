@@ -58,6 +58,7 @@ impl TlsMaterial {
 /// Apply the configured TLS material to a [`reqwest::ClientBuilder`].
 ///
 /// When no TLS material is configured the builder is returned unchanged.
+#[cfg(test)]
 pub(crate) fn apply_tls(
     builder: reqwest::ClientBuilder,
     tls: &TlsConfig,

@@ -316,6 +316,9 @@ The runtime mirrors the JS/Python/C# SDKs:
 - **Mutual TLS** — client cert/key/CA from `CAMUNDA_MTLS_*` (inline PEM or file path). The
   same material secures the Falcon command stream: an `https://` gateway is reached over
   `wss://` (needs the default `rustls` feature; a `native-tls`-only build stays on REST).
+  The files are read once, when the client is built. A client passed through
+  `with_http_client` also stays on REST against an `https://` gateway, because the SDK
+  cannot apply that client's TLS policy to the command stream.
 - **OAuth disk token cache** — set `CAMUNDA_OAUTH_CACHE_DIR` to share tokens across processes
   (atomic write, namespaced per client/audience). The cached token is a live credential: on
   unix the SDK creates the cache file mode `0600` and, when it creates the directory itself,

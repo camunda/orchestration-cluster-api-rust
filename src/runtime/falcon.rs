@@ -93,20 +93,22 @@ impl FalconTls {
         }
     }
 
-    /// Build the `wss://` connector for `rest_address` from `tls`, the same configuration
-    /// the REST client is built from. Returns [`FalconTls::plain`] for a non-`https://`
+    /// Build the `wss://` connector for `rest_address` from `material`, the TLS material
+    /// the REST client was built from (resolved once, at client construction, so REST
+    /// and Falcon cannot see different file contents). Returns [`FalconTls::plain`] for a non-`https://`
     /// address, and `None` when an `https://` gateway cannot be reached over `wss://`
     /// (no `rustls` backend, or the TLS material does not build); the caller then stays on
     /// REST.
-    pub(crate) fn for_address(rest_address: &str, tls: &super::config::TlsConfig) -> Option<Self> {
+    pub(crate) fn for_address(
+        rest_address: &str,
+        material: &super::tls::TlsMaterial,
+    ) -> Option<Self> {
         if !is_https(rest_address) {
             return Some(Self::plain());
         }
         #[cfg(feature = "rustls")]
         {
-            let built = super::tls::TlsMaterial::resolve(tls)
-                .and_then(|m| super::tls::falcon_rustls_config(&m));
-            match built {
+            match super::tls::falcon_rustls_config(material) {
                 Ok(config) => Some(Self::rustls(config)),
                 Err(e) => {
                     tracing::warn!(error = %e, "falcon wss:// TLS setup failed; staying on REST");
@@ -116,7 +118,7 @@ impl FalconTls {
         }
         #[cfg(not(feature = "rustls"))]
         {
-            let _ = tls;
+            let _ = material;
             tracing::debug!("falcon wss:// needs the `rustls` feature; staying on REST");
             None
         }
@@ -175,17 +177,22 @@ pub fn command_stream_enabled() -> bool {
 /// `bearer` is the static bearer token (the `BEARER` strategy): when set the probe carries
 /// `Authorization: Bearer <token>`, which a Nano >= 0.16.0 gateway requires from
 /// non-loopback peers.
+///
+/// `tls` is the connector for the command-stream links, built by the client from the same
+/// TLS material as its REST transport; `None` means no Falcon transport can match the REST
+/// one (e.g. an `https://` gateway behind a caller-supplied HTTP client whose TLS policy
+/// the SDK cannot see), so the client stays on REST.
 pub async fn detect(
     rest_address: &str,
     exact: bool,
     http: &reqwest::Client,
     bearer: Option<&str>,
-    tls: &super::config::TlsConfig,
+    tls: Option<FalconTls>,
 ) -> Option<FalconCaps> {
     if !command_stream_enabled() {
         return None;
     }
-    let tls = FalconTls::for_address(rest_address, tls)?;
+    let tls = tls?;
     probe_topology(rest_address, exact, http, bearer, tls).await
 }
 
@@ -1819,8 +1826,11 @@ mod tls_tests {
     }
 
     async fn dial_with(port: u16, tls: &TlsConfig) -> Result<DialPair> {
-        let falcon_tls = FalconTls::for_address(&format!("https://localhost:{port}/v2"), tls)
-            .expect("an https address with the rustls feature yields a connector");
+        let falcon_tls = FalconTls::for_address(
+            &format!("https://localhost:{port}/v2"),
+            &crate::runtime::tls::TlsMaterial::resolve(tls).unwrap(),
+        )
+        .expect("an https address with the rustls feature yields a connector");
         assert!(falcon_tls.is_tls());
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -1832,7 +1842,7 @@ mod tls_tests {
 
     #[test]
     fn plain_address_needs_no_connector() {
-        let tls = FalconTls::for_address("http://localhost:8080/v2", &TlsConfig::default());
+        let tls = FalconTls::for_address("http://localhost:8080/v2", &Default::default());
         assert!(!tls.unwrap().is_tls());
     }
 
@@ -1895,7 +1905,11 @@ mod tls_tests {
             .unwrap()
             .build()
             .unwrap();
-        let falcon_tls = FalconTls::for_address(&rest_address, &tls).unwrap();
+        let falcon_tls = FalconTls::for_address(
+            &rest_address,
+            &crate::runtime::tls::TlsMaterial::resolve(&tls).unwrap(),
+        )
+        .unwrap();
         let caps = tokio::time::timeout(
             Duration::from_secs(30),
             probe_topology(&rest_address, false, &http, None, falcon_tls),
