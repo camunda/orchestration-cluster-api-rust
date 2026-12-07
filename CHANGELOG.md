@@ -1,3 +1,10 @@
+# [11.0.0-alpha.15](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.14...v11.0.0-alpha.15) (2026-12-07)
+
+
+### Bug Fixes
+
+* carry every job-command option on both worker transports ([#270](https://github.com/camunda/orchestration-cluster-api-rust/issues/270)) ([ae0b0e5](https://github.com/camunda/orchestration-cluster-api-rust/commit/ae0b0e5947a77e39282e4becf9952b5b90be4bdc)), closes [#269](https://github.com/camunda/orchestration-cluster-api-rust/issues/269)
+
 # [11.0.0-alpha.14](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.13...v11.0.0-alpha.14) (2026-12-07)
 
 
