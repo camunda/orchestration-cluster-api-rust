@@ -44,7 +44,8 @@ pub use runtime::job_result::{
     AdHocSubProcessResult, CompletionResult, UserTaskCorrections, UserTaskResult,
 };
 pub use runtime::job_worker::{
-    Job, JobAction, JobHandler, JobWorker, JobWorkerConfig, JobWorkerHandle, ReadyCallback,
+    Job, JobAction, JobBpmnError, JobCompletion, JobFailure, JobHandler, JobWorker,
+    JobWorkerConfig, JobWorkerHandle, ReadyCallback,
 };
 pub use runtime::random::{LiveRandom, Random, SeededRandom};
 

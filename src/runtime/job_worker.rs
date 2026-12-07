@@ -507,10 +507,16 @@ pub enum JobAction {
     /// Job results are sent over REST only. On the Falcon command stream (nanobpmn
     /// gateways), whose completion frame cannot carry a result, the job is failed instead
     /// with a message naming the workaround: set `CAMUNDA_FORCE_REST=true`.
+    ///
+    /// Also built by [`JobCompletion`] when the completion carries a business id. Then
+    /// `result` may be [absent](CompletionResult::is_absent): the completion sends no job
+    /// result, and is sent on either transport.
     #[non_exhaustive]
     CompleteWithResult {
         variables: Option<Value>,
         result: CompletionResult,
+        /// The business id to assign to the process instance on completion.
+        business_id: Option<String>,
     },
     /// Fail the job, decrementing retries (unless `retries` is set explicitly).
     Fail {
@@ -589,7 +595,11 @@ impl JobAction {
         if let Some(error) = result.error() {
             return Self::fail(format!("failed to build job result: {error}"));
         }
-        JobAction::CompleteWithResult { variables, result }
+        JobAction::CompleteWithResult {
+            variables,
+            result,
+            business_id: None,
+        }
     }
 
     /// Fail the job with an error message (retries are decremented by the engine).
@@ -614,6 +624,213 @@ impl JobAction {
     /// Leave the job activated (take no action).
     pub fn leave() -> Self {
         JobAction::Leave
+    }
+}
+
+/// Serialize handler-supplied variables, naming the failure on error.
+fn serialize_variables(variables: impl Serialize) -> std::result::Result<Value, String> {
+    serde_json::to_value(variables).map_err(|e| format!("failed to serialize job variables: {e}"))
+}
+
+/// A job completion with every option of the `JobCompletionRequest` body: output
+/// variables, a job result and a business id. The worker adds the lease token itself.
+///
+/// Converts into a [`JobAction`]; return it from a handler with `.into()`.
+///
+/// ```
+/// use camunda_orchestration_sdk::{JobAction, JobCompletion};
+///
+/// let action: JobAction = JobCompletion::new()
+///     .variables(serde_json::json!({ "paid": true }))
+///     .business_id("order-4711")
+///     .into();
+/// # let _ = action;
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct JobCompletion {
+    variables: Option<std::result::Result<Value, String>>,
+    result: Option<CompletionResult>,
+    business_id: Option<String>,
+}
+
+impl JobCompletion {
+    /// A completion with no options set (equivalent to [`JobAction::complete`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the output variables. A serialization failure fails the job instead.
+    pub fn variables(mut self, variables: impl Serialize) -> Self {
+        self.variables = Some(serialize_variables(variables));
+        self
+    }
+
+    /// Set the job result (see [`JobAction::complete_with_result`]).
+    pub fn result(mut self, result: impl Into<CompletionResult>) -> Self {
+        self.result = Some(result.into());
+        self
+    }
+
+    /// Set the business id to assign to the process instance.
+    pub fn business_id(mut self, business_id: impl Into<String>) -> Self {
+        self.business_id = Some(business_id.into());
+        self
+    }
+}
+
+impl From<JobCompletion> for JobAction {
+    fn from(c: JobCompletion) -> Self {
+        let variables = match c.variables.transpose() {
+            Ok(v) => v,
+            Err(message) => return JobAction::fail(message),
+        };
+        match (c.result, c.business_id) {
+            (None, None) => JobAction::Complete { variables },
+            (Some(result), business_id) => {
+                match JobAction::result_completion(Ok(variables), result) {
+                    JobAction::CompleteWithResult {
+                        variables, result, ..
+                    } => JobAction::CompleteWithResult {
+                        variables,
+                        result,
+                        business_id,
+                    },
+                    other => other,
+                }
+            }
+            (None, business_id) => JobAction::CompleteWithResult {
+                variables,
+                result: CompletionResult::absent(),
+                business_id,
+            },
+        }
+    }
+}
+
+/// A job failure with every option of the `JobFailRequest` body: error message, retries,
+/// retry back-off and variables. The worker adds the lease token itself.
+///
+/// ```
+/// use camunda_orchestration_sdk::{JobAction, JobFailure};
+///
+/// let action: JobAction = JobFailure::new("downstream unavailable")
+///     .retries(3)
+///     .retry_backoff_ms(30_000)
+///     .variables(serde_json::json!({ "lastError": "503" }))
+///     .into();
+/// # let _ = action;
+/// ```
+#[derive(Debug, Clone)]
+pub struct JobFailure {
+    error_message: String,
+    retries: Option<i32>,
+    retry_backoff_ms: Option<i64>,
+    variables: Option<std::result::Result<Value, String>>,
+}
+
+impl JobFailure {
+    /// A failure with an error message (equivalent to [`JobAction::fail`]).
+    pub fn new(error_message: impl Into<String>) -> Self {
+        Self {
+            error_message: error_message.into(),
+            retries: None,
+            retry_backoff_ms: None,
+            variables: None,
+        }
+    }
+
+    /// Set the job's remaining retries explicitly.
+    pub fn retries(mut self, retries: i32) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+
+    /// Delay the next retry by this many milliseconds.
+    pub fn retry_backoff_ms(mut self, ms: i64) -> Self {
+        self.retry_backoff_ms = Some(ms);
+        self
+    }
+
+    /// Set variables on the job's local scope. A serialization failure fails the job
+    /// with a message naming it instead.
+    pub fn variables(mut self, variables: impl Serialize) -> Self {
+        self.variables = Some(serialize_variables(variables));
+        self
+    }
+}
+
+impl From<JobFailure> for JobAction {
+    fn from(f: JobFailure) -> Self {
+        match f.variables.transpose() {
+            Ok(variables) => JobAction::Fail {
+                error_message: f.error_message,
+                retries: f.retries,
+                retry_backoff_ms: f.retry_backoff_ms,
+                variables,
+            },
+            Err(message) => JobAction::Fail {
+                error_message: format!("{}; {message}", f.error_message),
+                retries: f.retries,
+                retry_backoff_ms: f.retry_backoff_ms,
+                variables: None,
+            },
+        }
+    }
+}
+
+/// A BPMN error with every option of the `JobErrorRequest` body: error code, error
+/// message and variables. The worker adds the lease token itself.
+///
+/// ```
+/// use camunda_orchestration_sdk::{JobAction, JobBpmnError};
+///
+/// let action: JobAction = JobBpmnError::new("CARD_DECLINED")
+///     .error_message("card declined by issuer")
+///     .variables(serde_json::json!({ "reason": "insufficient funds" }))
+///     .into();
+/// # let _ = action;
+/// ```
+#[derive(Debug, Clone)]
+pub struct JobBpmnError {
+    error_code: String,
+    error_message: Option<String>,
+    variables: Option<std::result::Result<Value, String>>,
+}
+
+impl JobBpmnError {
+    /// A BPMN error with the given error code (equivalent to [`JobAction::error`]).
+    pub fn new(error_code: impl Into<String>) -> Self {
+        Self {
+            error_code: error_code.into(),
+            error_message: None,
+            variables: None,
+        }
+    }
+
+    /// Set the error message.
+    pub fn error_message(mut self, message: impl Into<String>) -> Self {
+        self.error_message = Some(message.into());
+        self
+    }
+
+    /// Set variables on the error's catch scope. A serialization failure fails the job
+    /// with a message naming it instead of throwing the error without them.
+    pub fn variables(mut self, variables: impl Serialize) -> Self {
+        self.variables = Some(serialize_variables(variables));
+        self
+    }
+}
+
+impl From<JobBpmnError> for JobAction {
+    fn from(e: JobBpmnError) -> Self {
+        match e.variables.transpose() {
+            Ok(variables) => JobAction::Error {
+                error_code: e.error_code,
+                error_message: e.error_message,
+                variables,
+            },
+            Err(message) => JobAction::fail(message),
+        }
     }
 }
 
@@ -1232,7 +1449,16 @@ async fn apply_action_falcon(
         JobAction::Leave => return JobCommandOutcome::Done,
         JobAction::Complete { variables } => (
             JobCommandKind::Complete,
-            complete_frame(job_key, variables.and_then(value_to_obj)),
+            complete_frame(job_key, variables.and_then(value_to_obj), None),
+        ),
+        // A business-id-only completion has no job result and is sent as a completeJob.
+        JobAction::CompleteWithResult {
+            variables,
+            result,
+            business_id,
+        } if result.is_absent() => (
+            JobCommandKind::Complete,
+            complete_frame(job_key, variables.and_then(value_to_obj), business_id),
         ),
         // The command stream's completeJob frame has no result field. Completing without
         // the result would silently approve a denied task, so fail instead.
@@ -1242,24 +1468,37 @@ async fn apply_action_falcon(
                 job_key,
                 None,
                 Some(FALCON_JOB_RESULT_UNSUPPORTED.to_string()),
+                None,
+                None,
             ),
         ),
         JobAction::Fail {
             error_message,
             retries,
-            variables: _,
-            retry_backoff_ms: _,
+            variables,
+            retry_backoff_ms,
         } => (
             JobCommandKind::Fail,
-            fail_frame(job_key, retries, Some(error_message)),
+            fail_frame(
+                job_key,
+                retries,
+                Some(error_message),
+                retry_backoff_ms,
+                variables.and_then(value_to_obj),
+            ),
         ),
         JobAction::Error {
             error_code,
             error_message,
-            variables: _,
+            variables,
         } => (
             JobCommandKind::ThrowError,
-            throw_error_frame(job_key, &error_code, error_message),
+            throw_error_frame(
+                job_key,
+                &error_code,
+                error_message,
+                variables.and_then(value_to_obj),
+            ),
         ),
     };
     // Command-stream frames carry no lease token, so they are unfenced.
@@ -1396,42 +1635,54 @@ async fn apply_action(
     match action {
         JobAction::Leave => JobCommandOutcome::Done,
         JobAction::Complete { variables } => {
-            let request = build_completion_request(variables, lease_token);
+            let request = build_completion_request(variables, None, lease_token);
             client
                 .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete), None)
                 .await
         }
-        JobAction::CompleteWithResult { variables, result } => {
-            match build_result_completion_request(variables, &result, lease_token) {
-                Ok(request) => {
-                    client
-                        .complete_job_with(
-                            job_key,
-                            Some(request),
-                            ctx.policy(JobCommandKind::Complete),
-                            None,
-                        )
-                        .await
-                }
-                Err(e) => {
-                    let request = build_fail_request(
-                        result_serialization_failure(&e),
-                        None,
-                        None,
-                        None,
-                        lease_token,
-                    );
-                    client
-                        .fail_job_with(
-                            job_key,
-                            Some(request),
-                            ctx.policy(JobCommandKind::Fail),
-                            None,
-                        )
-                        .await
-                }
-            }
+        JobAction::CompleteWithResult {
+            variables,
+            result,
+            business_id,
+        } if result.is_absent() => {
+            let request = build_completion_request(variables, business_id, lease_token);
+            client
+                .complete_job_with(job_key, request, ctx.policy(JobCommandKind::Complete), None)
+                .await
         }
+        JobAction::CompleteWithResult {
+            variables,
+            result,
+            business_id,
+        } => match build_result_completion_request(variables, &result, business_id, lease_token) {
+            Ok(request) => {
+                client
+                    .complete_job_with(
+                        job_key,
+                        Some(request),
+                        ctx.policy(JobCommandKind::Complete),
+                        None,
+                    )
+                    .await
+            }
+            Err(e) => {
+                let request = build_fail_request(
+                    result_serialization_failure(&e),
+                    None,
+                    None,
+                    None,
+                    lease_token,
+                );
+                client
+                    .fail_job_with(
+                        job_key,
+                        Some(request),
+                        ctx.policy(JobCommandKind::Fail),
+                        None,
+                    )
+                    .await
+            }
+        },
         JobAction::Fail {
             error_message,
             retries,
@@ -1496,16 +1747,17 @@ fn enforce_lease_presence(with_lease: bool, jobs: &[models::ActivatedJobResult])
 /// worker complete with an empty request.
 fn build_completion_request(
     variables: Option<Value>,
+    business_id: Option<String>,
     lease_token: Option<&str>,
 ) -> Option<models::JobCompletionRequest> {
-    if variables.is_none() && lease_token.is_none() {
+    if variables.is_none() && business_id.is_none() && lease_token.is_none() {
         return None;
     }
     Some(models::JobCompletionRequest {
         variables: variables.map(value_to_map),
         result: None,
         job_lease_token: lease_token_field(lease_token),
-        business_id: None,
+        business_id: business_id_field(business_id),
     })
 }
 
@@ -1517,14 +1769,20 @@ fn build_completion_request(
 fn build_result_completion_request(
     variables: Option<Value>,
     result: &CompletionResult,
+    business_id: Option<String>,
     lease_token: Option<&str>,
 ) -> Result<models::JobCompletionRequest> {
     Ok(models::JobCompletionRequest {
         variables: variables.map(value_to_map),
         result: Some(Box::new(result.model()?.clone())),
         job_lease_token: lease_token_field(lease_token),
-        business_id: None,
+        business_id: business_id_field(business_id),
     })
+}
+
+/// Brand a business id for the completion request's `Option<Option<BusinessId>>` field.
+fn business_id_field(business_id: Option<String>) -> Option<Option<models::BusinessId>> {
+    business_id.map(|id| Some(models::BusinessId::assume_exists(id)))
 }
 
 /// The fail message for a result completion whose body could not be serialized.
@@ -1642,20 +1900,24 @@ mod tests {
 
     /// The JSON body the REST worker path sends for a completion action.
     fn completion_body(action: JobAction) -> Value {
-        let (variables, result) = match action {
-            JobAction::Complete { variables } => (variables, None),
-            JobAction::CompleteWithResult { variables, result } => (variables, Some(result)),
+        let (variables, result, business_id) = match action {
+            JobAction::Complete { variables } => (variables, None, None),
+            JobAction::CompleteWithResult {
+                variables,
+                result,
+                business_id,
+            } => (variables, Some(result), business_id),
             other => panic!("expected a completion, got {other:?}"),
         };
-        match result {
+        match result.filter(|r| !r.is_absent()) {
             Some(result) => serde_json::to_value(
-                build_result_completion_request(variables, &result, None).unwrap(),
+                build_result_completion_request(variables, &result, business_id, None).unwrap(),
             )
             .unwrap(),
-            None => {
-                serde_json::to_value(build_completion_request(variables, None).unwrap_or_default())
-                    .unwrap()
-            }
+            None => serde_json::to_value(
+                build_completion_request(variables, business_id, None).unwrap_or_default(),
+            )
+            .unwrap(),
         }
     }
 
@@ -1874,7 +2136,7 @@ mod tests {
     fn result_alone_with_lease_token_builds_a_fenced_body() {
         use super::super::job_result::UserTaskResult;
         let request =
-            build_result_completion_request(None, &UserTaskResult::new().into(), Some("tok"))
+            build_result_completion_request(None, &UserTaskResult::new().into(), None, Some("tok"))
                 .unwrap();
         let request = serde_json::to_value(request).unwrap();
         assert_eq!(
@@ -2067,6 +2329,136 @@ mod tests {
             "{frame}"
         );
         assert!(rest.try_recv().is_err());
+    }
+
+    /// The properties of a request schema in the bundled spec, minus `jobLeaseToken`
+    /// (which the runtime injects). Driven from the spec, so a property added upstream
+    /// fails the surface-parity test below until the job surfaces carry it.
+    fn spec_request_properties(schema: &str) -> Vec<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/external-spec/bundled/rest-api.bundle.json"
+        );
+        let spec: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let props = spec["components"]["schemas"][schema]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{schema} has no properties in the bundled spec"));
+        props
+            .keys()
+            .filter(|k| k.as_str() != "jobLeaseToken")
+            .cloned()
+            .collect()
+    }
+
+    fn assert_carries(what: &str, sent: &Value, props: &[String]) {
+        for prop in props {
+            assert!(
+                sent.get(prop).is_some_and(|v| !v.is_null()),
+                "{what} dropped spec property `{prop}`: {sent}"
+            );
+        }
+    }
+
+    /// Issue #269: every hand-written job surface carries every property of its spec
+    /// request schema (except the runtime-owned `jobLeaseToken`) on every transport.
+    #[tokio::test]
+    async fn job_surfaces_carry_every_spec_request_property_on_every_transport() {
+        let vars = serde_json::json!({ "k": 1 });
+        let fail = || -> JobAction {
+            JobFailure::new("boom")
+                .retries(2)
+                .retry_backoff_ms(1_000)
+                .variables(&vars)
+                .into()
+        };
+        let error = || -> JobAction {
+            JobBpmnError::new("E1")
+                .error_message("bad")
+                .variables(&vars)
+                .into()
+        };
+        let complete_full = || -> JobAction {
+            JobCompletion::new()
+                .variables(&vars)
+                .result(super::super::job_result::UserTaskResult::deny("no"))
+                .business_id("biz-1")
+                .into()
+        };
+        let complete_no_result = || -> JobAction {
+            JobCompletion::new()
+                .variables(&vars)
+                .business_id("biz-1")
+                .into()
+        };
+
+        let fail_props = spec_request_properties("JobFailRequest");
+        let error_props = spec_request_properties("JobErrorRequest");
+        let complete_props = spec_request_properties("JobCompletionRequest");
+
+        // REST.
+        let (client, mut rest) = recording_rest_server().await;
+        for (action, path, props) in [
+            (fail(), "/jobs/7/failure", &fail_props),
+            (error(), "/jobs/7/error", &error_props),
+            (complete_full(), "/jobs/7/completion", &complete_props),
+        ] {
+            apply_action(&client, "7", Some("tok"), action)
+                .await
+                .unwrap();
+            let (line, body) = rest.try_recv().expect("a REST command was sent");
+            assert!(line.contains(path), "{line}");
+            assert_carries(&line, &body, props);
+            assert_eq!(body["jobLeaseToken"], "tok");
+        }
+
+        // Falcon command stream. Its completeJob frame cannot carry a job result: such a
+        // completion fails the job loudly instead (see
+        // `unserializable_results_fail_the_job_on_both_paths` and FALCON_JOB_RESULT_UNSUPPORTED).
+        let falcon_complete_props: Vec<String> = complete_props
+            .iter()
+            .filter(|p| p.as_str() != "result")
+            .cloned()
+            .collect();
+        let (worker, mut frames) = falcon_worker().await;
+        for (action, frame_type, props) in [
+            (fail(), "failJob", &fail_props),
+            (error(), "throwError", &error_props),
+            (complete_no_result(), "completeJob", &falcon_complete_props),
+        ] {
+            falcon_apply(&client, &worker, "8", action).await;
+            let frame = bounded("a command frame", frames.recv()).await.unwrap();
+            assert_eq!(frame["type"], frame_type);
+            assert_carries(frame_type, &frame, props);
+        }
+        falcon_apply(&client, &worker, "8", complete_full()).await;
+        let frame = bounded("the fail frame", frames.recv()).await.unwrap();
+        assert_eq!(frame["type"], "failJob");
+        assert_eq!(frame["errorMessage"], FALCON_JOB_RESULT_UNSUPPORTED);
+    }
+
+    #[test]
+    fn builder_defaults_match_the_plain_helpers() {
+        assert!(matches!(
+            JobCompletion::new().into(),
+            JobAction::Complete { variables: None }
+        ));
+        assert!(matches!(
+            JobFailure::new("m").into(),
+            JobAction::Fail {
+                retries: None,
+                retry_backoff_ms: None,
+                variables: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            JobBpmnError::new("E").into(),
+            JobAction::Error {
+                error_message: None,
+                variables: None,
+                ..
+            }
+        ));
     }
 
     /// [`apply_action`] with the client's job-command retry setting and no known deadline.
@@ -3704,7 +4096,7 @@ mod tests {
         let expected = Some(Some(models::JobLeaseToken::assume_exists("tok")));
 
         // Complete: a body is built for the token alone, even with no variables.
-        let complete = build_completion_request(None, Some("tok"));
+        let complete = build_completion_request(None, None, Some("tok"));
         assert_eq!(complete.and_then(|r| r.job_lease_token), expected);
 
         // Fail: the token rides the fail request.
@@ -3719,10 +4111,10 @@ mod tests {
     #[test]
     fn no_lease_token_leaves_commands_unbranded() {
         // No variables and no token => no completion body at all (unchanged behaviour).
-        assert!(build_completion_request(None, None).is_none());
+        assert!(build_completion_request(None, None, None).is_none());
         assert_eq!(lease_token_field(None), None);
         // Variables but no token => body present, token field empty.
-        let complete = build_completion_request(Some(serde_json::json!({ "k": 1 })), None);
+        let complete = build_completion_request(Some(serde_json::json!({ "k": 1 })), None, None);
         assert_eq!(complete.and_then(|r| r.job_lease_token), None);
         // Fail and error unbranded when no lease.
         assert_eq!(

@@ -84,6 +84,39 @@ async fn job_worker() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn job_action_options() -> Result<(), Box<dyn std::error::Error>> {
+    use camunda_orchestration_sdk::CamundaClient;
+    let client = CamundaClient::from_env()?;
+    // region JobActionOptions
+    use camunda_orchestration_sdk::{JobBpmnError, JobCompletion, JobFailure, JobWorkerConfig};
+
+    let worker = client.create_job_worker(JobWorkerConfig::new("payment-service"));
+    worker
+        .run(|job| async move {
+            match job.variables().get("amount").and_then(|a| a.as_i64()) {
+                // Throw a BPMN error carrying variables for the catching scope.
+                Some(amount) if amount > 10_000 => JobBpmnError::new("LIMIT_EXCEEDED")
+                    .error_message("amount over limit")
+                    .variables(serde_json::json!({ "limit": 10_000 }))
+                    .into(),
+                // Complete with output variables and a business id.
+                Some(_) => JobCompletion::new()
+                    .variables(serde_json::json!({ "paid": true }))
+                    .business_id("order-4711")
+                    .into(),
+                // Fail with explicit retries, a retry back-off and variables.
+                None => JobFailure::new("missing amount")
+                    .retries(2)
+                    .retry_backoff_ms(30_000)
+                    .variables(serde_json::json!({ "lastError": "missing amount" }))
+                    .into(),
+            }
+        })
+        .await?;
+    // endregion JobActionOptions
+    Ok(())
+}
+
 async fn graceful_shutdown() -> Result<(), Box<dyn std::error::Error>> {
     use camunda_orchestration_sdk::{CamundaClient, JobAction};
     let client = CamundaClient::from_env()?;

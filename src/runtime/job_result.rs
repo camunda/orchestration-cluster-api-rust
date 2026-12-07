@@ -285,6 +285,9 @@ pub struct CompletionResult {
     model: models::JobResult,
     /// Why the result cannot be sent (a serialization failure in a builder).
     error: Option<String>,
+    /// No job result is sent: the completion carries other options (such as a business
+    /// id) only. Built by [`JobCompletion`](super::job_worker::JobCompletion).
+    absent: bool,
 }
 
 impl CompletionResult {
@@ -295,10 +298,30 @@ impl CompletionResult {
     /// [`CamundaError::Validation`] if a builder failed to serialize part of the result
     /// (see [`error`](Self::error)): the model is missing that part.
     pub fn model(&self) -> Result<&models::JobResult, CamundaError> {
+        if self.absent {
+            return Err(CamundaError::Validation(
+                "this completion carries no job result".into(),
+            ));
+        }
         match &self.error {
             Some(error) => Err(CamundaError::Validation(error.clone())),
             None => Ok(&self.model),
         }
+    }
+
+    /// A placeholder for a completion that sends no job result.
+    pub(crate) fn absent() -> Self {
+        Self {
+            model: models::JobResult::UserTask(Box::default()),
+            error: None,
+            absent: true,
+        }
+    }
+
+    /// Whether this completion sends no job result at all (it was built only to carry
+    /// other completion options, such as a business id).
+    pub fn is_absent(&self) -> bool {
+        self.absent
     }
 
     /// Why this result cannot be sent, if a builder failed to serialize part of it.
@@ -328,6 +351,9 @@ impl CompletionResult {
 
 impl Serialize for CompletionResult {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.absent {
+            return serializer.serialize_none();
+        }
         match &self.error {
             Some(error) => Err(serde::ser::Error::custom(error)),
             None => self.model.serialize(serializer),
@@ -337,7 +363,11 @@ impl Serialize for CompletionResult {
 
 impl From<models::JobResult> for CompletionResult {
     fn from(model: models::JobResult) -> Self {
-        Self { model, error: None }
+        Self {
+            model,
+            error: None,
+            absent: false,
+        }
     }
 }
 
@@ -346,6 +376,7 @@ impl From<UserTaskResult> for CompletionResult {
         Self {
             model: models::JobResult::UserTask(Box::new(result.inner)),
             error: None,
+            absent: false,
         }
     }
 }
@@ -355,6 +386,7 @@ impl From<AdHocSubProcessResult> for CompletionResult {
         Self {
             model: models::JobResult::AdHocSubProcess(Box::new(result.inner)),
             error: result.error,
+            absent: false,
         }
     }
 }
