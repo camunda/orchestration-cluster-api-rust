@@ -455,6 +455,51 @@ mod tests {
 
     /// A P-256 client identity is a warning, never a rejection.
     #[cfg(any(feature = "native-tls", feature = "rustls"))]
+    /// Run `f` under a scoped subscriber and return everything it logged.
+    fn captured_logs(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn weak_client_key_emits_a_warning() {
+        let logs = captured_logs(|| {
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ECDSA_P256_SHA256).as_bytes());
+            warn_on_weak_key(&pem("RSA PRIVATE KEY", &rsa_pkcs1(2048)).into_bytes());
+        });
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("mTLS client key is EC P-256"), "{logs}");
+        assert!(logs.contains("mTLS client key is RSA-2048"), "{logs}");
+    }
+
+    #[test]
+    fn strong_client_key_emits_no_warning() {
+        let logs = captured_logs(|| {
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ECDSA_P384_SHA384).as_bytes());
+            warn_on_weak_key(key_pem(&rcgen::PKCS_ED25519).as_bytes());
+        });
+        assert!(logs.is_empty(), "{logs}");
+    }
+
     #[test]
     fn p256_client_identity_is_accepted() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
