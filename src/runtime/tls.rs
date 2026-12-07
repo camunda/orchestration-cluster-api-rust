@@ -65,6 +65,10 @@ fn read_pem(inline: &Option<String>, path: &Option<String>, what: &str) -> Resul
 /// Log one warning when the client key is EC P-256 or RSA under 3072 bits (CNSA 1.0
 /// recommends ECDSA P-384 or RSA-3072+). Advisory only: the key is never rejected, and
 /// unrecognised or encrypted material is silently skipped.
+///
+/// This runs inside `CamundaClient::new`, so the warning reaches only a subscriber that
+/// is already installed: install your own, or call [`crate::logging::try_init`], before
+/// constructing the client. `CamundaClient::init_logging` runs too late to see it.
 fn warn_on_weak_key(key_pem: &[u8]) {
     if let Some(kind) = weak_key_kind(key_pem) {
         tracing::warn!(
