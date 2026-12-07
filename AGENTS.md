@@ -279,6 +279,20 @@ accepts the label only on a PR merged into the release line since the baseline, 
 for the API as of that PR's merge: a break added afterwards needs its own approval (or a
 `workflow_dispatch` run with `api_break_approved: true`).
 
+## Dependabot alerts in npm-bundled release tooling (accepted risk)
+
+Standing operator decision (2026-12-07, https://github.com/jwulf/friction/issues/18):
+
+- Alerts whose only path is a development-scope dependency of release tooling
+  (semantic-release → npm's bundled deps such as `tar`, `glob`, `minimatch`) are
+  **accepted residual risk**. They live in `package-lock.json`, are used only in CI, and
+  never ship in the SDK artifact. Do **not** escalate them. Mention them in one line in
+  the PR body if relevant, and move on.
+- Still fix (or escalate) any alert in a **runtime / shipped** dependency, or in
+  development tooling that processes untrusted input.
+- If an update that removes the alert is available as a normal non-major bump, take it;
+  do not force overrides into npm's bundled tree.
+
 ## Commit messages
 
 Conventional Commits. Use `fix` only for user-facing bug fixes (triggers a release); use
