@@ -42,6 +42,8 @@ pub enum Field {
     Name,
     #[serde(rename = "businessId")]
     BusinessId,
+    #[serde(rename = "displayName")]
+    DisplayName,
 }
 
 impl Default for Field {

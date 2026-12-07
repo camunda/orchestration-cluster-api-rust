@@ -35,6 +35,9 @@ pub struct UserTaskFilterFields {
     /// The task name. This only works for data created with 8.8 and onwards. Instances from prior versions don't contain this data and cannot be found.
     #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
     pub name: Option<Box<models::StringFilterProperty>>,
+    /// The display name of the user task. User tasks without a display name, because the model defines none or its evaluation failed, and user tasks created before version 8.11 have no value to match and cannot be found.
+    #[serde(rename = "displayName", skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<Box<models::StringFilterProperty>>,
     /// The candidate group for this user task.
     #[serde(rename = "candidateGroup", skip_serializing_if = "Option::is_none")]
     pub candidate_group: Option<Box<models::StringFilterProperty>>,
@@ -108,6 +111,7 @@ impl UserTaskFilterFields {
             priority: None,
             element_id: None,
             name: None,
+            display_name: None,
             candidate_group: None,
             candidate_user: None,
             tenant_id: None,

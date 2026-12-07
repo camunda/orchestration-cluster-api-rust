@@ -5,6 +5,7 @@
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **name** | Option<**String**> | The name for this user task. | 
+**display_name** | Option<**String**> | The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty.  | 
 **state** | [**models::UserTaskStateEnum**](UserTaskStateEnum.md) |  | 
 **assignee** | Option<**String**> | The assignee of the user task. | 
 **element_id** | **String** | The element ID of the user task. | 
