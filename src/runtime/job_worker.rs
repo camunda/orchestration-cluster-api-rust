@@ -510,7 +510,8 @@ pub enum JobAction {
     ///
     /// Also built by [`JobCompletion`] when the completion carries a business id. Then
     /// `result` may be [absent](CompletionResult::is_absent): the completion sends no job
-    /// result, and is sent on either transport.
+    /// result. A business id is REST-only: on the Falcon command stream the job is failed
+    /// instead, so set `CAMUNDA_FORCE_REST=true` when completing with a business id there.
     #[non_exhaustive]
     CompleteWithResult {
         variables: Option<Value>,
@@ -2447,6 +2448,23 @@ mod tests {
             assert!(line.contains(path), "{line}");
             assert_carries(&line, &body, props);
             assert_eq!(body["jobLeaseToken"], "tok");
+        }
+        // A business-id-only completion (absent result, no variables) sends the business
+        // id and no `result`, with and without a lease token.
+        for token in [Some("tok"), None] {
+            let action: JobAction = JobCompletion::new().business_id("biz-1").into();
+            apply_action(&client, "7", token, action).await.unwrap();
+            let (line, body) = rest.try_recv().expect("a REST command was sent");
+            assert!(line.contains("/jobs/7/completion"), "{line}");
+            assert_eq!(body["businessId"], "biz-1", "{body}");
+            assert!(body.get("result").is_none_or(Value::is_null), "{body}");
+            match token {
+                Some(t) => assert_eq!(body["jobLeaseToken"], t, "{body}"),
+                None => assert!(
+                    body.get("jobLeaseToken").is_none_or(Value::is_null),
+                    "{body}"
+                ),
+            }
         }
 
         // Falcon command stream (nano-bpm gateway). Its completeJob frame has no `result`
