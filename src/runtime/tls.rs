@@ -166,8 +166,10 @@ fn der_seq_body(der: &[u8]) -> Option<&[u8]> {
 }
 
 /// Split one DER TLV off the front: `((tag, value), rest)`.
-#[allow(clippy::type_complexity)]
-fn der_next(der: &[u8]) -> Option<((u8, &[u8]), &[u8])> {
+/// One DER element `(tag, content)` followed by the remaining input.
+type DerSplit<'a> = ((u8, &'a [u8]), &'a [u8]);
+
+fn der_next(der: &[u8]) -> Option<DerSplit<'_>> {
     let tag = *der.first()?;
     let first = *der.get(1)? as usize;
     let (len, hdr) = if first < 0x80 {
