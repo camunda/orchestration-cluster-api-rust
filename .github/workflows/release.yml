@@ -141,10 +141,6 @@ jobs:
     with:
       ref: ${{ needs.release-branch.outputs.ref }}
       sha: ${{ github.sha }}
-      # Report-only during rollout: findings and gate errors are warnings.
-      # Switch to enforce (remove this line) once existing alerts are triaged and the
-      # camunda-sdk-automation App has Dependabot/secret scanning read access.
-      mode: report
       override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
       override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
     secrets:
