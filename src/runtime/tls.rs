@@ -453,8 +453,6 @@ mod tests {
         assert_eq!(weak_key_kind(b"not pem"), None);
     }
 
-    /// A P-256 client identity is a warning, never a rejection.
-    #[cfg(any(feature = "native-tls", feature = "rustls"))]
     /// Run `f` under a scoped subscriber and return everything it logged.
     fn captured_logs(f: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
@@ -500,6 +498,8 @@ mod tests {
         assert!(logs.is_empty(), "{logs}");
     }
 
+    /// A P-256 client identity is a warning, never a rejection.
+    #[cfg(any(feature = "native-tls", feature = "rustls"))]
     #[test]
     fn p256_client_identity_is_accepted() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
