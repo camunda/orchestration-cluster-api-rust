@@ -396,6 +396,7 @@ impl CamundaClient {
                     self.config.rest_address_exact,
                     &self.http,
                     self.auth.static_bearer_token(),
+                    &self.config.tls,
                 )
                 .await
             })
@@ -407,6 +408,7 @@ impl CamundaClient {
     /// link per client, dialing the cluster's command-stream directory).
     async fn falcon_producer(&self, caps: &FalconCaps) -> Result<&Arc<FalconProducer>> {
         let endpoints = caps.endpoints.clone();
+        let tls = caps.tls.clone();
         self.falcon
             .producer
             .get_or_try_init(|| async {
@@ -414,6 +416,7 @@ impl CamundaClient {
                     endpoints,
                     self.random.clone(),
                     self.auth.static_bearer_token().map(str::to_owned),
+                    tls,
                 )
                 .await
             })

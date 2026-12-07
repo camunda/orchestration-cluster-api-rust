@@ -313,7 +313,9 @@ The runtime mirrors the JS/Python/C# SDKs:
 - **Eventual-consistency polling** — `client.eventual(opts, op)` / `eventual_until(opts, op,
   predicate)` retry `404` reads (the symptom of replication lag) until consistent or the
   window elapses.
-- **Mutual TLS** — client cert/key/CA from `CAMUNDA_MTLS_*` (inline PEM or file path).
+- **Mutual TLS** — client cert/key/CA from `CAMUNDA_MTLS_*` (inline PEM or file path). The
+  same material secures the Falcon command stream: an `https://` gateway is reached over
+  `wss://` (needs the default `rustls` feature; a `native-tls`-only build stays on REST).
 - **OAuth disk token cache** — set `CAMUNDA_OAUTH_CACHE_DIR` to share tokens across processes
   (atomic write, namespaced per client/audience). The cached token is a live credential: on
   unix the SDK creates the cache file mode `0600` and, when it creates the directory itself,

@@ -31,10 +31,14 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Names the generated models' date type in the `UserTaskCorrections` date setters.
 chrono = { version = "0.4", default-features = false }
-# Not used directly: enabled with the `rustls` feature only to turn on rustls'
-# `prefer-post-quantum`, which reqwest leaves off. Without it the aws-lc-rs provider still
-# supports X25519MLKEM768 but ranks it after X25519, so handshakes negotiate classical X25519.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"], optional = true }
+# Enabled with the `rustls` feature. It turns on rustls' `prefer-post-quantum`, which
+# reqwest leaves off (without it the aws-lc-rs provider still supports X25519MLKEM768 but
+# ranks it after X25519, so handshakes negotiate classical X25519). It also builds the
+# Falcon `wss://` connector (src/runtime/tls.rs) from the same TLS material as reqwest.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"], optional = true }
+# The certificate verifier reqwest's `rustls` backend uses (OS trust store + extra roots),
+# so Falcon `wss://` verifies servers exactly as the REST client does.
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 [dev-dependencies]
 # `test-util` is deliberately excluded from tokio's `full`; it is what provides
@@ -53,4 +57,10 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws
 # negotiates whatever the platform TLS library supports. See README "Post-quantum TLS".
 default = ["rustls"]
 native-tls = ["reqwest/native-tls", "camunda-orchestration-api-client/native-tls"]
-rustls = ["reqwest/rustls", "camunda-orchestration-api-client/rustls", "dep:rustls"]
+rustls = [
+    "reqwest/rustls",
+    "camunda-orchestration-api-client/rustls",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "tokio-tungstenite/__rustls-tls",
+]

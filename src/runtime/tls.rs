@@ -12,41 +12,136 @@
 use super::config::TlsConfig;
 use super::errors::{CamundaError, Result};
 
+/// TLS material resolved once from a [`TlsConfig`]: the PEM bytes of the custom CA and the
+/// client identity, validated (both halves of the identity, no unsupported passphrase).
+///
+/// This is the **one** builder input for every transport the SDK opens: [`apply_tls`]
+/// feeds it to the reqwest client and [`falcon_rustls_config`] to the Falcon `wss://`
+/// connector, so REST and Falcon trust the same CA and present the same client
+/// certificate and cannot drift.
+#[derive(Default)]
+pub(crate) struct TlsMaterial {
+    /// Custom CA certificate(s), PEM (`CAMUNDA_MTLS_CA[_PATH]`).
+    pub(crate) ca_pem: Option<Vec<u8>>,
+    /// Client certificate chain and private key, PEM (`CAMUNDA_MTLS_CERT` / `_KEY`).
+    pub(crate) identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl TlsMaterial {
+    /// Read and validate the configured material. Fails on unreadable files, on only one
+    /// half of a client identity, and on `CAMUNDA_MTLS_KEY_PASSPHRASE` (encrypted keys
+    /// are not supported by any backend).
+    pub(crate) fn resolve(tls: &TlsConfig) -> Result<Self> {
+        if !tls.is_configured() {
+            return Ok(Self::default());
+        }
+        let ca_pem = read_pem(&tls.ca, &tls.ca_path, "CA certificate")?;
+        let cert_pem = read_pem(&tls.cert, &tls.cert_path, "client certificate")?;
+        let key_pem = read_pem(&tls.key, &tls.key_path, "client key")?;
+        let identity = match (cert_pem, key_pem) {
+            (Some(cert), Some(key)) => {
+                warn_on_weak_key(&key);
+                check_passphrase(tls.key_passphrase.as_deref())?;
+                Some((cert, key))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(CamundaError::config(
+                    "mutual TLS requires both a client certificate (CAMUNDA_MTLS_CERT[_PATH]) and key (CAMUNDA_MTLS_KEY[_PATH])",
+                ));
+            }
+        };
+        Ok(Self { ca_pem, identity })
+    }
+}
+
 /// Apply the configured TLS material to a [`reqwest::ClientBuilder`].
 ///
 /// When no TLS material is configured the builder is returned unchanged.
 pub(crate) fn apply_tls(
-    mut builder: reqwest::ClientBuilder,
+    builder: reqwest::ClientBuilder,
     tls: &TlsConfig,
 ) -> Result<reqwest::ClientBuilder> {
-    if !tls.is_configured() {
-        return Ok(builder);
-    }
+    apply_material(builder, &TlsMaterial::resolve(tls)?)
+}
 
-    if let Some(ca_pem) = read_pem(&tls.ca, &tls.ca_path, "CA certificate")? {
-        let cert = reqwest::Certificate::from_pem(&ca_pem).map_err(|e| {
+/// Apply already-resolved [`TlsMaterial`] to a [`reqwest::ClientBuilder`].
+pub(crate) fn apply_material(
+    mut builder: reqwest::ClientBuilder,
+    material: &TlsMaterial,
+) -> Result<reqwest::ClientBuilder> {
+    if let Some(ca_pem) = &material.ca_pem {
+        let cert = reqwest::Certificate::from_pem(ca_pem).map_err(|e| {
             CamundaError::config(format!("invalid CAMUNDA_MTLS_CA certificate: {e}"))
         })?;
         builder = builder.add_root_certificate(cert);
     }
-
-    let cert_pem = read_pem(&tls.cert, &tls.cert_path, "client certificate")?;
-    let key_pem = read_pem(&tls.key, &tls.key_path, "client key")?;
-    match (cert_pem, key_pem) {
-        (Some(cert), Some(key)) => {
-            warn_on_weak_key(&key);
-            let identity = build_identity(&cert, &key, tls.key_passphrase.as_deref())?;
-            builder = builder.identity(identity);
-        }
-        (None, None) => {}
-        _ => {
-            return Err(CamundaError::config(
-                "mutual TLS requires both a client certificate (CAMUNDA_MTLS_CERT[_PATH]) and key (CAMUNDA_MTLS_KEY[_PATH])",
-            ));
-        }
+    if let Some((cert, key)) = &material.identity {
+        builder = builder.identity(build_identity(cert, key)?);
     }
-
     Ok(builder)
+}
+
+/// Build the rustls client configuration for the Falcon `wss://` command stream from the
+/// same [`TlsMaterial`] the reqwest client uses.
+///
+/// It mirrors reqwest's `rustls` backend: the process-default crypto provider if one is
+/// installed, else aws-lc-rs (whose defaults, with `prefer-post-quantum`, offer
+/// X25519MLKEM768 first); the platform verifier with the custom CA as an extra root; and
+/// the client certificate for mutual TLS. Like [`apply_tls`] it pins no versions, groups
+/// or cipher suites.
+#[cfg(feature = "rustls")]
+pub(crate) fn falcon_rustls_config(
+    material: &TlsMaterial,
+) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let parse_certs = |pem: &[u8], what: &str| -> Result<Vec<CertificateDer<'static>>> {
+        let certs = CertificateDer::pem_slice_iter(pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| CamundaError::config(format!("invalid {what}: {e}")))?;
+        if certs.is_empty() {
+            return Err(CamundaError::config(format!(
+                "invalid {what}: no PEM certificate found"
+            )));
+        }
+        Ok(certs)
+    };
+
+    let verifier = match &material.ca_pem {
+        None => rustls_platform_verifier::Verifier::new(provider.clone()),
+        Some(ca) => rustls_platform_verifier::Verifier::new_with_extra_roots(
+            parse_certs(ca, "CAMUNDA_MTLS_CA certificate")?,
+            provider.clone(),
+        ),
+    }
+    .map_err(|e| CamundaError::config(format!("falcon TLS verifier: {e}")))?;
+
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CamundaError::config(format!("falcon TLS config: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
+
+    let config = match &material.identity {
+        None => builder.with_no_client_auth(),
+        Some((cert, key)) => {
+            let chain = parse_certs(cert, "client certificate")?;
+            let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| {
+                CamundaError::config(format!("invalid client certificate/key: {e}"))
+            })?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| CamundaError::config(format!("invalid client certificate/key: {e}")))?
+        }
+    };
+    Ok(Arc::new(config))
 }
 
 /// Resolve PEM bytes from an inline value (preferred) or a file path.
@@ -245,24 +340,36 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encrypted client keys are not supported by any backend; name the reason.
 #[cfg(feature = "native-tls")]
-fn build_identity(cert: &[u8], key: &[u8], passphrase: Option<&str>) -> Result<reqwest::Identity> {
+fn check_passphrase(passphrase: Option<&str>) -> Result<()> {
     if passphrase.is_some() {
         return Err(CamundaError::config(
             "CAMUNDA_MTLS_KEY_PASSPHRASE (encrypted client keys) is not supported with the native-tls backend; provide an unencrypted PEM key or build with the `rustls` feature",
         ));
     }
-    reqwest::Identity::from_pkcs8_pem(cert, key)
-        .map_err(|e| CamundaError::config(format!("invalid client certificate/key: {e}")))
+    Ok(())
 }
 
-#[cfg(all(feature = "rustls", not(feature = "native-tls")))]
-fn build_identity(cert: &[u8], key: &[u8], passphrase: Option<&str>) -> Result<reqwest::Identity> {
+/// Encrypted client keys are not supported by any backend; name the reason.
+#[cfg(not(feature = "native-tls"))]
+fn check_passphrase(passphrase: Option<&str>) -> Result<()> {
     if passphrase.is_some() {
         return Err(CamundaError::config(
             "CAMUNDA_MTLS_KEY_PASSPHRASE (encrypted client keys) is not supported; provide an unencrypted PEM key",
         ));
     }
+    Ok(())
+}
+
+#[cfg(feature = "native-tls")]
+fn build_identity(cert: &[u8], key: &[u8]) -> Result<reqwest::Identity> {
+    reqwest::Identity::from_pkcs8_pem(cert, key)
+        .map_err(|e| CamundaError::config(format!("invalid client certificate/key: {e}")))
+}
+
+#[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+fn build_identity(cert: &[u8], key: &[u8]) -> Result<reqwest::Identity> {
     // rustls expects the certificate chain and private key concatenated in one PEM buffer.
     let mut pem = Vec::with_capacity(cert.len() + key.len() + 1);
     pem.extend_from_slice(cert);
@@ -273,11 +380,7 @@ fn build_identity(cert: &[u8], key: &[u8], passphrase: Option<&str>) -> Result<r
 }
 
 #[cfg(not(any(feature = "native-tls", feature = "rustls")))]
-fn build_identity(
-    _cert: &[u8],
-    _key: &[u8],
-    _passphrase: Option<&str>,
-) -> Result<reqwest::Identity> {
+fn build_identity(_cert: &[u8], _key: &[u8]) -> Result<reqwest::Identity> {
     Err(CamundaError::config(
         "mutual TLS requires a TLS backend; build with the `rustls` (default) or `native-tls` feature",
     ))
