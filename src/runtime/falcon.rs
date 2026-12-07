@@ -1126,18 +1126,11 @@ impl FalconStreamWorker {
 /// A `completeJob` frame (without `corr`; [`FalconStreamWorker::send_command`] assigns it).
 ///
 /// Field names follow the REST `JobCompletionRequest`.
-pub(crate) fn complete_frame(
-    job_key: &str,
-    variables: Option<Map<String, Value>>,
-    business_id: Option<String>,
-) -> Value {
+pub(crate) fn complete_frame(job_key: &str, variables: Option<Map<String, Value>>) -> Value {
     let mut frame = json!({"type": "completeJob", "jobKey": job_key});
     let obj = frame.as_object_mut().unwrap();
     if let Some(vars) = variables {
         obj.insert("variables".into(), Value::Object(vars));
-    }
-    if let Some(id) = business_id {
-        obj.insert("businessId".into(), json!(id));
     }
     frame
 }
@@ -1148,7 +1141,6 @@ pub(crate) fn fail_frame(
     retries: Option<i32>,
     error_message: Option<String>,
     retry_backoff_ms: Option<i64>,
-    variables: Option<Map<String, Value>>,
 ) -> Value {
     let mut frame = json!({"type": "failJob", "jobKey": job_key});
     let obj = frame.as_object_mut().unwrap();
@@ -1160,9 +1152,6 @@ pub(crate) fn fail_frame(
     }
     if let Some(ms) = retry_backoff_ms {
         obj.insert("retryBackOff".into(), json!(ms));
-    }
-    if let Some(vars) = variables {
-        obj.insert("variables".into(), Value::Object(vars));
     }
     frame
 }

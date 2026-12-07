@@ -629,7 +629,25 @@ impl JobAction {
 
 /// Serialize handler-supplied variables, naming the failure on error.
 fn serialize_variables(variables: impl Serialize) -> std::result::Result<Value, String> {
-    serde_json::to_value(variables).map_err(|e| format!("failed to serialize job variables: {e}"))
+    match serde_json::to_value(variables) {
+        Ok(v @ (Value::Object(_) | Value::Null)) => Ok(v),
+        Ok(other) => Err(format!(
+            "job variables must serialize to a JSON object, got {}",
+            json_kind(&other)
+        )),
+        Err(e) => Err(format!("failed to serialize job variables: {e}")),
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// A job completion with every option of the `JobCompletionRequest` body: output
@@ -1433,6 +1451,17 @@ pub(crate) const FALCON_JOB_RESULT_UNSUPPORTED: &str = "Job results (user task \
 corrections or denial, ad-hoc sub-process results) cannot be sent over the Falcon command \
 stream; set CAMUNDA_FORCE_REST=true to use the REST transport";
 
+/// The fail message for a business-id completion on the Falcon command stream, whose
+/// `completeJob` frame has no business id field.
+pub(crate) const FALCON_BUSINESS_ID_UNSUPPORTED: &str = "A business id cannot be sent over \
+the Falcon command stream; set CAMUNDA_FORCE_REST=true to use the REST transport";
+
+/// Appended to a failure's message when its variables were not sent: the Falcon command
+/// stream's `failJob` frame has no variables field.
+pub(crate) const FALCON_FAILURE_VARIABLES_UNSUPPORTED: &str = "failure variables were not \
+set: they cannot be sent over the Falcon command stream; set CAMUNDA_FORCE_REST=true to use \
+the REST transport";
+
 /// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
 /// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
 /// the delivery credit: the caller does, once the returned outcome is known.
@@ -1449,44 +1478,53 @@ async fn apply_action_falcon(
         JobAction::Leave => return JobCommandOutcome::Done,
         JobAction::Complete { variables } => (
             JobCommandKind::Complete,
-            complete_frame(job_key, variables.and_then(value_to_obj), None),
+            complete_frame(job_key, variables.and_then(value_to_obj)),
         ),
-        // A business-id-only completion has no job result and is sent as a completeJob.
+        // The gateway's completeJob frame has neither a result nor a business id field.
+        // Completing without them would silently drop them (approving a denied task, say),
+        // so fail the job loudly instead.
         JobAction::CompleteWithResult {
             variables,
             result,
             business_id,
-        } if result.is_absent() => (
-            JobCommandKind::Complete,
-            complete_frame(job_key, variables.and_then(value_to_obj), business_id),
-        ),
-        // The command stream's completeJob frame has no result field. Completing without
-        // the result would silently approve a denied task, so fail instead.
-        JobAction::CompleteWithResult { .. } => (
-            JobCommandKind::Fail,
-            fail_frame(
-                job_key,
-                None,
-                Some(FALCON_JOB_RESULT_UNSUPPORTED.to_string()),
-                None,
-                None,
-            ),
-        ),
+        } => {
+            let unsupported = if !result.is_absent() {
+                Some(FALCON_JOB_RESULT_UNSUPPORTED)
+            } else if business_id.is_some() {
+                Some(FALCON_BUSINESS_ID_UNSUPPORTED)
+            } else {
+                None
+            };
+            match unsupported {
+                Some(message) => (
+                    JobCommandKind::Fail,
+                    fail_frame(job_key, None, Some(message.to_string()), None),
+                ),
+                None => (
+                    JobCommandKind::Complete,
+                    complete_frame(job_key, variables.and_then(value_to_obj)),
+                ),
+            }
+        }
         JobAction::Fail {
             error_message,
             retries,
             variables,
             retry_backoff_ms,
-        } => (
-            JobCommandKind::Fail,
-            fail_frame(
-                job_key,
-                retries,
-                Some(error_message),
-                retry_backoff_ms,
-                variables.and_then(value_to_obj),
-            ),
-        ),
+        } => {
+            // The gateway's failJob frame has no variables field: still fail the job (with
+            // its retries and back-off), but say in the message that they were not set.
+            let error_message = match variables.and_then(value_to_obj) {
+                Some(vars) if !vars.is_empty() => {
+                    format!("{error_message}; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
+                }
+                _ => error_message,
+            };
+            (
+                JobCommandKind::Fail,
+                fail_frame(job_key, retries, Some(error_message), retry_backoff_ms),
+            )
+        }
         JobAction::Error {
             error_code,
             error_message,
@@ -2411,29 +2449,111 @@ mod tests {
             assert_eq!(body["jobLeaseToken"], "tok");
         }
 
-        // Falcon command stream. Its completeJob frame cannot carry a job result: such a
-        // completion fails the job loudly instead (see
-        // `unserializable_results_fail_the_job_on_both_paths` and FALCON_JOB_RESULT_UNSUPPORTED).
-        let falcon_complete_props: Vec<String> = complete_props
-            .iter()
-            .filter(|p| p.as_str() != "result")
-            .cloned()
-            .collect();
+        // Falcon command stream (nano-bpm gateway). Its completeJob frame has no `result`
+        // or `businessId` field and its failJob frame no `variables` field: such commands
+        // fail the job loudly instead of silently dropping the data.
+        let without = |props: &[String], drop: &[&str]| -> Vec<String> {
+            props
+                .iter()
+                .filter(|p| !drop.contains(&p.as_str()))
+                .cloned()
+                .collect()
+        };
+        let falcon_complete_props = without(&complete_props, &["result", "businessId"]);
+        let falcon_fail_props = without(&fail_props, &["variables"]);
+        let complete_vars_only = || -> JobAction { JobCompletion::new().variables(&vars).into() };
         let (worker, mut frames) = falcon_worker().await;
         for (action, frame_type, props) in [
-            (fail(), "failJob", &fail_props),
+            (fail(), "failJob", &falcon_fail_props),
             (error(), "throwError", &error_props),
-            (complete_no_result(), "completeJob", &falcon_complete_props),
+            (complete_vars_only(), "completeJob", &falcon_complete_props),
         ] {
             falcon_apply(&client, &worker, "8", action).await;
             let frame = bounded("a command frame", frames.recv()).await.unwrap();
             assert_eq!(frame["type"], frame_type);
             assert_carries(frame_type, &frame, props);
         }
-        falcon_apply(&client, &worker, "8", complete_full()).await;
+        for (action, message) in [
+            (complete_full(), FALCON_JOB_RESULT_UNSUPPORTED.to_string()),
+            (
+                complete_no_result(),
+                FALCON_BUSINESS_ID_UNSUPPORTED.to_string(),
+            ),
+        ] {
+            falcon_apply(&client, &worker, "8", action).await;
+            let frame = bounded("the fail frame", frames.recv()).await.unwrap();
+            assert_eq!(frame["type"], "failJob");
+            assert_eq!(frame["errorMessage"], message);
+        }
+    }
+
+    /// The Falcon failJob frame has no variables field: the job still fails with its
+    /// retries and back-off, and the message says the variables were not set.
+    #[tokio::test]
+    async fn falcon_failure_with_variables_says_they_were_not_set() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut frames) = falcon_worker().await;
+        let action: JobAction = JobFailure::new("boom")
+            .retries(2)
+            .retry_backoff_ms(500)
+            .variables(serde_json::json!({ "k": 1 }))
+            .into();
+        falcon_apply(&client, &worker, "8", action).await;
         let frame = bounded("the fail frame", frames.recv()).await.unwrap();
         assert_eq!(frame["type"], "failJob");
-        assert_eq!(frame["errorMessage"], FALCON_JOB_RESULT_UNSUPPORTED);
+        assert_eq!(frame["retries"], 2);
+        assert_eq!(frame["retryBackOff"], 500);
+        assert!(frame.get("variables").is_none(), "{frame}");
+        assert_eq!(
+            frame["errorMessage"],
+            format!("boom; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
+        );
+    }
+
+    /// Builder variables must serialize to an object (or null): anything else would be
+    /// dropped by the transports, so the builders fail the job instead.
+    #[test]
+    fn builders_reject_non_object_variables() {
+        let expect_fail = |action: JobAction, what: &str| match action {
+            JobAction::Fail { error_message, .. } => assert!(
+                error_message.contains("must serialize to a JSON object, got an array"),
+                "{what}: {error_message}"
+            ),
+            other => panic!("{what}: expected a fail action, got {other:?}"),
+        };
+        expect_fail(
+            JobCompletion::new().variables(vec![1, 2]).into(),
+            "completion",
+        );
+        expect_fail(
+            JobBpmnError::new("E").variables(vec![1, 2]).into(),
+            "bpmn error",
+        );
+        match JobFailure::new("boom").variables(vec![1, 2]).into() {
+            JobAction::Fail {
+                error_message,
+                variables: None,
+                ..
+            } => assert!(
+                error_message.starts_with("boom; job variables must"),
+                "{error_message}"
+            ),
+            other => panic!("expected a fail action, got {other:?}"),
+        }
+        assert!(matches!(
+            JobCompletion::new()
+                .variables(serde_json::json!({"a": 1}))
+                .into(),
+            JobAction::Complete {
+                variables: Some(Value::Object(_))
+            }
+        ));
+        assert!(matches!(
+            JobCompletion::new().variables(()).into(),
+            JobAction::Complete {
+                variables: Some(Value::Null)
+            }
+        ));
     }
 
     #[test]

@@ -366,10 +366,13 @@ A handler returns a `JobAction`:
 To set every option of the request a job command sends, build the action with
 `JobFailure` (error message, retries, retry back-off, variables), `JobBpmnError` (error
 code, error message, variables) or `JobCompletion` (variables, job result, business id)
-and convert it with `.into()`. The worker adds the lease token itself. Every option is
-sent on both the REST and the Falcon command-stream transport, except a job result, which
-the command stream cannot carry (the job is failed with a message naming
-`CAMUNDA_FORCE_REST=true` instead).
+and convert it with `.into()`. The worker adds the lease token itself. Variables must
+serialize to a JSON object; anything else fails the job with a message saying so. Every
+option is sent over REST. The Falcon command stream (nanobpmn gateways) cannot carry a job
+result or a business id on a completion, nor variables on a failure: a completion with a
+result or business id fails the job instead, and a failure with variables still fails the
+job but without them, with a message saying so. Both messages name
+`CAMUNDA_FORCE_REST=true`, which makes workers use REST.
 
 <!-- snippet-source: examples/readme.rs | regions: JobActionOptions -->
 ```rust
