@@ -16,6 +16,9 @@ pub struct UserTaskResult {
     /// The name for this user task.
     #[serde(rename = "name", deserialize_with = "Option::deserialize")]
     pub name: Option<String>,
+    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty.
+    #[serde(rename = "displayName", deserialize_with = "Option::deserialize")]
+    pub display_name: Option<String>,
     #[serde(rename = "state")]
     pub state: models::UserTaskStateEnum,
     /// The assignee of the user task.
@@ -101,6 +104,7 @@ pub struct UserTaskResult {
 impl UserTaskResult {
     pub fn new(
         name: Option<String>,
+        display_name: Option<String>,
         state: models::UserTaskStateEnum,
         assignee: Option<String>,
         element_id: models::ElementId,
@@ -129,6 +133,7 @@ impl UserTaskResult {
     ) -> UserTaskResult {
         UserTaskResult {
             name,
+            display_name,
             state,
             assignee,
             element_id,

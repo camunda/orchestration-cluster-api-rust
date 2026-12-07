@@ -25,6 +25,7 @@ Name | Type | Description | Notes
 **priority** | **i32** | The priority of the user task. The higher the value the higher the priority. | 
 **tags** | **HashSet<String>** | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | 
 **business_id** | Option<**String**> | The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks whose owning process instance has no business ID.  | 
+**display_name** | Option<**String**> | The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name or when its evaluation fails. An empty or failed evaluation leaves the field empty.  | 
 **creation_date** | **chrono::DateTime<chrono::FixedOffset>** | The creation date of the user task. | 
 **variables** | **std::collections::HashMap<String, serde_json::Value>** | The variables visible to the user task, as a JSON object of name and value. If a name exists in several scopes, the value of the innermost scope is returned. Values are never truncated.  | 
 

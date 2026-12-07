@@ -11,6 +11,7 @@ Name | Type | Description | Notes
 **priority** | Option<[**models::IntegerFilterProperty**](IntegerFilterProperty.md)> | The priority of the user task. | [optional]
 **element_id** | Option<**String**> | The element ID of the user task. | [optional]
 **name** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The task name. This only works for data created with 8.8 and onwards. Instances from prior versions don't contain this data and cannot be found.  | [optional]
+**display_name** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The display name of the user task. User tasks without a display name, because the model defines none or its evaluation failed, and user tasks created before version 8.11 have no value to match and cannot be found.  | [optional]
 **candidate_group** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The candidate group for this user task. | [optional]
 **candidate_user** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The candidate user for this user task. | [optional]
 **tenant_id** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | Tenant ID of this user task. | [optional]

@@ -81,6 +81,9 @@ pub struct UserTaskLookupResult {
     /// The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks whose owning process instance has no business ID.
     #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
     pub business_id: Option<models::BusinessId>,
+    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name or when its evaluation fails. An empty or failed evaluation leaves the field empty.
+    #[serde(rename = "displayName", deserialize_with = "Option::deserialize")]
+    pub display_name: Option<String>,
     /// The creation date of the user task.
     #[serde(rename = "creationDate")]
     pub creation_date: chrono::DateTime<chrono::FixedOffset>,
@@ -112,6 +115,7 @@ impl UserTaskLookupResult {
         priority: i32,
         tags: Vec<String>,
         business_id: Option<models::BusinessId>,
+        display_name: Option<String>,
         creation_date: chrono::DateTime<chrono::FixedOffset>,
         variables: std::collections::HashMap<String, serde_json::Value>,
     ) -> UserTaskLookupResult {
@@ -145,6 +149,7 @@ impl UserTaskLookupResult {
             priority,
             tags,
             business_id,
+            display_name,
             creation_date,
             variables,
         }
