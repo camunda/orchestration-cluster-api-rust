@@ -8,8 +8,8 @@ Name | Type | Description | Notes
 **variable_key** | **models::VariableKey** | The key of the variable this history item belongs to. | 
 **name** | **String** | Name of the variable. | 
 **scope_key** | [**models::ScopeKey**](ScopeKey.md) | The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance where the variable is directly defined.  | 
-**element_instance_key** | Option<**models::ElementInstanceKey**> | The key of the element instance that caused this change, if any. | 
-**element_id** | Option<**String**> | The model-defined id of the element that caused this change, if any. | 
+**element_instance_key** | Option<**models::ElementInstanceKey**> | The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.  | 
+**element_id** | Option<**String**> | The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.  | 
 **process_instance_key** | **models::ProcessInstanceKey** | The key of the process instance of this variable. | 
 **root_process_instance_key** | Option<**models::ProcessInstanceKey**> | The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.  | 
 **process_definition_key** | **models::ProcessDefinitionKey** | The key of the process definition. | 
