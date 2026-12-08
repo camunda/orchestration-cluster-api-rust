@@ -1,3 +1,10 @@
+# [11.0.0-alpha.16](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.15...v11.0.0-alpha.16) (2026-12-08)
+
+
+### Features
+
+* **falcon:** support wss:// and mTLS using the REST client's TLS config ([#276](https://github.com/camunda/orchestration-cluster-api-rust/issues/276)) ([7506c25](https://github.com/camunda/orchestration-cluster-api-rust/commit/7506c254cd865db7db2f86aec82e6244d4afb495)), closes [#275](https://github.com/camunda/orchestration-cluster-api-rust/issues/275)
+
 # [11.0.0-alpha.15](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.14...v11.0.0-alpha.15) (2026-12-07)
 
 
