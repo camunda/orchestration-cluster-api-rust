@@ -1,3 +1,10 @@
+# [11.0.0-alpha.17](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.16...v11.0.0-alpha.17) (2026-12-08)
+
+
+### Features
+
+* extract the contract kernel and replay the golden traces (part of [#239](https://github.com/camunda/orchestration-cluster-api-rust/issues/239)) ([#278](https://github.com/camunda/orchestration-cluster-api-rust/issues/278)) ([688c16e](https://github.com/camunda/orchestration-cluster-api-rust/commit/688c16e3df82b122b9b0a22a4f73a88b2fa08cc1))
+
 # [11.0.0-alpha.16](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.15...v11.0.0-alpha.16) (2026-12-08)
 
 
