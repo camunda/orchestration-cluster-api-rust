@@ -49,6 +49,7 @@ fn call_status(err: &CamundaError) -> Option<(i32, bool)> {
 }
 
 /// Whether an error should trigger a retry of an ordinary call (`Is_Retryable_Status`).
+#[cfg(test)]
 pub(crate) fn is_retryable(err: &CamundaError) -> bool {
     call_status(err).is_some_and(|(status, _)| contract::is_retryable_status(status))
 }
@@ -56,6 +57,7 @@ pub(crate) fn is_retryable(err: &CamundaError) -> bool {
 /// Whether a failed **job command** (`completeJob`, `failJob`, `throwJobError`) was **not
 /// applied**: HTTP 429 or 503, or the connection failed before the request was sent
 /// (`Is_Job_Command_Retryable`).
+#[cfg(test)]
 pub(crate) fn is_job_command_retryable(err: &CamundaError) -> bool {
     call_status(err)
         .is_some_and(|(status, sent)| contract::is_job_command_retryable(status, sent))
