@@ -246,10 +246,18 @@ impl LogLevel {
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
     /// Maximum number of attempts (1 disables retries).
+    ///
+    /// Bounded by the shared SDK retry contract to `1..=100`: `0` behaves as `1` and
+    /// values above `100` behave as `100`.
     pub max_attempts: u32,
     /// Base backoff delay, in milliseconds.
+    ///
+    /// Bounded to `1..=max_delay_ms` (after `max_delay_ms` is itself bounded).
     pub base_delay_ms: u64,
     /// Maximum backoff delay, in milliseconds.
+    ///
+    /// Bounded by the shared SDK retry contract to `1..=600_000` (10 minutes): larger
+    /// values behave as `600_000`.
     pub max_delay_ms: u64,
 }
 
