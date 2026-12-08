@@ -121,6 +121,7 @@ pub mod authentication_api;
 pub mod authorization_api;
 pub mod backup_api;
 pub mod batch_operation_api;
+pub mod case_api;
 pub mod clock_api;
 pub mod cluster_api;
 pub mod cluster_variable_api;

@@ -26,10 +26,10 @@ pub struct VariableHistoryItemFilter {
     /// The key of the scope that defines where this variable is directly defined. This can be a process instance key (for process-level variables) or an element instance key (for local variables scoped to tasks, sub-processes, gateways, events, etc.).
     #[serde(rename = "scopeKey", skip_serializing_if = "Option::is_none")]
     pub scope_key: Option<Box<models::ScopeKeyFilterProperty>>,
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     #[serde(rename = "elementId", skip_serializing_if = "Option::is_none")]
     pub element_id: Option<Box<models::ElementIdFilterProperty>>,
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     #[serde(rename = "elementInstanceKey", skip_serializing_if = "Option::is_none")]
     pub element_instance_key: Option<Box<models::ElementInstanceKeyFilterProperty>>,
     /// The unique key of this variable history item.

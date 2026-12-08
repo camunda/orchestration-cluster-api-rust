@@ -745,6 +745,24 @@ impl CamundaClient {
         .await
     }
 
+    /// Search cases (`POST /cases/search`).
+    pub async fn search_cases(
+        &self,
+        params: camunda_orchestration_api_client::apis::case_api::SearchCasesParams,
+    ) -> Result<models::CaseSearchQueryResult> {
+        self.guarded(|| {
+            let params = params.clone();
+            async move {
+                let cfg = self.configuration().await?;
+                Ok(
+                    camunda_orchestration_api_client::apis::case_api::search_cases(&cfg, params)
+                        .await?,
+                )
+            }
+        })
+        .await
+    }
+
     /// Get internal clock (`GET /clock`).
     pub async fn get_clock(&self) -> Result<models::ClockResult> {
         self.guarded(|| async {

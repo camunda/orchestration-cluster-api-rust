@@ -88,6 +88,7 @@ Class | Method | HTTP request | Description
 *BatchOperationApi* | [**search_batch_operation_items**](docs/BatchOperationApi.md#search_batch_operation_items) | **POST** /batch-operation-items/search | Search batch operation items
 *BatchOperationApi* | [**search_batch_operations**](docs/BatchOperationApi.md#search_batch_operations) | **POST** /batch-operations/search | Search batch operations
 *BatchOperationApi* | [**suspend_batch_operation**](docs/BatchOperationApi.md#suspend_batch_operation) | **POST** /batch-operations/{batchOperationKey}/suspension | Suspend Batch operation
+*CaseApi* | [**search_cases**](docs/CaseApi.md#search_cases) | **POST** /cases/search | Search cases
 *ClockApi* | [**add_clock**](docs/ClockApi.md#add_clock) | **POST** /clock/add | Add time to internal clock
 *ClockApi* | [**get_clock**](docs/ClockApi.md#get_clock) | **GET** /clock | Get internal clock
 *ClockApi* | [**pin_clock**](docs/ClockApi.md#pin_clock) | **PUT** /clock | Pin internal clock (alpha)
@@ -318,6 +319,9 @@ Class | Method | HTTP request | Description
  - [AdvancedBatchOperationItemStateFilter](docs/AdvancedBatchOperationItemStateFilter.md)
  - [AdvancedBatchOperationStateFilter](docs/AdvancedBatchOperationStateFilter.md)
  - [AdvancedBatchOperationTypeFilter](docs/AdvancedBatchOperationTypeFilter.md)
+ - [AdvancedCaseKeyFilter](docs/AdvancedCaseKeyFilter.md)
+ - [AdvancedCaseStageStateFilter](docs/AdvancedCaseStageStateFilter.md)
+ - [AdvancedCaseStateFilter](docs/AdvancedCaseStateFilter.md)
  - [AdvancedCategoryFilter](docs/AdvancedCategoryFilter.md)
  - [AdvancedClusterVariableKindFilter](docs/AdvancedClusterVariableKindFilter.md)
  - [AdvancedClusterVariableScopeFilter](docs/AdvancedClusterVariableScopeFilter.md)
@@ -475,6 +479,21 @@ Class | Method | HTTP request | Description
  - [BrokerInfo](docs/BrokerInfo.md)
  - [CamundaUserResult](docs/CamundaUserResult.md)
  - [CancelProcessInstanceRequest](docs/CancelProcessInstanceRequest.md)
+ - [CaseFilter](docs/CaseFilter.md)
+ - [CaseKeyExactMatch](docs/CaseKeyExactMatch.md)
+ - [CaseKeyFilterProperty](docs/CaseKeyFilterProperty.md)
+ - [CaseResult](docs/CaseResult.md)
+ - [CaseSearchQuery](docs/CaseSearchQuery.md)
+ - [CaseSearchQueryResult](docs/CaseSearchQueryResult.md)
+ - [CaseSearchQuerySortRequest](docs/CaseSearchQuerySortRequest.md)
+ - [CaseStageFilter](docs/CaseStageFilter.md)
+ - [CaseStageResult](docs/CaseStageResult.md)
+ - [CaseStageStateEnum](docs/CaseStageStateEnum.md)
+ - [CaseStageStateExactMatch](docs/CaseStageStateExactMatch.md)
+ - [CaseStageStateFilterProperty](docs/CaseStageStateFilterProperty.md)
+ - [CaseStateEnum](docs/CaseStateEnum.md)
+ - [CaseStateExactMatch](docs/CaseStateExactMatch.md)
+ - [CaseStateFilterProperty](docs/CaseStateFilterProperty.md)
  - [CategoryExactMatch](docs/CategoryExactMatch.md)
  - [CategoryFilterProperty](docs/CategoryFilterProperty.md)
  - [Changeset](docs/Changeset.md)
