@@ -46,6 +46,98 @@ use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
 /// polls instead of in one giant grab.
 const MAX_ACTIVATE_BATCH: usize = 1024;
 
+/// The worker's activation slots: the contract kernel's [`SlotState`] behind a mutex, with
+/// a [`tokio::sync::Notify`] as the waiter queue. The kernel owns the arithmetic (batch
+/// size, reserve, release, wake-poller); this adapter only locks, waits and wakes. It is
+/// independent of the HTTP permit gate: settling a job never touches the gate.
+///
+/// [`SlotState`]: super::contract::SlotState
+struct WorkerSlots {
+    state: std::sync::Mutex<super::contract::SlotState>,
+    freed: tokio::sync::Notify,
+}
+
+impl WorkerSlots {
+    fn new(capacity: usize) -> Arc<Self> {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        Arc::new(WorkerSlots {
+            state: std::sync::Mutex::new(super::contract::SlotState::new(capacity)),
+            freed: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Wait until at least `at_least` slots are free (`Free_Slots`).
+    async fn wait_free(&self, at_least: u32) {
+        loop {
+            // Register interest before checking, so a concurrent release is not lost.
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if self.state.lock().unwrap().free_slots() >= at_least {
+                return;
+            }
+            freed.await;
+        }
+    }
+
+    /// Reserve the batch the kernel sizes (`Requested_Batch_Size`, then `Reserve_Slots`),
+    /// asking for at most `permitted`.
+    fn reserve_batch(self: &Arc<Self>, permitted: u32) -> SlotLease {
+        let mut st = self.state.lock().unwrap();
+        let want = st.requested_batch_size(permitted);
+        let count = st.reserve(want);
+        SlotLease {
+            slots: Arc::clone(self),
+            count,
+        }
+    }
+
+    /// `Mark_Stopped`: no further batch is sized or reserved.
+    fn mark_stopped(&self) {
+        self.state.lock().unwrap().mark_stopped();
+    }
+}
+
+/// Reserved activation slots, released through the kernel (`Release_Slots`) on drop, so a
+/// cancelled or panicking job still frees its slot.
+#[must_use = "the slots are released as soon as the lease is dropped"]
+struct SlotLease {
+    slots: Arc<WorkerSlots>,
+    count: u32,
+}
+
+impl SlotLease {
+    /// The number of slots this lease holds.
+    fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Split one slot off this lease, for one dispatched job.
+    fn split_one(&mut self) -> SlotLease {
+        debug_assert!(self.count > 0);
+        let one = self.count.min(1);
+        self.count -= one;
+        SlotLease {
+            slots: Arc::clone(&self.slots),
+            count: one,
+        }
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let wake_poller = self.slots.state.lock().unwrap().release(self.count);
+        if wake_poller {
+            tracing::trace!("worker was full; waking the poller");
+        }
+        // The poller may be waiting for a batch threshold, not just for a non-full window.
+        self.slots.freed.notify_waiters();
+    }
+}
+
 /// Default ceiling for the poll-failure back-off.
 const DEFAULT_MAX_POLL_BACKOFF_MS: u64 = 30_000;
 
@@ -1042,8 +1134,8 @@ impl JobWorker {
         self.fire_ready();
         let poll_interval = Duration::from_millis(self.config.poll_interval_ms);
 
-        // Credit-based dispatch: a semaphore whose permit count is the in-flight job
-        // cap (`max_jobs_to_activate`). Each dispatched job holds one permit until its
+        // Credit-based dispatch: the contract kernel's activation slots, `capacity` =
+        // `max_jobs_to_activate` (see `WorkerSlots`). Each dispatched job holds one slot until its
         // handler and the follow-up command finish, so the poller never has more jobs
         // running than the cap — but it keeps polling instead of waiting for the batch,
         // mirroring the credit window the Falcon (push) transport already uses. A single
@@ -1051,8 +1143,8 @@ impl JobWorker {
         // one of the credits.
         let capacity = self.config.max_jobs_to_activate as usize;
         // `run_boxed` rejects a non-positive `max_jobs_to_activate`, so `capacity` is
-        // always >= 1 here and the semaphore always hands out at least one credit.
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(capacity));
+        // always >= 1 here and the window always hands out at least one slot.
+        let slots = WorkerSlots::new(capacity);
         let threshold = self.config.effective_activation_threshold();
 
         // In-flight handler tasks. We spawn dispatched jobs here instead of dropping the
@@ -1080,28 +1172,16 @@ impl JobWorker {
             // over-fetches beyond the in-flight cap. The batch is capped at
             // `MAX_ACTIVATE_BATCH` so a huge configured `max_jobs_to_activate` cannot
             // request an unbounded batch — the full window fills over successive polls.
-            let mut batch = semaphore
-                .clone()
-                .acquire_many_owned(threshold as u32)
-                .await
-                .expect("job-worker semaphore is never closed");
-            // Shutdown may have been requested while we were parked waiting for a credit.
+            slots.wait_free(threshold as u32).await;
+            // Shutdown may have been requested while we were parked waiting for a slot.
             // Recheck before building an activation request so we never activate and
             // dispatch a fresh job after `shutdown()` was called.
             if self.stop.load(Ordering::SeqCst) {
-                drop(batch);
                 break;
             }
-            let extra = semaphore
-                .available_permits()
-                .min(MAX_ACTIVATE_BATCH - batch.num_permits());
-            if extra > 0 {
-                if let Ok(more) = semaphore.clone().try_acquire_many_owned(extra as u32) {
-                    batch.merge(more);
-                }
-            }
-            let want = batch.num_permits() as i32;
-            let permits = batch;
+            // The kernel sizes the batch: `min(capacity - inFlight, MAX_ACTIVATE_BATCH)`.
+            let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
+            let want = permits.count() as i32;
 
             let jobs = match self.poll(want).await {
                 Ok(jobs) => {
@@ -1185,7 +1265,7 @@ impl JobWorker {
             // returning them to the window for the next poll.
             let mut permits = permits;
             for activated in jobs {
-                let permit = permits.split(1);
+                let permit = permits.split_one();
                 let job = self.wrap_job(activated);
                 let client = self.client.clone();
                 let handler = handler.clone();
@@ -1206,6 +1286,7 @@ impl JobWorker {
 
         // Graceful drain: stop polling but wait for every in-flight handler (and its
         // follow-up command) to finish before the worker task returns.
+        slots.mark_stopped();
         Self::drain_all(&mut tasks).await;
         Ok(())
     }
@@ -1341,7 +1422,7 @@ async fn run_falcon_dispatch(
     ctx: FalconCommandCtx,
     stop: &AtomicBool,
 ) {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(capacity.max(1)));
+    let slots = WorkerSlots::new(capacity.max(1));
     // In-flight jobs (handler + command + ack wait). Tracked so shutdown drains them
     // instead of returning while a command is still unsettled.
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -1350,16 +1431,12 @@ async fn run_falcon_dispatch(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("job-worker semaphore is never closed");
-        // Shutdown may have been requested while we were parked waiting for a permit.
+        slots.wait_free(1).await;
+        // Shutdown may have been requested while we were parked waiting for a slot.
         if stop.load(Ordering::SeqCst) {
-            drop(permit);
             break;
         }
+        let permit = slots.reserve_batch(1);
         let Some(activated) = worker.next_job(Duration::from_millis(500)).await else {
             continue;
         };
@@ -1372,6 +1449,7 @@ async fn run_falcon_dispatch(
             run_job_falcon(&client, worker, job, handler, ctx).await;
         });
     }
+    slots.mark_stopped();
     JobWorker::drain_all(&mut tasks).await;
 }
 
@@ -2626,10 +2704,11 @@ mod tests {
         lines
     }
 
-    /// Issue #218: a 502 or 500 on a completion is not a not-applied or unknown outcome
-    /// under the retry rule, so it is sent exactly once and no `failJob` follows.
+    /// A 502 or 500 on a completion is an unknown outcome under the contract kernel's
+    /// `Is_Job_Command_Outcome_Unknown` (any 5xx but 503), so the completion is retried like
+    /// a 504 until the attempts run out, and no `failJob` follows (issue #218).
     #[tokio::test]
-    async fn a_server_error_on_completion_is_sent_once_and_not_failed() {
+    async fn a_server_error_on_completion_is_retried_and_not_failed() {
         for status in [502, 500] {
             let (client, mut rest) = recording_rest_server_with_status(status).await;
             let err = apply_action(&client, "7", None, JobAction::complete())
@@ -2637,8 +2716,12 @@ mod tests {
                 .expect_err("the completion failed");
             log_job_command_failure("7", &err);
             let lines = drain_lines(&mut rest);
-            assert_eq!(lines.len(), 1, "{status}: {lines:?}");
-            assert!(lines[0].contains("/jobs/7/completion"), "{lines:?}");
+            let attempts = client.config().retry.max_attempts as usize;
+            assert_eq!(lines.len(), attempts, "{status}: {lines:?}");
+            assert!(
+                lines.iter().all(|l| l.contains("/jobs/7/completion")),
+                "{lines:?}"
+            );
             assert!(!lines.iter().any(|l| l.contains("/failure")), "{lines:?}");
         }
     }

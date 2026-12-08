@@ -1,0 +1,20 @@
+# Vendored contract corpus
+
+These files are copied verbatim from
+[camunda/orchestration-cluster-api-ada](https://github.com/camunda/orchestration-cluster-api-ada)
+at commit `d9f9bb04f4169495fab79ff06b3e465b7def2b3b`:
+
+| Here | Upstream |
+| --- | --- |
+| `README.upstream.md` | `spec/README.md` (the rules) |
+| `schema.json` | `spec/schema.json` |
+| `traces/*.json` | `spec/traces/*.json` (the golden traces) |
+
+`src/runtime/contract.rs` ports `src/camunda_contract.ads` / `.adb` (the authority when
+the traces and the README disagree). `src/runtime/contract_replay_tests.rs` replays every
+trace here against that kernel in `cargo test` (no broker), and fails if a trace file is
+added here without being replayed.
+
+To update: fetch the same paths at a newer upstream commit (the repo is private, e.g.
+`gh api -H "Accept: application/vnd.github.raw" repos/camunda/orchestration-cluster-api-ada/contents/spec/traces/<f>?ref=<sha>`),
+update the SHA above, and fix the kernel until the replay passes. Never edit the JSON by hand.

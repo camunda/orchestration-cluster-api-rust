@@ -1,16 +1,20 @@
 //! Transient-error retry with exponential backoff and full jitter.
 //!
-//! Mirrors the JS / C# SDKs' HTTP retry layer: initiating operations that fail with a
-//! retryable signal (HTTP 429/502/503/504, or a network-level error; a 504 that reports a probe
-//! as over is not) are retried up to
-//! [`RetryConfig::max_attempts`] times with exponentially increasing, fully-jittered delays.
-//! Non-retryable errors (4xx other than 429, validation, serialization) fail immediately.
+//! Every retry decision is made by the contract kernel's `Step`
+//! ([`super::contract::step`]); this module is the adapter around it. It maps an error onto
+//! the kernel's `(status, request_sent)` arguments, draws the jitter, sleeps on the injected
+//! clock and checks the lease cut-off on the wall clock. Initiating operations that fail with
+//! a retryable signal (HTTP 429/502/503/504, or a network-level error; a 504 that reports a
+//! probe as over is not) are retried up to [`RetryConfig::max_attempts`] times with
+//! exponentially increasing, fully-jittered delays. Non-retryable errors (4xx other than
+//! 429, validation, serialization) fail immediately.
 
 use std::future::Future;
 use std::time::Duration;
 
 use super::clock::Clock;
 use super::config::{JobCommandRetryConfig, RetryConfig, UnfencedFailAndError};
+use super::contract::{self, CallClass, GiveUpReason, RetryAction, RetryCommand, StepInput};
 use super::errors::{CamundaError, Result};
 use super::random::Random;
 
@@ -28,42 +32,47 @@ fn is_terminal_gateway_timeout(body: Option<&str>) -> bool {
         .is_some_and(|title| TERMINAL_GATEWAY_TIMEOUTS.contains(&title.as_str()))
 }
 
-/// Whether an error should trigger a retry.
-pub(crate) fn is_retryable(err: &CamundaError) -> bool {
+/// Map an error onto the kernel's `(status, request_sent)` arguments. Status 0 is a
+/// transport error; `request_sent` is false only when the connection failed before the
+/// request went out. `None` means the call is over and is never retried: an error that is
+/// not an HTTP or transport failure (validation, serialization, configuration), or a 504
+/// that reports a probe as over.
+fn call_status(err: &CamundaError) -> Option<(i32, bool)> {
     match err {
-        // Network/connection/timeout failures are transient.
-        CamundaError::Network(_) => true,
-        // A probe that ran out of time has already had its answer window; do not repeat it.
+        CamundaError::Network(e) => Some((0, !e.is_connect())),
         CamundaError::Api {
             status: 504, body, ..
-        } => !is_terminal_gateway_timeout(body.as_deref()),
-        // Standard transient HTTP statuses.
-        CamundaError::Api { status, .. } => matches!(status, 429 | 502 | 503),
-        _ => false,
+        } if is_terminal_gateway_timeout(body.as_deref()) => None,
+        CamundaError::Api { status, .. } => Some((i32::from(*status), true)),
+        _ => None,
     }
 }
 
-/// Whether a failed **job command** (`completeJob`, `failJob`, `throwJobError`) may be
-/// retried. Job commands are not idempotent: a retry after the command was applied but its
-/// response lost gets a 404. So they are retried only when the server says the command was
-/// **not applied** -- HTTP 429 or 503 -- or the connection failed before the request was
-/// sent (connect refused, DNS, TLS handshake). Never on 504, 502, 500, a read timeout or a
-/// connection reset after sending, where the outcome is unknown.
+/// Whether an error should trigger a retry of an ordinary call (`Is_Retryable_Status`).
+#[cfg(test)]
+pub(crate) fn is_retryable(err: &CamundaError) -> bool {
+    call_status(err).is_some_and(|(status, _)| contract::is_retryable_status(status))
+}
+
+/// Whether a failed **job command** (`completeJob`, `failJob`, `throwJobError`) was **not
+/// applied**: HTTP 429 or 503, or the connection failed before the request was sent
+/// (`Is_Job_Command_Retryable`).
+#[cfg(test)]
 pub(crate) fn is_job_command_retryable(err: &CamundaError) -> bool {
-    match err {
-        CamundaError::Network(e) => e.is_connect(),
-        CamundaError::Api { status, .. } => matches!(status, 429 | 503),
-        _ => false,
-    }
+    call_status(err).is_some_and(|(status, sent)| contract::is_job_command_retryable(status, sent))
 }
 
 /// Whether a failed job command's outcome is unknown: the server (or the network) failed
-/// after the request may have reached the broker, so the command may have been applied.
+/// after the request may have reached the broker, so the command may have been applied
+/// (`Is_Job_Command_Outcome_Unknown`).
 pub(crate) fn is_unknown_outcome(err: &CamundaError) -> bool {
     match err {
-        CamundaError::Network(e) => !e.is_connect(),
-        CamundaError::Api { status, .. } => *status >= 500 && *status != 503,
-        _ => false,
+        // A terminal probe timeout is still a 5xx after sending: its outcome is unknown.
+        CamundaError::Api { status, .. } => {
+            contract::is_job_command_outcome_unknown(i32::from(*status), true)
+        }
+        _ => call_status(err)
+            .is_some_and(|(status, sent)| contract::is_job_command_outcome_unknown(status, sent)),
     }
 }
 
@@ -81,6 +90,14 @@ impl JobCommandKind {
             JobCommandKind::Complete => "completeJob",
             JobCommandKind::Fail => "failJob",
             JobCommandKind::ThrowError => "throwError",
+        }
+    }
+
+    fn contract(self) -> RetryCommand {
+        match self {
+            JobCommandKind::Complete => RetryCommand::Complete,
+            JobCommandKind::Fail => RetryCommand::Fail,
+            JobCommandKind::ThrowError => RetryCommand::Throw,
         }
     }
 }
@@ -118,20 +135,24 @@ impl JobCommandOutcome {
     }
 }
 
-/// Whether a job command's outcome is unknown in the sense of the retry rule: a 504 (other
-/// than a terminal probe timeout), or a network error after the request was sent (read
-/// timeout, connection reset).
-fn is_unknown_for_retry(err: &CamundaError) -> bool {
-    match err {
-        CamundaError::Network(e) => !e.is_connect(),
-        CamundaError::Api {
-            status: 504, body, ..
-        } => !is_terminal_gateway_timeout(body.as_deref()),
-        _ => false,
-    }
+/// The kernel's attempt bound for a configured `max_attempts`.
+fn max_attempts(cfg: &RetryConfig) -> u32 {
+    cfg.max_attempts.clamp(1, contract::MAX_ATTEMPT)
 }
 
-/// Run a job command under the job-command retry rule (issue #221):
+fn log_exhausted(job_key: &str, command: &str, attempt: u32, err: &CamundaError) {
+    tracing::warn!(
+        job_key,
+        command,
+        attempts = attempt,
+        error = %err,
+        "job {job_key}: {command} outcome unknown after {attempt} attempts; \
+         the job will time out and be re-activated"
+    );
+}
+
+/// Run a job command under the job-command retry rule (issue #221), deciding every attempt
+/// with the contract kernel's `Step`:
 ///
 /// | Command | Lease token present | No lease token |
 /// |---|---|---|
@@ -155,7 +176,7 @@ where
     Fut: Future<Output = Result<Attempt>>,
 {
     let command = policy.kind.name();
-    let max_attempts = cfg.max_attempts.max(1);
+    let max_attempts = max_attempts(cfg);
     let within_lease = policy.retry.unfenced_fail_and_error == UnfencedFailAndError::WithinLease;
     let unknown_retry_bounded = !policy.fenced && policy.kind != JobCommandKind::Complete;
     // Unfenced fail / throw-error may retry an unknown outcome only until this point.
@@ -163,6 +184,8 @@ where
         .deadline_ms
         .map(|d| d.saturating_sub(to_i64_saturating(u128::from(policy.retry.lease_margin_ms))));
     let mut attempt = 0u32;
+    // Whether an earlier attempt's outcome was unknown (the kernel's `Saw_Unknown`).
+    let mut saw_unknown = false;
     // Once an unfenced fail / throw-error saw an unknown outcome, every later attempt (for
     // any retryable error) must land before `stop_at_ms`: the first may still apply.
     let mut lease_bound = false;
@@ -173,71 +196,74 @@ where
         let cutoff = SendCutoff {
             stop_ms: if lease_bound { stop_at_ms } else { None },
         };
-        let mut forced_unknown = false;
-        let err = match op(cutoff).await {
+        let (err, status) = match op(cutoff).await {
             Ok(Attempt::Sent) => return JobCommandOutcome::Done,
             Ok(Attempt::PastCutoff) => {
                 let err = last_err.expect("a cut-off is only set on a retry");
-                tracing::warn!(
-                    job_key,
-                    command,
-                    attempts = attempt,
-                    error = %err,
-                    "job {job_key}: {command} outcome unknown after {attempt} attempts; \
-                     the job will time out and be re-activated"
-                );
+                log_exhausted(job_key, command, attempt, &err);
                 return JobCommandOutcome::Exhausted(err);
             }
-            Ok(Attempt::Unknown(err)) => {
-                forced_unknown = true;
-                err
+            // Unknown whatever its type: a transport failure after the request was sent.
+            Ok(Attempt::Unknown(err)) => (err, Some((0, true))),
+            Err(err) => {
+                let status = call_status(&err);
+                (err, status)
             }
-            Err(err) => err,
         };
-        attempt += 1;
-        if attempt > 1 {
-            if let CamundaError::Api { status: 404, .. } = err {
+        attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
+        let Some((status, request_sent)) = status else {
+            return JobCommandOutcome::Failed(err);
+        };
+        let unknown = contract::is_job_command_outcome_unknown(status, request_sent);
+        let decision = contract::step(StepInput {
+            class: CallClass::Job,
+            attempt,
+            status,
+            request_sent,
+            max_attempts,
+            base_ms: cfg.base_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            command: policy.kind.contract(),
+            fenced: policy.fenced,
+            saw_unknown,
+            // `within-lease` needs a known deadline: without one it behaves as `off`.
+            within_cutoff: within_lease && stop_at_ms.is_some_and(|stop| wall_millis(clock) < stop),
+        });
+        saw_unknown |= unknown;
+        lease_bound |= unknown && unknown_retry_bounded;
+        match decision.action {
+            RetryAction::Done => {
                 tracing::debug!(
                     job_key,
                     command,
                     attempt,
-                    "job command retry got 404: the first attempt landed or the job is gone"
+                    status,
+                    "job command retry got {status}: the first attempt landed, the job is \
+                     gone, or it was re-activated (stale lease token)"
                 );
                 return JobCommandOutcome::Done;
             }
-            if policy.fenced {
-                if let CamundaError::Api { status: 409, .. } = err {
-                    tracing::info!(
-                        job_key,
-                        command,
-                        attempt,
-                        "job command retry got 409: the job was re-activated (stale lease token)"
-                    );
-                    return JobCommandOutcome::Done;
+            RetryAction::GiveUp => {
+                let ran_out = matches!(
+                    decision.reason,
+                    GiveUpReason::Exhausted | GiveUpReason::OutcomeUnknown
+                ) && (attempt >= max_attempts
+                    || (lease_bound && within_lease && stop_at_ms.is_some()));
+                if ran_out {
+                    log_exhausted(job_key, command, attempt, &err);
+                    return JobCommandOutcome::Exhausted(err);
                 }
+                return JobCommandOutcome::Failed(err);
             }
+            RetryAction::Retry => {}
         }
-        let unknown = forced_unknown || is_unknown_for_retry(&err);
-        lease_bound |= unknown && unknown_retry_bounded;
-        let retryable = (!forced_unknown && is_job_command_retryable(&err))
-            || (unknown && (!unknown_retry_bounded || (within_lease && stop_at_ms.is_some())));
-        if !retryable {
-            return JobCommandOutcome::Failed(err);
-        }
-        let delay = backoff_delay(cfg, attempt - 1, random);
+        let delay = jitter(decision.delay_ms, random);
         let past_lease = lease_bound
             && stop_at_ms.is_some_and(|stop| {
                 wall_millis(clock).saturating_add(to_i64_saturating(delay.as_millis())) >= stop
             });
-        if attempt >= max_attempts || past_lease {
-            tracing::warn!(
-                job_key,
-                command,
-                attempts = attempt,
-                error = %err,
-                "job {job_key}: {command} outcome unknown after {attempt} attempts; \
-                 the job will time out and be re-activated"
-            );
+        if past_lease {
+            log_exhausted(job_key, command, attempt, &err);
             return JobCommandOutcome::Exhausted(err);
         }
         tracing::debug!(
@@ -251,14 +277,7 @@ where
         clock.sleep(delay).await;
         // The sleep may resume late: re-check the lease bound before the next attempt.
         if lease_bound && stop_at_ms.is_some_and(|stop| wall_millis(clock) >= stop) {
-            tracing::warn!(
-                job_key,
-                command,
-                attempts = attempt,
-                error = %err,
-                "job {job_key}: {command} outcome unknown after {attempt} attempts; \
-                 the job will time out and be re-activated"
-            );
+            log_exhausted(job_key, command, attempt, &err);
             return JobCommandOutcome::Exhausted(err);
         }
         last_err = Some(err);
@@ -306,64 +325,72 @@ fn wall_millis(clock: &dyn Clock) -> i64 {
         .unwrap_or(0)
 }
 
-/// Compute the backoff delay for a given (zero-based) attempt using full jitter:
-/// `delay = random(0, min(max_delay, base * 2^attempt))`.
-fn backoff_delay(cfg: &RetryConfig, attempt: u32, random: &dyn Random) -> Duration {
-    let exp = cfg.base_delay_ms.saturating_mul(1u64 << attempt.min(32));
-    let capped = exp.min(cfg.max_delay_ms);
-    let jittered = (capped as f64 * random.next_f64()) as u64;
-    Duration::from_millis(jittered)
+/// Full jitter over the kernel's delay: `random(0, delay_ms)`. The jitter draw stays in the
+/// adapter; the kernel decides the window.
+fn jitter(delay_ms: u64, random: &dyn Random) -> Duration {
+    Duration::from_millis((delay_ms as f64 * random.next_f64()) as u64)
 }
 
-/// Run `op`, retrying on transient failures per `cfg`.
+/// The backoff delay for a given (zero-based) attempt: full jitter over the kernel's
+/// `Retry_Delay_Ms`, i.e. `random(0, min(max_delay, base * 2^attempt))`.
+#[cfg(test)]
+fn backoff_delay(cfg: &RetryConfig, attempt: u32, random: &dyn Random) -> Duration {
+    let max = cfg.max_delay_ms.clamp(1, contract::MAX_DELAY_MS);
+    let base = cfg.base_delay_ms.clamp(1, max);
+    let window = contract::retry_delay_ms((attempt + 1).min(contract::MAX_ATTEMPT), base, max);
+    jitter(window, random)
+}
+
+/// Run `op`, retrying on transient failures per `cfg`, each decision made by the kernel's
+/// `Step` for an ordinary call.
 ///
 /// `op` is a factory so each attempt gets a fresh future.
 pub(crate) async fn with_retry<T, F, Fut>(
     cfg: &RetryConfig,
     clock: &dyn Clock,
     random: &dyn Random,
-    op: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    with_retry_if(cfg, clock, random, is_retryable, op).await
-}
-
-/// [`with_retry`] with a custom retry predicate (e.g. [`is_job_command_retryable`]).
-pub(crate) async fn with_retry_if<T, F, Fut>(
-    cfg: &RetryConfig,
-    clock: &dyn Clock,
-    random: &dyn Random,
-    retryable: fn(&CamundaError) -> bool,
     mut op: F,
 ) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let max_attempts = cfg.max_attempts.max(1);
+    let max_attempts = max_attempts(cfg);
     let mut attempt = 0u32;
     loop {
-        match op().await {
+        let err = match op().await {
             Ok(value) => return Ok(value),
-            Err(err) => {
-                attempt += 1;
-                if attempt >= max_attempts || !retryable(&err) {
-                    return Err(err);
-                }
-                let delay = backoff_delay(cfg, attempt - 1, random);
-                tracing::debug!(
-                    attempt,
-                    max_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    error = %err,
-                    "retrying transient error"
-                );
-                clock.sleep(delay).await;
-            }
+            Err(err) => err,
+        };
+        attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
+        let Some((status, request_sent)) = call_status(&err) else {
+            return Err(err);
+        };
+        let decision = contract::step(StepInput {
+            class: CallClass::Ordinary,
+            attempt,
+            status,
+            request_sent,
+            max_attempts,
+            base_ms: cfg.base_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            command: RetryCommand::Complete,
+            fenced: false,
+            saw_unknown: false,
+            within_cutoff: false,
+        });
+        if decision.action != RetryAction::Retry {
+            return Err(err);
         }
+        let delay = jitter(decision.delay_ms, random);
+        tracing::debug!(
+            attempt,
+            max_attempts,
+            delay_ms = delay.as_millis() as u64,
+            error = %err,
+            "retrying transient error"
+        );
+        clock.sleep(delay).await;
     }
 }
 
@@ -450,43 +477,47 @@ mod tests {
         }
     }
 
+    /// An unfenced fail whose outcome is unknown (504) is attempted once under `off`.
     #[tokio::test]
     async fn a_job_command_504_is_attempted_once() {
         let calls = AtomicU32::new(0);
-        let result: Result<u32> = with_retry_if(
+        let outcome = run_job_command(
             &cfg(),
             LIVE.as_ref(),
             &Fixed(0.5),
-            is_job_command_retryable,
-            || {
+            "7",
+            policy(JobCommandKind::Fail, false),
+            |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async { Err(gateway_timeout(Some("DEADLINE_EXCEEDED"))) }
             },
         )
         .await;
-        assert!(result.is_err());
+        assert!(outcome.into_result().is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Run one job command attempt over real transport against `url`, counting attempts,
-    /// under the job-command retry predicate. `timeout` bounds each request.
+    /// Run an unfenced `failJob` over real transport against `url`, counting attempts,
+    /// under the job-command retry rule. `timeout` bounds each request.
     async fn post_job_command(url: &str, timeout: Duration, calls: &AtomicU32) -> Result<()> {
         let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
-        with_retry_if(
+        run_job_command(
             &cfg(),
             LIVE.as_ref(),
             &Fixed(0.5),
-            is_job_command_retryable,
-            || {
+            "7",
+            policy(JobCommandKind::Fail, false),
+            |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let http = http.clone();
                 async move {
                     http.post(url).body("{}").send().await?;
-                    Ok(())
+                    Ok(Attempt::Sent)
                 }
             },
         )
         .await
+        .into_result()
     }
 
     /// A server that accepts each connection, reads the request, then either closes the
