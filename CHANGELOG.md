@@ -1,3 +1,10 @@
+# [11.0.0-alpha.18](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.17...v11.0.0-alpha.18) (2026-12-08)
+
+
+### Features
+
+* add example coverage for searchCases ([#282](https://github.com/camunda/orchestration-cluster-api-rust/issues/282)) ([ab00517](https://github.com/camunda/orchestration-cluster-api-rust/commit/ab00517c1a1908bf48db663f635ec18d33361284))
+
 # [11.0.0-alpha.17](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.16...v11.0.0-alpha.17) (2026-12-08)
 
 
