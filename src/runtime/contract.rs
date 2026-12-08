@@ -19,9 +19,8 @@
 //!    counter. Completing, failing or throwing a job does not go through the HTTP gate.
 //! 4. Adapters mutate kernel state only through these functions.
 
-// Some machines (lease, rpc gate, handler, settle) are not wired into the worker yet; they
-// are kept complete so the whole golden corpus is replayed against one kernel.
-#![allow(dead_code)]
+// Some machines (lease, rpc gate, handler, settle) are not wired into the worker yet; each
+// unwired item carries its own `allow(dead_code)` so new dead code in this module is still caught.
 
 // ---------------------------------------------------------------------------------------
 // Worker slots (`slots.json`)
@@ -82,6 +81,7 @@ impl SlotState {
     }
 
     /// `Is_Drained`.
+    #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
     pub fn is_drained(&self) -> bool {
         self.stopped && self.in_flight == 0
     }
@@ -92,12 +92,14 @@ impl SlotState {
 // ---------------------------------------------------------------------------------------
 
 /// `Activation_Floor(capacity) = max(1, capacity / 4)`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) fn activation_floor(capacity: u32) -> u32 {
     (capacity / 4).max(1)
 }
 
 /// The worker-poller AIMD limit (`Backpressure_State`). Not the HTTP permit gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct Aimd {
     pub min_limit: u32,
     pub max_limit: u32,
@@ -107,6 +109,7 @@ pub(crate) struct Aimd {
     pub observe_only: bool,
 }
 
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl Aimd {
     /// `Make_Backpressure`.
     pub fn new(min_limit: u32, max_limit: u32, recovery_window: u32, observe_only: bool) -> Self {
@@ -152,6 +155,7 @@ impl Aimd {
 
 /// `RPC_Kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum RpcKind {
     Activate,
     Complete,
@@ -160,6 +164,7 @@ pub(crate) enum RpcKind {
 }
 
 /// `Uses_Backpressure_Gate(rpc) = (rpc = activate)`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) fn uses_backpressure_gate(rpc: RpcKind) -> bool {
     rpc == RpcKind::Activate
 }
@@ -170,12 +175,14 @@ pub(crate) fn uses_backpressure_gate(rpc: RpcKind) -> bool {
 
 /// `Lease_Status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum Lease {
     Held,
     Lost,
     Settled,
 }
 
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl Lease {
     /// `May_Settle`.
     pub fn may_settle(self) -> bool {
@@ -214,6 +221,7 @@ pub(crate) fn is_retryable_status(status: i32) -> bool {
 }
 
 /// `Is_Backpressure_Status`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) fn is_backpressure_status(status: i32) -> bool {
     matches!(status, 429 | 503)
 }
@@ -369,13 +377,17 @@ pub(crate) fn step(i: StepInput) -> RetryDecision {
 // ---------------------------------------------------------------------------------------
 
 /// `Gate_Ms'Last`: the gate clock wraps after this many milliseconds.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) const GATE_MS_LAST: u64 = 1_000_000_000;
 /// `Positive_Slots'Last` / `Slot_Count'Last`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) const SLOTS_LAST: u32 = 10_000;
 /// `Gate_Generation'Last`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 const GENERATION_LAST: u64 = 1_000_000_000;
 
 /// `Elapsed_Ms`: elapsed time on the wrapping gate clock.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn elapsed_ms(now: u64, since: u64) -> u64 {
     if now >= since {
         now - since
@@ -386,6 +398,7 @@ fn elapsed_ms(now: u64, since: u64) -> u64 {
 
 /// `Gate_Severity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum Severity {
     Healthy,
     Soft,
@@ -394,6 +407,7 @@ pub(crate) enum Severity {
 
 /// `Permit_Token`: whether the acquisition counted, and in which generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct PermitToken {
     pub counted: bool,
     pub generation: u64,
@@ -401,6 +415,7 @@ pub(crate) struct PermitToken {
 
 /// The HTTP permit gate (`Http_Gate_State`), with the JS `BackpressureManager` knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct HttpGate {
     pub observe_only: bool,
     pub unlimited: bool,
@@ -433,6 +448,7 @@ pub(crate) struct HttpGate {
 
 /// `Gate_Snapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct GateSnapshot {
     pub severity: Severity,
     /// 0 when unlimited.
@@ -443,17 +459,20 @@ pub(crate) struct GateSnapshot {
 }
 
 /// `Scale_Down`: `ceil(permits * num / den)`, within `1..=permits`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn scale_down(permits: u32, num: u32, den: u32) -> u32 {
     let raw = (permits * num).div_ceil(den);
     raw.clamp(1, permits)
 }
 
 /// `Scale_Up`: `ceil(permits * num / den)`, within `permits..=SLOTS_LAST`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn scale_up(permits: u32, num: u32, den: u32) -> u32 {
     let raw = (u64::from(permits) * u64::from(num)).div_ceil(u64::from(den));
     raw.clamp(u64::from(permits), u64::from(SLOTS_LAST)) as u32
 }
 
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl HttpGate {
     /// `Make_Http_Gate` with the default (JS BALANCED) knobs.
     pub fn new(observe_only: bool) -> Self {
@@ -646,6 +665,7 @@ impl HttpGate {
 
 /// `Handler_Outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum HandlerOutcome {
     Returned,
     Raised,
@@ -654,6 +674,7 @@ pub(crate) enum HandlerOutcome {
 
 /// `Settlement_Kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum SettlementKind {
     Complete,
     Leave,
@@ -663,6 +684,7 @@ pub(crate) enum SettlementKind {
 
 /// `Handler_Command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum HandlerCommand {
     None,
     Complete,
@@ -672,6 +694,7 @@ pub(crate) enum HandlerCommand {
 
 /// `Handler_Reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum HandlerReason {
     Apply,
     Leave,
@@ -681,6 +704,7 @@ pub(crate) enum HandlerReason {
 
 /// `Handler_Decision`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct HandlerDecision {
     pub command: HandlerCommand,
     pub retries: u32,
@@ -688,6 +712,7 @@ pub(crate) struct HandlerDecision {
     pub suppressed: HandlerCommand,
 }
 
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn fail_retries(asked: i64, job_retries: u32) -> u32 {
     if asked >= 0 {
         u32::try_from(asked).unwrap_or(u32::MAX)
@@ -697,6 +722,7 @@ fn fail_retries(asked: i64, job_retries: u32) -> u32 {
 }
 
 /// `Decide_Handler`: one command, or none, after the handler returns or raises.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) fn decide_handler(
     outcome: HandlerOutcome,
     kind: SettlementKind,
@@ -760,6 +786,7 @@ pub(crate) fn decide_handler(
 
 /// `Settle_Phase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum SettlePhase {
     Pending,
     Sent,
@@ -769,6 +796,7 @@ pub(crate) enum SettlePhase {
 }
 
 impl SettlePhase {
+    #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
     fn is_final(self) -> bool {
         matches!(
             self,
@@ -779,6 +807,7 @@ impl SettlePhase {
 
 /// `Settle_Transport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum SettleTransport {
     Rest,
     Falcon,
@@ -786,6 +815,7 @@ pub(crate) enum SettleTransport {
 
 /// `Settle_Event` (`Tick` carries `Elapsed_Ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum SettleEvent {
     Send,
     AckOk,
@@ -802,6 +832,7 @@ pub(crate) enum SettleEvent {
 
 /// `Settle_Output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct SettleOutput {
     pub release_slot: bool,
     pub count_completed: bool,
@@ -810,6 +841,7 @@ pub(crate) struct SettleOutput {
 
 /// `Command_Settle`: one job command from send to confirmed outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct CommandSettle {
     pub phase: SettlePhase,
     pub transport: SettleTransport,
@@ -819,6 +851,7 @@ pub(crate) struct CommandSettle {
     pub ack_timeout_ms: u64,
 }
 
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl CommandSettle {
     /// `Make_Command_Settle`.
     pub fn new(transport: SettleTransport, ack_timeout_ms: u64) -> Self {
