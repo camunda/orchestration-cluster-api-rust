@@ -19,8 +19,11 @@
 //! `CAMUNDA_FORCE_REST=1` (semantic alias for "even if the gateway advertises
 //! Falcon, don't use it" — useful when a proxy blocks WebSockets).
 //!
-//! Only plaintext `ws://` is supported (local-cluster demos / non-TLS gateways); a
-//! `wss://`-derived URL falls back to REST.
+//! An `https://` REST address upgrades to `wss://`. The TLS connector is built from the
+//! same material as the REST client (`CAMUNDA_MTLS_CA[_PATH]`, `CAMUNDA_MTLS_CERT` /
+//! `CAMUNDA_MTLS_KEY`; see `tls::TlsMaterial`), so server-only TLS and mutual TLS work
+//! over Falcon exactly as over REST. `wss://` needs the `rustls` feature (the default);
+//! a `native-tls`-only build stays on REST against a TLS gateway.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -51,6 +54,91 @@ pub struct FalconCaps {
     /// directory). Single-element for a single-node gateway. The transport picks one at
     /// random on connect and fails over to another on disconnect.
     pub endpoints: Vec<String>,
+    /// The TLS connector for `wss://` endpoints (plain for `ws://`).
+    pub tls: FalconTls,
+}
+
+/// How a command-stream link secures its socket: plain `ws://`, or a rustls `wss://`
+/// connector built from the REST client's TLS material (`tls::falcon_rustls_config`).
+#[derive(Clone, Default)]
+pub struct FalconTls {
+    /// The rustls client configuration for `wss://`; `None` for plaintext `ws://`.
+    #[cfg(feature = "rustls")]
+    config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl FalconTls {
+    /// Plaintext `ws://` (no TLS connector).
+    pub fn plain() -> Self {
+        Self::default()
+    }
+
+    /// A `wss://` connector from a rustls client configuration.
+    #[cfg(feature = "rustls")]
+    pub fn rustls(config: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            config: Some(config),
+        }
+    }
+
+    /// Whether a TLS connector is configured.
+    pub fn is_tls(&self) -> bool {
+        #[cfg(feature = "rustls")]
+        {
+            self.config.is_some()
+        }
+        #[cfg(not(feature = "rustls"))]
+        {
+            false
+        }
+    }
+
+    /// Build the `wss://` connector for `rest_address` from `material`, the TLS material
+    /// the REST client was built from (resolved once, at client construction, so REST
+    /// and Falcon cannot see different file contents). Returns [`FalconTls::plain`] for a non-`https://`
+    /// address, and `None` when an `https://` gateway cannot be reached over `wss://`
+    /// (no `rustls` backend, or the TLS material does not build); the caller then stays on
+    /// REST.
+    pub(crate) fn for_address(
+        rest_address: &str,
+        material: &super::tls::TlsMaterial,
+    ) -> Option<Self> {
+        if !is_https(rest_address) {
+            return Some(Self::plain());
+        }
+        #[cfg(feature = "rustls")]
+        {
+            match super::tls::falcon_rustls_config(material) {
+                Ok(config) => Some(Self::rustls(config)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "falcon wss:// TLS setup failed; staying on REST");
+                    None
+                }
+            }
+        }
+        #[cfg(not(feature = "rustls"))]
+        {
+            let _ = material;
+            tracing::debug!("falcon wss:// needs the `rustls` feature; staying on REST");
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for FalconTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FalconTls")
+            .field("tls", &self.is_tls())
+            .finish()
+    }
+}
+
+/// Whether `address` uses the `https` scheme.
+fn is_https(address: &str) -> bool {
+    address
+        .trim_start()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Returns `false` when the Falcon transport must be off:
@@ -82,23 +170,30 @@ pub fn command_stream_enabled() -> bool {
 /// Probe a gateway's `/v2/topology` for the `nano` advertisement.
 ///
 /// Returns `None` for stock Camunda (no `nano` field), when the command stream is
-/// disabled by config, when the gateway is not reachable over plaintext `ws://`, or on
+/// disabled by config, when an `https://` gateway has no usable `wss://` connector, or on
 /// any error — in every case the caller falls back to REST, so detection never fails a
 /// request.
 ///
 /// `bearer` is the static bearer token (the `BEARER` strategy): when set the probe carries
 /// `Authorization: Bearer <token>`, which a Nano >= 0.16.0 gateway requires from
 /// non-loopback peers.
+///
+/// `tls` is the connector for the command-stream links, built by the client from the same
+/// TLS material as its REST transport; `None` means no Falcon transport can match the REST
+/// one (e.g. an `https://` gateway behind a caller-supplied HTTP client whose TLS policy
+/// the SDK cannot see), so the client stays on REST.
 pub async fn detect(
     rest_address: &str,
     exact: bool,
     http: &reqwest::Client,
     bearer: Option<&str>,
+    tls: Option<FalconTls>,
 ) -> Option<FalconCaps> {
     if !command_stream_enabled() {
         return None;
     }
-    probe_topology(rest_address, exact, http, bearer).await
+    let tls = tls?;
+    probe_topology(rest_address, exact, http, bearer, tls).await
 }
 
 /// The environment-independent part of [`detect`]: probe `/topology` regardless of the
@@ -108,11 +203,8 @@ async fn probe_topology(
     exact: bool,
     http: &reqwest::Client,
     bearer: Option<&str>,
+    tls: FalconTls,
 ) -> Option<FalconCaps> {
-    // Plaintext ws only: a TLS gateway can't be upgraded here.
-    if rest_address.trim_start().starts_with("https://") {
-        return None;
-    }
     let url = format!("{}/topology", rest_address.trim_end_matches('/'));
     let mut req = http.get(&url);
     if let Some(token) = bearer {
@@ -133,12 +225,13 @@ async fn probe_topology(
         .unwrap_or(DEFAULT_COMMAND_STREAM_PATH)
         .to_string();
     let endpoints = endpoints_from_topology(rest_address, exact, &command_stream_path, &body);
-    Some(FalconCaps { endpoints })
+    Some(FalconCaps { endpoints, tls })
 }
 
 /// Build the command-stream failover directory from a `/v2/topology` body.
 ///
-/// Every `brokers[].host:port` becomes a `ws://host:port<path>` endpoint. A broker may
+/// Every `brokers[].host:port` becomes a `ws://host:port<path>` endpoint (`wss://` when
+/// the gateway was reached over `https://`). A broker may
 /// report itself as `0.0.0.0` (the self placeholder); that host is replaced with the host
 /// we actually reached the gateway on, so the directory is dialable from the client. The
 /// address we connected to is always included as a fallback, and the list is de-duplicated.
@@ -150,6 +243,7 @@ fn endpoints_from_topology(
     body: &Value,
 ) -> Vec<String> {
     let connect_host = host_of(rest_address);
+    let scheme = if is_https(rest_address) { "wss" } else { "ws" };
     let mut out: Vec<String> = Vec::new();
     let mut push = |url: String| {
         if !out.contains(&url) {
@@ -173,7 +267,7 @@ fn endpoints_from_topology(
             } else {
                 host
             };
-            push(format!("ws://{host}:{port}{path}"));
+            push(format!("{scheme}://{host}:{port}{path}"));
         }
     }
 
@@ -240,9 +334,16 @@ pub fn ws_url(rest_address: &str, exact: bool, path: &str) -> String {
     } else {
         trimmed.strip_suffix("/v2").unwrap_or(trimmed)
     };
-    let ws_origin = if let Some(rest) = origin.strip_prefix("https://") {
+    let origin = origin.trim_start();
+    let strip_scheme = |scheme: &str| {
+        origin
+            .get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .map(|_| &origin[scheme.len()..])
+    };
+    let ws_origin = if let Some(rest) = strip_scheme("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = origin.strip_prefix("http://") {
+    } else if let Some(rest) = strip_scheme("http://") {
         format!("ws://{rest}")
     } else {
         origin.to_string()
@@ -270,7 +371,7 @@ type DialPair = (
 /// alive (it discards them before the client hooks); every other text frame is forwarded
 /// as parsed JSON. When the socket closes or errors, the frame channel ends (`recv()`
 /// yields `None`), which the supervisor treats as a disconnect.
-async fn dial(url: &str, bearer: Option<&str>) -> Result<DialPair> {
+async fn dial(url: &str, bearer: Option<&str>, tls: &FalconTls) -> Result<DialPair> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = url
         .into_client_request()
@@ -281,7 +382,21 @@ async fn dial(url: &str, bearer: Option<&str>) -> Result<DialPair> {
         })?;
         request.headers_mut().insert("authorization", value);
     }
-    let (ws, _resp) = tokio_tungstenite::connect_async(request)
+    #[cfg(feature = "rustls")]
+    let connecting = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        None,
+        false,
+        tls.config.clone().map(tokio_tungstenite::Connector::Rustls),
+    );
+    // Without the `rustls` feature `FalconTls` is always plain (an `https://` gateway
+    // stays on REST), so a plain connect is all that is needed.
+    #[cfg(not(feature = "rustls"))]
+    let connecting = {
+        let _ = tls;
+        tokio_tungstenite::connect_async(request)
+    };
+    let (ws, _resp) = connecting
         .await
         .map_err(|e| CamundaError::Config(format!("falcon connect failed: {e}")))?;
     let (mut sink, mut stream) = ws.split();
@@ -397,6 +512,8 @@ struct LinkInner {
     random: Arc<dyn Random>,
     /// Static bearer token sent on every WebSocket upgrade (`BEARER` strategy).
     bearer: Option<String>,
+    /// TLS connector for `wss://` endpoints.
+    tls: FalconTls,
 }
 
 /// A command-stream link that transparently fails over across a directory of nodes.
@@ -419,6 +536,7 @@ impl SupervisedLink {
         hooks: LinkHooks,
         random: Arc<dyn Random>,
         bearer: Option<String>,
+        tls: FalconTls,
     ) -> Result<SupervisedLink> {
         debug_assert!(!endpoints.is_empty());
         let inner = Arc::new(LinkInner {
@@ -428,6 +546,7 @@ impl SupervisedLink {
             connects: AtomicU64::new(0),
             random,
             bearer,
+            tls,
         });
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let sup = inner.clone();
@@ -497,7 +616,7 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
             inner.random.next_f64(),
         )
         .to_string();
-        match dial(&url, inner.bearer.as_deref()).await {
+        match dial(&url, inner.bearer.as_deref(), &inner.tls).await {
             Ok((tx, mut frames)) => {
                 {
                     // Publish the writer and run `on_connect` under one writer lock, so a
@@ -663,6 +782,7 @@ impl FalconProducer {
         endpoints: Vec<String>,
         random: Arc<dyn Random>,
         bearer: Option<String>,
+        tls: FalconTls,
     ) -> Result<Arc<FalconProducer>> {
         let shared = Arc::new(ProducerShared {
             credits: AtomicI64::new(0),
@@ -680,7 +800,7 @@ impl FalconProducer {
             on_connect: Box::new(|_tx| {}),
             on_disconnect: Box::new(move || disc_shared.on_disconnect()),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls).await?;
 
         Ok(Arc::new(FalconProducer {
             link,
@@ -940,6 +1060,8 @@ pub struct LinkSettings {
     pub random: Arc<dyn Random>,
     /// Static bearer token (`BEARER` strategy).
     pub bearer: Option<String>,
+    /// TLS connector for `wss://` endpoints ([`FalconCaps::tls`]).
+    pub tls: FalconTls,
 }
 
 impl FalconStreamWorker {
@@ -955,7 +1077,11 @@ impl FalconStreamWorker {
         worker: Option<String>,
         link: LinkSettings,
     ) -> Result<FalconStreamWorker> {
-        let LinkSettings { random, bearer } = link;
+        let LinkSettings {
+            random,
+            bearer,
+            tls,
+        } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
         let commands = Arc::new(WorkerCommands::default());
         let credits = Arc::new(DeliveryCredits {
@@ -1009,7 +1135,7 @@ impl FalconStreamWorker {
             on_connect: Box::new(on_connect),
             on_disconnect: Box::new(move || disc_commands.on_disconnect()),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random, bearer).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls).await?;
 
         Ok(FalconStreamWorker {
             link,
@@ -1196,6 +1322,16 @@ mod tests {
             ws_url("https://gw.example.com/v2", false, "/falcon"),
             "wss://gw.example.com/falcon"
         );
+        // Scheme matching mirrors is_https: case-insensitive, leading whitespace ignored.
+        assert_eq!(
+            ws_url("HTTPS://localhost:8443/v2", false, "/falcon"),
+            "wss://localhost:8443/falcon"
+        );
+        assert_eq!(
+            ws_url("  https://gw.example.com", true, "/falcon"),
+            "wss://gw.example.com/falcon"
+        );
+        assert_eq!(ws_url("Http://h:1/v2", false, "/falcon"), "ws://h:1/falcon");
         // Path without leading slash is normalised.
         assert_eq!(ws_url("http://h:1/v2", false, "falcon"), "ws://h:1/falcon");
         // No /v2 suffix: origin used as-is.
@@ -1373,6 +1509,7 @@ mod tests {
                 connects: AtomicU64::new(0),
                 random: Arc::new(Fixed(0.0)),
                 bearer: None,
+                tls: FalconTls::plain(),
             }),
         });
         let credits = Arc::new(DeliveryCredits {
@@ -1425,13 +1562,13 @@ mod tests {
         let eps = vec!["ws://127.0.0.1:1/falcon".to_string(), live];
 
         assert!(
-            FalconProducer::start(eps.clone(), Arc::new(Fixed(0.9)), None)
+            FalconProducer::start(eps.clone(), Arc::new(Fixed(0.9)), None, FalconTls::plain())
                 .await
                 .is_ok(),
             "a draw selecting the live node should connect"
         );
         assert!(
-            FalconProducer::start(eps, Arc::new(Fixed(0.1)), None)
+            FalconProducer::start(eps, Arc::new(Fixed(0.1)), None, FalconTls::plain())
                 .await
                 .is_err(),
             "a draw selecting the dead node should fail the first dial"
@@ -1488,6 +1625,7 @@ mod tests {
             false,
             &reqwest::Client::new(),
             Some("probe-token"),
+            FalconTls::plain(),
         )
         .await;
         let head = tokio::time::timeout(Duration::from_secs(10), server)
@@ -1532,9 +1670,300 @@ mod tests {
             vec![url],
             Arc::new(Fixed(0.5)),
             Some("ws-token".to_string()),
+            FalconTls::plain(),
         )
         .await
         .expect("connects");
         assert_eq!(seen_rx.await.unwrap().as_deref(), Some("Bearer ws-token"));
+    }
+}
+
+/// `wss://` and mutual TLS (issue #275): the Falcon connector is built from the same TLS
+/// material as the reqwest client.
+#[cfg(all(test, feature = "rustls"))]
+mod tls_tests {
+    use super::*;
+    use crate::runtime::config::TlsConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    struct Pki {
+        ca_pem: String,
+        server_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        server_key: rustls::pki_types::PrivateKeyDer<'static>,
+        client_cert_pem: String,
+        client_key_pem: String,
+        ca_der: rustls::pki_types::CertificateDer<'static>,
+    }
+
+    fn pki() -> Pki {
+        let alg = &rcgen::PKCS_ECDSA_P384_SHA384;
+        let ca_key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "falcon wss test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+        let server_key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let server = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&server_key, &issuer)
+            .unwrap();
+
+        let client_key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["falcon-client".to_string()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client = client_params.signed_by(&client_key, &issuer).unwrap();
+
+        Pki {
+            ca_pem: ca_cert.pem(),
+            ca_der: ca_cert.der().clone(),
+            server_chain: vec![server.der().clone()],
+            server_key: rustls::pki_types::PrivateKeyDer::try_from(server_key.serialize_der())
+                .unwrap(),
+            client_cert_pem: client.pem(),
+            client_key_pem: client_key.serialize_pem(),
+        }
+    }
+
+    fn acceptor(pki: &Pki, require_client_cert: bool) -> TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap();
+        let builder = if require_client_cert {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(pki.ca_der.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let config = builder
+            .with_single_cert(pki.server_chain.clone(), pki.server_key.clone_key())
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    /// A TLS server on `localhost` serving `GET /v2/topology` (a nanobpmn advertisement)
+    /// and the Falcon WebSocket upgrade. Returns the port and a receiver of completed
+    /// WebSocket handshakes.
+    async fn serve(acceptor: TlsAcceptor) -> (u16, mpsc::UnboundedReceiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ws_tx, ws_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let ws_tx = ws_tx.clone();
+                tokio::spawn(async move {
+                    // A rejected handshake (e.g. no client certificate) just drops here.
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let key = head.lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| value.trim().to_string())
+                    });
+                    match key {
+                        Some(key) => {
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
+                            let resp = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            tls.write_all(resp.as_bytes()).await.unwrap();
+                            let _ = ws_tx.send(());
+                            let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                                tls,
+                                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                                None,
+                            )
+                            .await;
+                            while ws.next().await.is_some() {}
+                        }
+                        None => {
+                            let body = r#"{"brokers":[{"host":"0.0.0.0","port":0}],"nano":{"falconPath":"/falcon"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, ws_rx)
+    }
+
+    fn server_tls_only(pki: &Pki) -> TlsConfig {
+        TlsConfig {
+            ca: Some(pki.ca_pem.clone()),
+            ..TlsConfig::default()
+        }
+    }
+
+    fn mutual_tls(pki: &Pki) -> TlsConfig {
+        TlsConfig {
+            ca: Some(pki.ca_pem.clone()),
+            cert: Some(pki.client_cert_pem.clone()),
+            key: Some(pki.client_key_pem.clone()),
+            ..TlsConfig::default()
+        }
+    }
+
+    async fn dial_with(port: u16, tls: &TlsConfig) -> Result<DialPair> {
+        let falcon_tls = FalconTls::for_address(
+            &format!("https://localhost:{port}/v2"),
+            &crate::runtime::tls::TlsMaterial::resolve(tls).unwrap(),
+        )
+        .expect("an https address with the rustls feature yields a connector");
+        assert!(falcon_tls.is_tls());
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            dial(&format!("wss://localhost:{port}/falcon"), None, &falcon_tls),
+        )
+        .await
+        .expect("dial timed out")
+    }
+
+    #[test]
+    fn plain_address_needs_no_connector() {
+        let tls = FalconTls::for_address("http://localhost:8080/v2", &Default::default());
+        assert!(!tls.unwrap().is_tls());
+    }
+
+    #[test]
+    fn https_topology_directory_uses_wss() {
+        let body = serde_json::json!({"brokers":[{"host":"10.0.0.2","port":8443}]});
+        let eps = endpoints_from_topology("https://gw:8443/v2", false, "/falcon", &body);
+        assert_eq!(
+            eps,
+            vec![
+                "wss://gw:8443/falcon".to_string(),
+                "wss://10.0.0.2:8443/falcon".to_string()
+            ]
+        );
+    }
+
+    /// Server-only TLS: `wss://` connects when the custom CA is configured, and is
+    /// refused when it is not (the server certificate is then untrusted).
+    #[tokio::test]
+    async fn wss_connects_to_a_tls_server_trusting_the_configured_ca() {
+        let pki = pki();
+        let (port, mut handshakes) = serve(acceptor(&pki, false)).await;
+        dial_with(port, &server_tls_only(&pki))
+            .await
+            .expect("wss connects with the configured CA");
+        assert!(handshakes.recv().await.is_some());
+        assert!(
+            dial_with(port, &TlsConfig::default()).await.is_err(),
+            "an untrusted server certificate must be rejected"
+        );
+    }
+
+    /// Mutual TLS: `wss://` connects to a server requiring a client certificate only when
+    /// `CAMUNDA_MTLS_CERT` / `CAMUNDA_MTLS_KEY` are configured.
+    #[tokio::test]
+    async fn wss_connects_to_an_mtls_server_only_with_the_client_certificate() {
+        let pki = pki();
+        let (port, mut handshakes) = serve(acceptor(&pki, true)).await;
+        assert!(
+            dial_with(port, &server_tls_only(&pki)).await.is_err(),
+            "an mTLS server must refuse a client without a certificate"
+        );
+        dial_with(port, &mutual_tls(&pki))
+            .await
+            .expect("wss connects with the client certificate");
+        assert!(handshakes.recv().await.is_some());
+    }
+
+    /// One `TlsConfig` builds both transports: the reqwest client (REST probe) and the
+    /// Falcon connector reach the same mTLS gateway, and the probe of an `https://`
+    /// address yields a `wss://` directory the producer then dials.
+    #[tokio::test]
+    async fn rest_and_falcon_share_the_tls_material() {
+        let pki = pki();
+        let (port, mut handshakes) = serve(acceptor(&pki, true)).await;
+        let tls = mutual_tls(&pki);
+        let rest_address = format!("https://localhost:{port}/v2");
+
+        let http = crate::runtime::tls::apply_tls(reqwest::Client::builder(), &tls)
+            .unwrap()
+            .build()
+            .unwrap();
+        let falcon_tls = FalconTls::for_address(
+            &rest_address,
+            &crate::runtime::tls::TlsMaterial::resolve(&tls).unwrap(),
+        )
+        .unwrap();
+        let caps = tokio::time::timeout(
+            Duration::from_secs(30),
+            probe_topology(&rest_address, false, &http, None, falcon_tls),
+        )
+        .await
+        .unwrap()
+        .expect("the REST client reaches the mTLS gateway");
+        assert_eq!(
+            caps.endpoints,
+            vec![format!("wss://localhost:{port}/falcon")]
+        );
+        assert!(caps.tls.is_tls());
+
+        let _producer = tokio::time::timeout(
+            Duration::from_secs(30),
+            FalconProducer::start(
+                caps.endpoints,
+                Arc::new(super::tests_support::Half),
+                None,
+                caps.tls,
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("the Falcon connector reaches the same mTLS gateway");
+        assert!(handshakes.recv().await.is_some());
+    }
+}
+
+#[cfg(all(test, feature = "rustls"))]
+mod tests_support {
+    /// A fixed endpoint draw.
+    #[derive(Debug)]
+    pub(super) struct Half;
+    impl crate::runtime::random::Random for Half {
+        fn next_f64(&self) -> f64 {
+            0.5
+        }
     }
 }

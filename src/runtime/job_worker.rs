@@ -1303,6 +1303,7 @@ impl JobWorker {
             super::falcon::LinkSettings {
                 random: self.client.random().clone(),
                 bearer: self.client.auth().static_bearer_token().map(str::to_owned),
+                tls: caps.tls.clone(),
             },
         )
         .await
@@ -3314,6 +3315,7 @@ mod tests {
                 super::super::falcon::LinkSettings {
                     random: Arc::new(super::super::random::LiveRandom),
                     bearer: None,
+                    tls: super::super::falcon::FalconTls::plain(),
                 },
             ),
         )

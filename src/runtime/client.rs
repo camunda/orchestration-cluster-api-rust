@@ -113,6 +113,9 @@ pub struct CamundaClient {
     bp: Arc<BackpressureManager>,
     workers: Arc<std::sync::Mutex<Vec<JobWorkerHandle>>>,
     falcon: FalconState,
+    /// The command-stream connector, fixed at construction ([`CamundaClient::new`]);
+    /// `None` keeps the client on REST.
+    falcon_tls: Option<super::falcon::FalconTls>,
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
     ledger: super::command_ledger::CommandLedger,
@@ -149,17 +152,38 @@ impl CamundaClient {
             config.job_command_retry = retry;
         }
         let observes_redirects = options.http_client.is_none();
-        let http = match options.http_client {
-            Some(client) => client,
-            None => tls::apply_tls(
-                bearer_default_headers(
-                    reqwest::Client::builder().redirect(observed_redirect_policy()),
-                    &config,
-                )?,
-                &config.tls,
-            )?
-            .build()
-            .map_err(CamundaError::Network)?,
+        // The Falcon command-stream connector must apply the same TLS policy as REST, so
+        // it is built here from the material the REST client was built from (read once:
+        // a later rotation of the files cannot split the two transports). A
+        // caller-supplied client carries a TLS policy the SDK cannot see, so it gets no
+        // `wss://` connector and an `https://` gateway stays on REST.
+        let (http, falcon_tls) = match options.http_client {
+            Some(client) => {
+                let falcon_tls = super::falcon::FalconTls::for_address(
+                    &config.rest_address,
+                    &tls::TlsMaterial::default(),
+                )
+                .filter(|t| !t.is_tls());
+                (client, falcon_tls)
+            }
+            None => {
+                let material = tls::TlsMaterial::resolve(&config.tls)?;
+                let http = tls::apply_material(
+                    bearer_default_headers(
+                        reqwest::Client::builder().redirect(observed_redirect_policy()),
+                        &config,
+                    )?,
+                    &material,
+                )?
+                .build()
+                .map_err(CamundaError::Network)?;
+                let falcon_tls = if config.falcon {
+                    super::falcon::FalconTls::for_address(&config.rest_address, &material)
+                } else {
+                    None
+                };
+                (http, falcon_tls)
+            }
         };
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
@@ -178,6 +202,7 @@ impl CamundaClient {
             bp,
             workers: Arc::new(std::sync::Mutex::new(Vec::new())),
             falcon: FalconState::default(),
+            falcon_tls,
             clock,
             random: options.random.unwrap_or_else(random::live_random),
             ledger: Default::default(),
@@ -396,6 +421,7 @@ impl CamundaClient {
                     self.config.rest_address_exact,
                     &self.http,
                     self.auth.static_bearer_token(),
+                    self.falcon_tls.clone(),
                 )
                 .await
             })
@@ -407,6 +433,7 @@ impl CamundaClient {
     /// link per client, dialing the cluster's command-stream directory).
     async fn falcon_producer(&self, caps: &FalconCaps) -> Result<&Arc<FalconProducer>> {
         let endpoints = caps.endpoints.clone();
+        let tls = caps.tls.clone();
         self.falcon
             .producer
             .get_or_try_init(|| async {
@@ -414,6 +441,7 @@ impl CamundaClient {
                     endpoints,
                     self.random.clone(),
                     self.auth.static_bearer_token().map(str::to_owned),
+                    tls,
                 )
                 .await
             })
@@ -1424,6 +1452,73 @@ fn settle_pending(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rustls")]
+    fn self_signed_ca_pem() -> String {
+        rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .unwrap()
+            .cert
+            .pem()
+    }
+
+    fn https_options() -> super::CamundaOptions {
+        super::CamundaOptions::new()
+            .with("CAMUNDA_REST_ADDRESS", "https://localhost:8443")
+            .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+    }
+
+    /// A caller-supplied HTTP client carries a TLS policy the SDK cannot see (custom
+    /// verifier, pinned or restricted roots), so an `https://` gateway must never get a
+    /// Falcon `wss://` connector built from `config.tls`: it stays on REST.
+    #[tokio::test]
+    async fn custom_http_client_gets_no_falcon_tls_for_https() {
+        let client =
+            super::CamundaClient::new(https_options().with_http_client(reqwest::Client::new()))
+                .unwrap();
+        assert!(client.falcon_tls.is_none());
+    }
+
+    /// A caller-supplied HTTP client against a plaintext gateway keeps plain `ws://`:
+    /// there is no TLS policy to diverge from.
+    #[tokio::test]
+    async fn custom_http_client_keeps_plain_falcon_for_http() {
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", "http://localhost:8080")
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with_http_client(reqwest::Client::new()),
+        )
+        .unwrap();
+        assert!(!client.falcon_tls.as_ref().unwrap().is_tls());
+    }
+
+    /// The SDK-built client resolves the TLS files once, at construction: removing (or
+    /// rotating) `CAMUNDA_MTLS_CA_PATH` afterwards cannot leave Falcon with different
+    /// roots than REST, or without a connector while REST still works.
+    #[cfg(feature = "rustls")]
+    #[tokio::test]
+    async fn falcon_tls_is_snapshotted_at_construction() {
+        let path = std::env::temp_dir().join(format!(
+            "camunda-sdk-falcon-ca-{}-{:?}.pem",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, self_signed_ca_pem()).unwrap();
+        let client = super::CamundaClient::new(
+            https_options().with("CAMUNDA_MTLS_CA_PATH", path.to_string_lossy()),
+        );
+        std::fs::remove_file(&path).unwrap();
+        let client = client.unwrap();
+        assert!(client.falcon_tls.as_ref().unwrap().is_tls());
+    }
+
+    /// With Falcon disabled by config no connector is built at all.
+    #[tokio::test]
+    async fn falcon_disabled_builds_no_connector() {
+        let client =
+            super::CamundaClient::new(https_options().with("CAMUNDA_FALCON", "false")).unwrap();
+        assert!(client.falcon_tls.is_none());
+    }
+
     /// A terminal command rejected with 429/503 was sent: its marks survive even when
     /// retries are exhausted, so the worker skips its automatic command.
     #[tokio::test]
