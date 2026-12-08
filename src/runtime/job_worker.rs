@@ -2626,10 +2626,11 @@ mod tests {
         lines
     }
 
-    /// Issue #218: a 502 or 500 on a completion is not a not-applied or unknown outcome
-    /// under the retry rule, so it is sent exactly once and no `failJob` follows.
+    /// A 502 or 500 on a completion is an unknown outcome under the contract kernel's
+    /// `Is_Job_Command_Outcome_Unknown` (any 5xx but 503), so the completion is retried like
+    /// a 504 until the attempts run out, and no `failJob` follows (issue #218).
     #[tokio::test]
-    async fn a_server_error_on_completion_is_sent_once_and_not_failed() {
+    async fn a_server_error_on_completion_is_retried_and_not_failed() {
         for status in [502, 500] {
             let (client, mut rest) = recording_rest_server_with_status(status).await;
             let err = apply_action(&client, "7", None, JobAction::complete())
@@ -2637,8 +2638,12 @@ mod tests {
                 .expect_err("the completion failed");
             log_job_command_failure("7", &err);
             let lines = drain_lines(&mut rest);
-            assert_eq!(lines.len(), 1, "{status}: {lines:?}");
-            assert!(lines[0].contains("/jobs/7/completion"), "{lines:?}");
+            let attempts = client.config().retry.max_attempts as usize;
+            assert_eq!(lines.len(), attempts, "{status}: {lines:?}");
+            assert!(
+                lines.iter().all(|l| l.contains("/jobs/7/completion")),
+                "{lines:?}"
+            );
             assert!(!lines.iter().any(|l| l.contains("/failure")), "{lines:?}");
         }
     }

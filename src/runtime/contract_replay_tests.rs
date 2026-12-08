@@ -1,0 +1,490 @@
+//! Replays the Camunda contract golden traces against [`super`] (the contract kernel).
+//!
+//! The traces are vendored, unedited, in `tests/contract/traces/` from a pinned commit of
+//! `camunda/orchestration-cluster-api-ada` (see `tests/contract/README.md`). For each case:
+//! construct the state from `initial`, apply each `event`, and assert `output` and the next
+//! `state` match exactly. The event carries every argument; nothing is inferred from an
+//! earlier step.
+
+use serde_json::{json, Value};
+
+use super::*;
+
+const TRACES: [(&str, &str); 8] = [
+    (
+        "slots.json",
+        include_str!("../../tests/contract/traces/slots.json"),
+    ),
+    (
+        "backpressure.json",
+        include_str!("../../tests/contract/traces/backpressure.json"),
+    ),
+    (
+        "lease.json",
+        include_str!("../../tests/contract/traces/lease.json"),
+    ),
+    (
+        "rpc_gate.json",
+        include_str!("../../tests/contract/traces/rpc_gate.json"),
+    ),
+    (
+        "retry.json",
+        include_str!("../../tests/contract/traces/retry.json"),
+    ),
+    (
+        "http_gate.json",
+        include_str!("../../tests/contract/traces/http_gate.json"),
+    ),
+    (
+        "handler.json",
+        include_str!("../../tests/contract/traces/handler.json"),
+    ),
+    (
+        "settle.json",
+        include_str!("../../tests/contract/traces/settle.json"),
+    ),
+];
+
+fn u(v: &Value, k: &str) -> u64 {
+    v[k].as_u64()
+        .unwrap_or_else(|| panic!("missing integer {k} in {v}"))
+}
+fn u32_(v: &Value, k: &str) -> u32 {
+    u32::try_from(u(v, k)).unwrap()
+}
+fn i(v: &Value, k: &str) -> i64 {
+    v[k].as_i64()
+        .unwrap_or_else(|| panic!("missing integer {k} in {v}"))
+}
+fn b(v: &Value, k: &str) -> bool {
+    v[k].as_bool()
+        .unwrap_or_else(|| panic!("missing bool {k} in {v}"))
+}
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str()
+        .unwrap_or_else(|| panic!("missing string {k} in {v}"))
+}
+
+/// One machine under replay: applies an event, returns `(output, state)` as JSON.
+trait Machine {
+    fn apply(&mut self, event: &Value) -> Value;
+    fn state(&self) -> Value;
+}
+
+impl Machine for SlotState {
+    fn apply(&mut self, e: &Value) -> Value {
+        match s(e, "type") {
+            "observe" => json!({ "freeSlots": self.free_slots(), "isDrained": self.is_drained() }),
+            "requestedBatchSize" => {
+                json!({ "requestedBatchSize": self.requested_batch_size(u32_(e, "permitted")) })
+            }
+            "reserve" => json!({ "taken": self.reserve(u32_(e, "count")) }),
+            "release" => json!({ "wakePoller": self.release(u32_(e, "count")) }),
+            "markStopped" => {
+                self.mark_stopped();
+                json!({})
+            }
+            t => panic!("unknown slots event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        json!({ "capacity": self.capacity, "inFlight": self.in_flight, "stopped": self.stopped })
+    }
+}
+
+fn rpc_kind(name: &str) -> RpcKind {
+    match name {
+        "activate" => RpcKind::Activate,
+        "complete" => RpcKind::Complete,
+        "fail" => RpcKind::Fail,
+        "throw" => RpcKind::Throw,
+        other => panic!("unknown rpc {other}"),
+    }
+}
+
+impl Machine for Aimd {
+    fn apply(&mut self, e: &Value) -> Value {
+        match s(e, "type") {
+            "observe" => json!({}),
+            "backpressure" => {
+                self.on_backpressure();
+                json!({})
+            }
+            "healthy" => {
+                self.on_healthy();
+                json!({})
+            }
+            "admits" => {
+                let rpc = rpc_kind(s(e, "rpc"));
+                json!({
+                    "usesBackpressureGate": uses_backpressure_gate(rpc),
+                    "admitted": self.admits(rpc, u32_(e, "outstanding")),
+                })
+            }
+            t => panic!("unknown backpressure event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        json!({
+            "minLimit": self.min_limit,
+            "maxLimit": self.max_limit,
+            "currentLimit": self.current_limit,
+            "healthyStreak": self.healthy_streak,
+            "recoveryWindow": self.recovery_window,
+            "observeOnly": self.observe_only,
+        })
+    }
+}
+
+impl Machine for Lease {
+    fn apply(&mut self, e: &Value) -> Value {
+        match s(e, "type") {
+            "observe" => json!({ "maySettle": self.may_settle() }),
+            "settle" => {
+                // The kind is an argument of `Settle`; every kind settles the same way.
+                assert!(matches!(s(e, "kind"), "complete" | "fail" | "throw"));
+                json!({ "permitted": self.settle() })
+            }
+            "expire" => {
+                self.expire();
+                json!({})
+            }
+            t => panic!("unknown lease event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        let lease = match self {
+            Lease::Held => "held",
+            Lease::Lost => "lost",
+            Lease::Settled => "settled",
+        };
+        json!({ "lease": lease })
+    }
+}
+
+/// The stateless retry machine, with the case's `initial` parameters.
+struct Retry(Value);
+
+impl Machine for Retry {
+    fn apply(&mut self, e: &Value) -> Value {
+        let init = &self.0;
+        match s(e, "type") {
+            "classifyStatus" => {
+                let status = i32::try_from(i(e, "status")).unwrap();
+                json!({
+                    "isRetryable": is_retryable_status(status),
+                    "isBackpressure": is_backpressure_status(status),
+                })
+            }
+            "classifyJobCommand" => {
+                let status = i32::try_from(i(e, "status")).unwrap();
+                let sent = b(e, "requestSent");
+                json!({
+                    "retryable": is_job_command_retryable(status, sent),
+                    "outcomeUnknown": is_job_command_outcome_unknown(status, sent),
+                })
+            }
+            "retryDelay" => json!({
+                "delayMs": retry_delay_ms(u32_(e, "attempt"), u(init, "baseMs"), u(init, "maxDelayMs")),
+            }),
+            "step" => {
+                let d = step(StepInput {
+                    class: match s(init, "class") {
+                        "ordinary" => CallClass::Ordinary,
+                        "jobCommand" => CallClass::Job,
+                        other => panic!("unknown class {other}"),
+                    },
+                    attempt: u32_(e, "attempt"),
+                    status: i32::try_from(i(e, "status")).unwrap(),
+                    request_sent: b(e, "requestSent"),
+                    max_attempts: u32_(init, "maxAttempts"),
+                    base_ms: u(init, "baseMs"),
+                    max_delay_ms: u(init, "maxDelayMs"),
+                    command: match s(e, "command") {
+                        "complete" => RetryCommand::Complete,
+                        "fail" => RetryCommand::Fail,
+                        "throw" => RetryCommand::Throw,
+                        other => panic!("unknown command {other}"),
+                    },
+                    fenced: b(e, "fenced"),
+                    saw_unknown: b(e, "sawUnknown"),
+                    within_cutoff: b(e, "withinCutoff"),
+                });
+                json!({
+                    "action": match d.action {
+                        RetryAction::Done => "done",
+                        RetryAction::Retry => "retry",
+                        RetryAction::GiveUp => "giveUp",
+                    },
+                    "reason": match d.reason {
+                        GiveUpReason::None => "none",
+                        GiveUpReason::Exhausted => "exhausted",
+                        GiveUpReason::OutcomeUnknown => "outcomeUnknown",
+                        GiveUpReason::NotFound => "notFound",
+                        GiveUpReason::Terminal => "terminal",
+                    },
+                    "delayMs": d.delay_ms,
+                    "nextAttempt": d.next_attempt,
+                })
+            }
+            t => panic!("unknown retry event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        json!({})
+    }
+}
+
+fn severity(s: Severity) -> &'static str {
+    match s {
+        Severity::Healthy => "healthy",
+        Severity::Soft => "soft",
+        Severity::Severe => "severe",
+    }
+}
+
+impl Machine for HttpGate {
+    fn apply(&mut self, e: &Value) -> Value {
+        match s(e, "type") {
+            "observe" => {
+                let snap = self.snapshot();
+                json!({
+                    "unlimited": self.unlimited,
+                    "permitsMax": snap.permits_max,
+                    "inFlight": self.in_flight,
+                    "severity": severity(snap.severity),
+                    "consecutive": snap.consecutive,
+                })
+            }
+            "acquire" => {
+                let (acquired, token) = self.acquire();
+                json!({
+                    "acquired": acquired,
+                    "token": { "counted": token.counted, "generation": token.generation },
+                })
+            }
+            "release" => {
+                // The event names the token as it was before the call.
+                let mut token = PermitToken {
+                    counted: b(e, "counted"),
+                    generation: u(e, "generation"),
+                };
+                self.release(&mut token);
+                json!({ "token": { "counted": token.counted, "generation": token.generation } })
+            }
+            "backpressure" => {
+                self.on_backpressure(u(e, "nowMs"));
+                json!({})
+            }
+            "healthy" => {
+                self.on_healthy(u(e, "nowMs"));
+                json!({})
+            }
+            t => panic!("unknown httpGate event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        json!({
+            "observeOnly": self.observe_only,
+            "unlimited": self.unlimited,
+            "permitsMax": self.permits_max,
+            "inFlight": self.in_flight,
+            "carried": self.carried,
+            "floor": self.floor,
+            "bootstrap": self.bootstrap,
+            "severity": severity(self.severity),
+            "consecutive": self.consecutive,
+            "lastEventMs": self.last_event_ms,
+            "lastRecoverMs": self.last_recover_ms,
+            "healthySinceMs": self.healthy_since_ms,
+            "hasHealthySince": self.has_healthy_since,
+            "generation": self.generation,
+        })
+    }
+}
+
+/// The stateless handler machine.
+struct Handler;
+
+fn handler_command(c: HandlerCommand) -> &'static str {
+    match c {
+        HandlerCommand::None => "none",
+        HandlerCommand::Complete => "complete",
+        HandlerCommand::Fail => "fail",
+        HandlerCommand::Throw => "throw",
+    }
+}
+
+impl Machine for Handler {
+    fn apply(&mut self, e: &Value) -> Value {
+        assert_eq!(s(e, "type"), "decide");
+        let d = decide_handler(
+            match s(e, "outcome") {
+                "returned" => HandlerOutcome::Returned,
+                "raised" => HandlerOutcome::Raised,
+                "commandError" => HandlerOutcome::CommandError,
+                other => panic!("unknown outcome {other}"),
+            },
+            match s(e, "kind") {
+                "complete" => SettlementKind::Complete,
+                "leave" => SettlementKind::Leave,
+                "fail" => SettlementKind::Fail,
+                "throw" => SettlementKind::Throw,
+                other => panic!("unknown kind {other}"),
+            },
+            b(e, "ledgerTerminal"),
+            u32_(e, "jobRetries"),
+            i(e, "askedRetries"),
+        );
+        json!({
+            "command": handler_command(d.command),
+            "retries": d.retries,
+            "reason": match d.reason {
+                HandlerReason::Apply => "apply",
+                HandlerReason::Leave => "leave",
+                HandlerReason::SkipLedger => "skipLedger",
+                HandlerReason::CommandError => "commandError",
+            },
+            "suppressed": handler_command(d.suppressed),
+        })
+    }
+    fn state(&self) -> Value {
+        json!({})
+    }
+}
+
+impl Machine for CommandSettle {
+    fn apply(&mut self, e: &Value) -> Value {
+        let event = match s(e, "type") {
+            "send" => SettleEvent::Send,
+            "ackOk" => SettleEvent::AckOk,
+            "ackRejected" => SettleEvent::AckRejected,
+            "ackNotApplied" => SettleEvent::AckNotApplied,
+            "errorBeforeSend" => SettleEvent::ErrorBeforeSend,
+            "errorAfterSend" => SettleEvent::ErrorAfterSend,
+            "duplicateAck" => SettleEvent::DuplicateAck,
+            "ackForUnknownCommand" => SettleEvent::AckForUnknownCommand,
+            "fallbackToRest" => SettleEvent::FallbackToRest,
+            "abandon" => SettleEvent::Abandon,
+            "tick" => SettleEvent::Tick {
+                elapsed_ms: u(e, "elapsedMs"),
+            },
+            other => panic!("unknown settle event {other}"),
+        };
+        let out = self.step(event);
+        json!({
+            "releaseSlot": out.release_slot,
+            "countCompleted": out.count_completed,
+            "ignored": out.ignored,
+            "countsAsCompleted": self.counts_as_completed(),
+            "mayReleaseSlot": self.may_release_slot(),
+            "maySend": self.may_send(),
+            "mayRetry": self.may_retry(),
+        })
+    }
+    fn state(&self) -> Value {
+        json!({
+            "phase": match self.phase {
+                SettlePhase::Pending => "pending",
+                SettlePhase::Sent => "sent",
+                SettlePhase::Confirmed => "confirmed",
+                SettlePhase::Rejected => "rejected",
+                SettlePhase::Unknown => "unknown",
+            },
+            "transport": match self.transport {
+                SettleTransport::Rest => "rest",
+                SettleTransport::Falcon => "falcon",
+            },
+            "attempted": self.attempted,
+            "released": self.released,
+            "completed": self.completed,
+        })
+    }
+}
+
+fn aimd_from(init: &Value) -> Aimd {
+    Aimd::new(
+        u32_(init, "minLimit"),
+        u32_(init, "maxLimit"),
+        u32_(init, "recoveryWindow"),
+        init.get("observeOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
+fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
+    match machine {
+        "slots" => Box::new(SlotState::new(u32_(init, "capacity"))),
+        "backpressure" | "rpcGate" => Box::new(aimd_from(init)),
+        "lease" => Box::new(Lease::Held),
+        "retry" => Box::new(Retry(init.clone())),
+        "httpGate" => Box::new(HttpGate::new(b(init, "observeOnly"))),
+        "handler" => Box::new(Handler),
+        "settle" => Box::new(CommandSettle::new(
+            match s(init, "transport") {
+                "rest" => SettleTransport::Rest,
+                "falcon" => SettleTransport::Falcon,
+                other => panic!("unknown transport {other}"),
+            },
+            u(init, "ackTimeoutMs"),
+        )),
+        other => panic!("unknown machine {other}"),
+    }
+}
+
+/// `generation` is optional in an http-gate state; absent means 0.
+fn normalise_state(machine: &str, mut expected: Value) -> Value {
+    if machine == "httpGate" {
+        if let Some(obj) = expected.as_object_mut() {
+            obj.entry("generation").or_insert(json!(0));
+        }
+    }
+    expected
+}
+
+#[test]
+fn every_golden_trace_replays_against_the_kernel() {
+    let mut steps = 0usize;
+    for (file, text) in TRACES {
+        let doc: Value = serde_json::from_str(text).expect("trace is JSON");
+        let machine = s(&doc, "machine");
+        let cases = doc["cases"].as_array().expect("cases[]");
+        assert!(!cases.is_empty(), "{file}: no cases");
+        for case in cases {
+            let name = s(case, "name");
+            let mut m = construct(machine, &case["initial"]);
+            for (n, st) in case["steps"].as_array().expect("steps[]").iter().enumerate() {
+                let output = m.apply(&st["event"]);
+                assert_eq!(
+                    output, st["output"],
+                    "{file} / {name} step {n}: output for event {}",
+                    st["event"]
+                );
+                assert_eq!(
+                    m.state(),
+                    normalise_state(machine, st["state"].clone()),
+                    "{file} / {name} step {n}: state after event {}",
+                    st["event"]
+                );
+                steps += 1;
+            }
+        }
+    }
+    assert!(steps > 0);
+}
+
+/// Every vendored trace file is replayed: a new file upstream must be added to `TRACES`.
+#[test]
+fn every_vendored_trace_file_is_replayed() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contract/traces");
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    on_disk.sort();
+    let mut replayed: Vec<String> = TRACES.iter().map(|(f, _)| f.to_string()).collect();
+    replayed.sort();
+    assert_eq!(on_disk, replayed);
+}

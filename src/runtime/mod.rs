@@ -7,6 +7,7 @@ pub mod client;
 pub mod clock;
 mod command_ledger;
 pub mod config;
+mod contract;
 pub mod errors;
 pub mod eventual;
 pub mod facade_generated;
