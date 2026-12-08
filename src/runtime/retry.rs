@@ -59,8 +59,7 @@ pub(crate) fn is_retryable(err: &CamundaError) -> bool {
 /// (`Is_Job_Command_Retryable`).
 #[cfg(test)]
 pub(crate) fn is_job_command_retryable(err: &CamundaError) -> bool {
-    call_status(err)
-        .is_some_and(|(status, sent)| contract::is_job_command_retryable(status, sent))
+    call_status(err).is_some_and(|(status, sent)| contract::is_job_command_retryable(status, sent))
 }
 
 /// Whether a failed job command's outcome is unknown: the server (or the network) failed
@@ -228,8 +227,7 @@ where
             fenced: policy.fenced,
             saw_unknown,
             // `within-lease` needs a known deadline: without one it behaves as `off`.
-            within_cutoff: within_lease
-                && stop_at_ms.is_some_and(|stop| wall_millis(clock) < stop),
+            within_cutoff: within_lease && stop_at_ms.is_some_and(|stop| wall_millis(clock) < stop),
         });
         saw_unknown |= unknown;
         lease_bound |= unknown && unknown_retry_bounded;

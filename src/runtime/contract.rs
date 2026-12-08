@@ -332,10 +332,8 @@ pub(crate) fn step(i: StepInput) -> RetryDecision {
         let unknown_status = is_job_command_outcome_unknown(i.status, i.request_sent);
         let not_applied = is_job_command_retryable(i.status, i.request_sent);
         let unknown_now = i.saw_unknown || unknown_status;
-        let may_send_retry = i.command == RetryCommand::Complete
-            || i.fenced
-            || !unknown_now
-            || i.within_cutoff;
+        let may_send_retry =
+            i.command == RetryCommand::Complete || i.fenced || !unknown_now || i.within_cutoff;
         if attempt > 1 && (i.status == 404 || (i.status == 409 && i.fenced)) {
             return success;
         }

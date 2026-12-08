@@ -454,7 +454,12 @@ fn every_golden_trace_replays_against_the_kernel() {
         for case in cases {
             let name = s(case, "name");
             let mut m = construct(machine, &case["initial"]);
-            for (n, st) in case["steps"].as_array().expect("steps[]").iter().enumerate() {
+            for (n, st) in case["steps"]
+                .as_array()
+                .expect("steps[]")
+                .iter()
+                .enumerate()
+            {
                 let output = m.apply(&st["event"]);
                 assert_eq!(
                     output, st["output"],
