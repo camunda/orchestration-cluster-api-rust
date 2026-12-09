@@ -1,6 +1,10 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", ":semanticCommitTypeAll(chore)"],
+  "extends": [
+    "config:recommended",
+    ":semanticCommitTypeAll(chore)",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
   "semanticCommits": "enabled",
   "baseBranchPatterns": ["main", "/^stable\\/.+$/"],
   "rebaseWhen": "behind-base-branch",
@@ -20,6 +24,11 @@
       "description": "Auto-merge minor and patch updates once CI is green.",
       "matchUpdateTypes": ["minor", "patch"],
       "automerge": true
+    },
+    {
+      "description": "Pause HashiCorp updates while the release key compromise is unconfirmed. Remove when HashiCorp confirms its release keys are rotated: https://www.aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk",
+      "matchPackageNames": ["hashicorp/**"],
+      "enabled": false
     }
   ],
   "vulnerabilityAlerts": {
