@@ -26,7 +26,7 @@ permissions:
 jobs:
   commitlint:
     if: github.event_name == 'pull_request'
-    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@a05f3face015d594983a11320c40408196b07e3e # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@7630ca5ec4ddad99f669eba094d80e73d87a714f # v1
 
   build:
     runs-on: ubuntu-latest
@@ -103,7 +103,7 @@ jobs:
         run: make docs-md
 
       - name: Check example coverage
-        uses: camunda/sdk-infra/actions/check-example-coverage@a05f3face015d594983a11320c40408196b07e3e # v1
+        uses: camunda/sdk-infra/actions/check-example-coverage@7630ca5ec4ddad99f669eba094d80e73d87a714f # v1
         with:
           spec: external-spec/bundled/rest-api.bundle.json
           operation-map: examples/operation-map.json
