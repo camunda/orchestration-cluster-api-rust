@@ -26,7 +26,7 @@ permissions:
 jobs:
   commitlint:
     if: github.event_name == 'pull_request'
-    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@a05f3face015d594983a11320c40408196b07e3e # v1
 
   build:
     runs-on: ubuntu-latest
@@ -103,7 +103,7 @@ jobs:
         run: make docs-md
 
       - name: Check example coverage
-        uses: camunda/sdk-infra/actions/check-example-coverage@v1
+        uses: camunda/sdk-infra/actions/check-example-coverage@a05f3face015d594983a11320c40408196b07e3e # v1
         with:
           spec: external-spec/bundled/rest-api.bundle.json
           operation-map: examples/operation-map.json
@@ -172,7 +172,7 @@ jobs:
 
       - name: Upload drift patch
         if: steps.drift.outputs.drift == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: generation-drift
           path: _generation-drift.patch
