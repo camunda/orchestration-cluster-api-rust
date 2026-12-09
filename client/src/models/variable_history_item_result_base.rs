@@ -26,13 +26,13 @@ pub struct VariableHistoryItemResultBase {
     /// The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance where the variable is directly defined.
     #[serde(rename = "scopeKey")]
     pub scope_key: Box<models::ScopeKey>,
-    /// The key of the element instance that caused this change, if any.
+    /// The key of the element instance that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     #[serde(
         rename = "elementInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub element_instance_key: Option<Box<models::ElementInstanceKey>>,
-    /// The model-defined id of the element that caused this change, if any.
+    /// The model-defined id of the element that caused this change, if any. This can belong to a different process instance than the variable, for example the parent's call activity for `CALL_ACTIVITY_INPUT`.
     #[serde(rename = "elementId", deserialize_with = "Option::deserialize")]
     pub element_id: Option<models::ElementId>,
     /// The key of the process instance of this variable.
