@@ -1682,6 +1682,15 @@ class MultiValueDiscriminatorsTest(unittest.TestCase):
             list(hook_21_multi_value_discriminators.multi_value_mappings(self._SCHEMAS)), ["Op"]
         )
 
+    def test_rejects_values_that_need_escaping_in_a_rust_literal(self):
+        for value in ('phase"two', "phase\\two"):
+            schemas = json.loads(json.dumps(self._SCHEMAS))
+            schemas["Op"]["discriminator"]["mapping"][value] = "#/components/schemas/Shared"
+            models, ctx = _make_models({"op.rs": self._ENUM})
+            ctx.schemas = schemas
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "quote or backslash"):
+                hook_21_multi_value_discriminators.run(ctx)
+
     def test_fails_when_no_variant_wraps_the_shared_member(self):
         with self.assertRaisesRegex(RuntimeError, "no variant wrapping Shared"):
             self._run(self._ENUM.replace("models::Shared", "models::Renamed"))

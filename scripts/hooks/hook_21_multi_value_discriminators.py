@@ -82,6 +82,12 @@ def add_missing_variants(text: str, enum_name: str, tag: str, mapping: dict[str,
         return text
 
     for value, member in missing:
+        if '"' in value or "\\" in value:
+            # Written verbatim into a Rust string literal, so an escape would change it.
+            raise RuntimeError(
+                f"{NAME}: {enum_name} discriminator value {value!r} contains a quote or "
+                f"backslash, which this hook does not escape. Update {__name__}."
+            )
         anchors = [v for v in variants if v.group("member") == member]
         if not anchors:
             raise RuntimeError(
