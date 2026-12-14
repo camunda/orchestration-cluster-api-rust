@@ -99,6 +99,9 @@ pub struct UserTaskResult {
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
     #[serde(rename = "tags")]
     pub tags: Vec<String>,
+    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Get variable (`GET /v2/variables/{variableKey}`) with the `variableKey` of the entry.
+    #[serde(rename = "variables")]
+    pub variables: Vec<models::VariableSearchResult>,
 }
 
 impl UserTaskResult {
@@ -130,6 +133,7 @@ impl UserTaskResult {
         business_id: Option<models::BusinessId>,
         form_key: Option<models::FormKey>,
         tags: Vec<String>,
+        variables: Vec<models::VariableSearchResult>,
     ) -> UserTaskResult {
         UserTaskResult {
             name,
@@ -167,6 +171,7 @@ impl UserTaskResult {
                 None
             },
             tags,
+            variables,
         }
     }
 }

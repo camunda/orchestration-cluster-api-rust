@@ -19,7 +19,7 @@ pub struct ProcessDefinitionResumptionVersionResult {
     /// The version of the process definition.
     #[serde(rename = "processDefinitionVersion")]
     pub process_definition_version: i32,
-    /// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+    /// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
     #[serde(rename = "outcome")]
     pub outcome: Outcome,
 }
@@ -37,7 +37,7 @@ impl ProcessDefinitionResumptionVersionResult {
         }
     }
 }
-/// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+/// `RESUMED` if the version was suspended and is now active again. The resumption applies to all partitions shortly after the response. `ALREADY_RESUMED` if the version was already active, so its state is unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its suspended process instances are still resumed by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Outcome {
     #[serde(rename = "RESUMED")]

@@ -823,6 +823,7 @@ Class | Method | HTTP request | Description
  - [ProcessDefinitionElementStatisticsQuery](docs/ProcessDefinitionElementStatisticsQuery.md)
  - [ProcessDefinitionElementStatisticsQueryResult](docs/ProcessDefinitionElementStatisticsQueryResult.md)
  - [ProcessDefinitionFilter](docs/ProcessDefinitionFilter.md)
+ - [ProcessDefinitionFilterFields](docs/ProcessDefinitionFilterFields.md)
  - [ProcessDefinitionIdFilterProperty](docs/ProcessDefinitionIdFilterProperty.md)
  - [ProcessDefinitionInstanceStatisticsQuery](docs/ProcessDefinitionInstanceStatisticsQuery.md)
  - [ProcessDefinitionInstanceStatisticsQueryResult](docs/ProcessDefinitionInstanceStatisticsQueryResult.md)

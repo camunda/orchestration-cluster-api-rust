@@ -19,7 +19,7 @@ pub struct ProcessDefinitionSuspensionVersionResult {
     /// The version of the process definition.
     #[serde(rename = "processDefinitionVersion")]
     pub process_definition_version: i32,
-    /// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+    /// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
     #[serde(rename = "outcome")]
     pub outcome: Outcome,
 }
@@ -37,7 +37,7 @@ impl ProcessDefinitionSuspensionVersionResult {
         }
     }
 }
-/// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
+/// `SUSPENDED` if the version was active and is now suspended. The suspension applies to all partitions shortly after the response. `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. `DRAINING` if it is being deleted and is left unchanged. With `includeProcessInstances`, its process instances are still suspended by the batch operation. This only occurs when the request selects by ID without a version; selecting a single draining version is rejected with 409.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Outcome {
     #[serde(rename = "SUSPENDED")]
