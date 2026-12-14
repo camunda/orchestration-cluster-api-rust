@@ -1,3 +1,10 @@
+## [10.1.2](https://github.com/camunda/orchestration-cluster-api-rust/compare/v10.1.1...v10.1.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* decode every discriminator value mapped to a shared schema (stable/10) ([#317](https://github.com/camunda/orchestration-cluster-api-rust/issues/317)) ([0397f6b](https://github.com/camunda/orchestration-cluster-api-rust/commit/0397f6b546ef1e6390df461e1118e04543fdaa64))
+
 ## [10.1.1](https://github.com/camunda/orchestration-cluster-api-rust/compare/v10.1.0...v10.1.1) (2026-12-07)
 
 
