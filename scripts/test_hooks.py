@@ -1682,6 +1682,19 @@ class MultiValueDiscriminatorsTest(unittest.TestCase):
             list(hook_21_multi_value_discriminators.multi_value_mappings(self._SCHEMAS)), ["Op"]
         )
 
+    def test_an_empty_value_is_added_once(self):
+        schemas = json.loads(json.dumps(self._SCHEMAS))
+        schemas["Op"]["discriminator"]["mapping"][""] = "#/components/schemas/Shared"
+        models, ctx = _make_models({"op.rs": self._ENUM})
+        ctx.schemas = schemas
+        hook_21_multi_value_discriminators.run(ctx)
+        once = (models / "op.rs").read_text(encoding="utf-8")
+        hook_21_multi_value_discriminators.run(ctx)
+        twice = (models / "op.rs").read_text(encoding="utf-8")
+        self.assertEqual(twice, once)
+        self.assertEqual(once.count('#[serde(rename = "")]'), 1)
+        self.assertIn("    Variant(Box<models::Shared>),\n", once)
+
     def test_rejects_values_that_need_escaping_in_a_rust_literal(self):
         for value in ('phase"two', "phase\\two"):
             schemas = json.loads(json.dumps(self._SCHEMAS))

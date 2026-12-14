@@ -33,7 +33,7 @@ NUMBER = 21
 NAME = "multi-value-discriminators"
 
 _VARIANT_RE = re.compile(
-    r'^(?P<indent>[ \t]*)#\[serde\(rename\s*=\s*"(?P<value>[^"]+)"\)\]\s*\n'
+    r'^(?P<indent>[ \t]*)#\[serde\(rename\s*=\s*"(?P<value>[^"]*)"\)\]\s*\n'
     r"[ \t]*(?P<ident>\w+)\(\s*Box<\s*models::(?P<member>\w+)\s*>\s*\),?[ \t]*\n",
     re.MULTILINE,
 )
