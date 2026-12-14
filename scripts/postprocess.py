@@ -26,6 +26,7 @@ Hooks (in order):
   16 operation-servers           honor path-item `servers` overrides (cluster-admin paths skip the /v2 base)
   17 scalar-allof-wrappers       rewrite enum-backed `*ExactMatch` empty structs as transparent newtypes
   18 untagged-variant-ordering   order untagged enum variants by specificity so a superset variant wins
+  21 multi-value-discriminators  add a variant for every discriminator value mapped to a shared member schema
 
 Usage:
     python3 scripts/postprocess.py --client-dir client \\

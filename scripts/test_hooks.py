@@ -19,6 +19,7 @@ single instance that prompted it.
 from __future__ import annotations
 
 import ast
+import json
 import re
 import tempfile
 import unittest
@@ -34,7 +35,8 @@ from scripts.hooks import hook_15_rfc3339_datetime_query
 from scripts.hooks import hook_16_operation_servers
 from scripts.hooks import hook_17_scalar_allof_wrappers
 from scripts.hooks import hook_18_untagged_variant_ordering
-from scripts.hooks.common import Context
+from scripts.hooks import hook_21_multi_value_discriminators
+from scripts.hooks.common import Context, snake_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
@@ -1411,6 +1413,125 @@ class EveryUntaggedEnumTriesSupersetFirstTest(unittest.TestCase):
                 offenders.append(f"{m.group(1)}: {list(zip(inners, counts))}")
         self.assertGreater(checked, 0, "guard found no multi-variant untagged enums")
         self.assertEqual(offenders, [])
+
+
+class MultiValueDiscriminatorsTest(unittest.TestCase):
+    """hook_21: every discriminator value mapped to a shared member gets its own variant."""
+
+    _ENUM = (
+        "#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]\n"
+        '#[serde(tag = "op")]\n'
+        "pub enum Op {\n"
+        '    #[serde(rename = "aOne")]\n'
+        "    AOne(Box<models::Shared>),\n"
+        '    #[serde(rename = "Other")]\n'
+        "    Other(Box<models::OtherOp>),\n"
+        "}\n"
+        "\n"
+        "impl Default for Op {\n"
+        "    fn default() -> Self {\n"
+        "        Self::AOne(Default::default())\n"
+        "    }\n"
+        "}\n"
+    )
+    _SCHEMAS = {
+        "Op": {
+            "oneOf": [{"$ref": "#/components/schemas/Shared"}, {"$ref": "#/components/schemas/OtherOp"}],
+            "discriminator": {
+                "propertyName": "op",
+                "mapping": {
+                    "aOne": "#/components/schemas/Shared",
+                    "Other": "#/components/schemas/OtherOp",
+                    "a-two": "#/components/schemas/Shared",
+                    "AThree": "#/components/schemas/Shared",
+                },
+            },
+        },
+        "Single": {
+            "oneOf": [{"$ref": "#/components/schemas/OtherOp"}],
+            "discriminator": {"propertyName": "op", "mapping": {"x": "#/components/schemas/OtherOp"}},
+        },
+    }
+
+    def _run(self, enum_text: str) -> str:
+        models, ctx = _make_models({"op.rs": enum_text})
+        ctx.schemas = self._SCHEMAS
+        hook_21_multi_value_discriminators.run(ctx)
+        return (models / "op.rs").read_text(encoding="utf-8")
+
+    def test_adds_a_variant_per_shared_value_after_the_generated_one(self):
+        out = self._run(self._ENUM)
+        self.assertIn(
+            '    #[serde(rename = "aOne")]\n'
+            "    AOne(Box<models::Shared>),\n"
+            '    #[serde(rename = "a-two")]\n'
+            "    ATwo(Box<models::Shared>),\n"
+            '    #[serde(rename = "AThree")]\n'
+            "    AThree(Box<models::Shared>),\n"
+            '    #[serde(rename = "Other")]\n',
+            out,
+        )
+        self.assertIn("Self::AOne(Default::default())", out)
+
+    def test_is_idempotent(self):
+        once = self._run(self._ENUM)
+        self.assertEqual(self._run(once), once)
+
+    def test_only_selects_schemas_with_a_shared_member(self):
+        self.assertEqual(
+            list(hook_21_multi_value_discriminators.multi_value_mappings(self._SCHEMAS)), ["Op"]
+        )
+
+    def test_an_empty_value_is_added_once(self):
+        schemas = json.loads(json.dumps(self._SCHEMAS))
+        schemas["Op"]["discriminator"]["mapping"][""] = "#/components/schemas/Shared"
+        models, ctx = _make_models({"op.rs": self._ENUM})
+        ctx.schemas = schemas
+        hook_21_multi_value_discriminators.run(ctx)
+        once = (models / "op.rs").read_text(encoding="utf-8")
+        hook_21_multi_value_discriminators.run(ctx)
+        twice = (models / "op.rs").read_text(encoding="utf-8")
+        self.assertEqual(twice, once)
+        self.assertEqual(once.count('#[serde(rename = "")]'), 1)
+        self.assertIn("    Variant(Box<models::Shared>),\n", once)
+
+    def test_rejects_values_that_need_escaping_in_a_rust_literal(self):
+        for value in ('phase"two', "phase\\two"):
+            schemas = json.loads(json.dumps(self._SCHEMAS))
+            schemas["Op"]["discriminator"]["mapping"][value] = "#/components/schemas/Shared"
+            models, ctx = _make_models({"op.rs": self._ENUM})
+            ctx.schemas = schemas
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "quote or backslash"):
+                hook_21_multi_value_discriminators.run(ctx)
+
+    def test_fails_when_no_variant_wraps_the_shared_member(self):
+        with self.assertRaisesRegex(RuntimeError, "no variant wrapping Shared"):
+            self._run(self._ENUM.replace("models::Shared", "models::Renamed"))
+
+
+class EveryMappedDiscriminatorHasAVariantTest(unittest.TestCase):
+    """Guard over the real generated client: every value in every `oneOf` discriminator
+    mapping of the bundled spec is a `#[serde(rename = ...)]` variant of its enum."""
+
+    def test_every_mapped_value_has_a_variant(self):
+        spec_path = _REPO_ROOT / "external-spec" / "bundled" / "rest-api.bundle.json"
+        if not _MODELS_DIR.exists() or not spec_path.exists():
+            self.skipTest("generated client or bundled spec is not present")
+        schemas = json.loads(spec_path.read_text(encoding="utf-8"))["components"]["schemas"]
+        missing = []
+        for name, schema in schemas.items():
+            disc = (schema.get("discriminator") or {}) if isinstance(schema, dict) else {}
+            if "oneOf" not in schema or not disc.get("mapping"):
+                continue
+            path = _MODELS_DIR / f"{snake_case(name)}.rs"
+            # A single-member `oneOf` is collapsed into its member, with no union enum.
+            if not path.exists() or not _TAG_RE.search(path.read_text(encoding="utf-8")):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for value in disc["mapping"]:
+                if f'#[serde(rename = "{value}")]' not in text:
+                    missing.append(f"{name}: {value}")
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 pub enum ClusterRestoreOperation {
     #[serde(rename = "UpdateIncarnationNumberOperation")]
     UpdateIncarnationNumberOperation(Box<models::ClusterRestoreBrokerOperation>),
+    #[serde(rename = "SchemaInitializationOperation")]
+    SchemaInitializationOperation(Box<models::ClusterRestoreBrokerOperation>),
+    #[serde(rename = "UpdateRoutingState")]
+    UpdateRoutingState(Box<models::ClusterRestoreBrokerOperation>),
     #[serde(rename = "PartitionPreRestoreOperation")]
     PartitionPreRestoreOperation(Box<models::ClusterRestorePartitionOperation>),
     #[serde(rename = "PartitionRestoreOperation")]

@@ -22,7 +22,7 @@ pub struct CreateProcessInstanceResult {
     /// The tenant id of the created process instance.
     #[serde(rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// All the variables visible in the root scope.
+    /// The result variables of the process instance. Only filled when the request sets `awaitCompletion` to `true`; otherwise this is an empty object. Use `fetchVariables` to limit which variables are returned.
     #[serde(rename = "variables")]
     pub variables: std::collections::HashMap<String, serde_json::Value>,
     /// The key of the process definition which was used to create the process instance.

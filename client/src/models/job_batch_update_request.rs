@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// JobBatchUpdateRequest : The filter and changeset for a batch job update operation. The filter defines which jobs are updated; the changeset defines what to update. At least one changeset field must be non-null.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobBatchUpdateRequest {
-    /// The job filter. At least one dimension must be set.
+    /// The job filter. At least one dimension must be set. A property whose `$in` or `$notIn` list contains `null`, or that has no usable value at all (for example, `{\"$in\": []}`), is rejected with a `400 Bad Request` error rather than being silently ignored. An empty list next to another operator (for example, `{\"$eq\": \"1\", \"$in\": []}`) is accepted and the empty list is ignored.
     #[serde(rename = "filter")]
     pub filter: Box<models::JobFilter>,
     /// The fields to update. At least one field must be non-null.
