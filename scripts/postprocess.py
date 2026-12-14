@@ -27,6 +27,7 @@ Hooks (in order):
   17 scalar-allof-wrappers       rewrite enum-backed `*ExactMatch` empty structs as transparent newtypes
   18 untagged-variant-ordering   order untagged enum variants by specificity so a superset variant wins
   19 clearable-date-time         send a cleared date as "" (`Some(None)`) and add `clear_<field>()` accessors
+  21 multi-value-discriminators  add a variant for every discriminator value mapped to a shared member schema
 
 Usage:
     python3 scripts/postprocess.py --client-dir client \\
