@@ -17,9 +17,6 @@ pub struct ProcessDefinitionFilter {
     /// Name of this process definition.
     #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
     pub name: Option<Box<models::StringFilterProperty>>,
-    /// Whether to only return the latest version of each process definition. When using this filter, pagination functionality is limited, you can only paginate forward using `after` and `limit`. The response contains no `startCursor` in the `page`, and requests ignore the `from` and `before` in the `page`. When using this filter, sorting is limited to `processDefinitionId` and `tenantId` fields only.
-    #[serde(rename = "isLatestVersion", skip_serializing_if = "Option::is_none")]
-    pub is_latest_version: Option<bool>,
     /// Resource name of this process definition.
     #[serde(rename = "resourceName", skip_serializing_if = "Option::is_none")]
     pub resource_name: Option<String>,
@@ -50,6 +47,12 @@ pub struct ProcessDefinitionFilter {
     /// Filter by the process definition's state. When not set, process definitions in any state are returned. Set to `ACTIVE` to exclude draining, deleted, and suspended definitions (recommended for most use cases). Set to `DRAINING` to return only definitions that are being deleted but still have active process instances draining. Set to `DELETED` to return only definitions that have been deleted but are still retained in secondary storage. Set to `SUSPENDED` to return only definitions that are suspended: no new process instances can be created from them.
     #[serde(rename = "state", skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
+    /// Whether to only return the latest version of each process definition. When using this filter, pagination functionality is limited, you can only paginate forward using `after` and `limit`. The response contains no `startCursor` in the `page`, and requests ignore the `from` and `before` in the `page`. When using this filter, sorting is limited to `processDefinitionId` and `tenantId` fields only.
+    #[serde(rename = "isLatestVersion", skip_serializing_if = "Option::is_none")]
+    pub is_latest_version: Option<bool>,
+    /// Defines a list of alternative filter groups combined using OR logic. Each object in the array is evaluated independently, and the filter matches if any one of them is satisfied. Each group must contain at least one field.  Top-level fields and the `$or` clause are combined using AND logic, meaning (top-level filters) AND (any of the `$or` filters) must match.  When used together with `isLatestVersion`, the filters are applied first and the latest version is then picked among the matching process definitions. <br> <em>Example:</em>  ```json {   \"isLatestVersion\": true,   \"$or\": [     { \"processDefinitionId\": { \"$like\": \"*invoice*\" } },     { \"name\": { \"$like\": \"*invoice*\" } }   ] } ``` This matches process definitions whose <code>processDefinitionId</code> or <code>name</code> contains <em>invoice</em>.
+    #[serde(rename = "$or", skip_serializing_if = "Option::is_none")]
+    pub dollar_or: Option<Vec<models::ProcessDefinitionFilterFields>>,
 }
 
 impl ProcessDefinitionFilter {
@@ -57,7 +60,6 @@ impl ProcessDefinitionFilter {
     pub fn new() -> ProcessDefinitionFilter {
         ProcessDefinitionFilter {
             name: None,
-            is_latest_version: None,
             resource_name: None,
             version: None,
             version_tag: None,
@@ -66,6 +68,8 @@ impl ProcessDefinitionFilter {
             process_definition_key: None,
             has_start_form: None,
             state: None,
+            is_latest_version: None,
+            dollar_or: None,
         }
     }
 }

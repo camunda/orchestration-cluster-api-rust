@@ -1014,6 +1014,8 @@ pub mod process_definition_element_statistics_query_result;
 pub use self::process_definition_element_statistics_query_result::ProcessDefinitionElementStatisticsQueryResult;
 pub mod process_definition_filter;
 pub use self::process_definition_filter::ProcessDefinitionFilter;
+pub mod process_definition_filter_fields;
+pub use self::process_definition_filter_fields::ProcessDefinitionFilterFields;
 pub mod process_definition_id_filter_property;
 pub use self::process_definition_id_filter_property::ProcessDefinitionIdFilterProperty;
 pub mod process_definition_instance_statistics_query;

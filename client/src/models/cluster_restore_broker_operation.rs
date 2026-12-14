@@ -11,7 +11,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-/// ClusterRestoreBrokerOperation : A restore operation that applies to a broker as a whole, such as the one that updates its incarnation number.
+/// ClusterRestoreBrokerOperation : A restore operation that applies to a broker as a whole: updating its incarnation number, initializing its schema, or updating its routing state.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClusterRestoreBrokerOperation {
     /// The ID of the broker that applies the operation, including its zone if it belongs to one.
@@ -20,7 +20,7 @@ pub struct ClusterRestoreBrokerOperation {
 }
 
 impl ClusterRestoreBrokerOperation {
-    /// A restore operation that applies to a broker as a whole, such as the one that updates its incarnation number.
+    /// A restore operation that applies to a broker as a whole: updating its incarnation number, initializing its schema, or updating its routing state.
     pub fn new(broker_id: String) -> ClusterRestoreBrokerOperation {
         ClusterRestoreBrokerOperation { broker_id }
     }
