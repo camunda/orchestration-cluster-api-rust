@@ -1,0 +1,18 @@
+# Settings for camunda/sdk-infra's agent workflows (example coverage, PR follow-up,
+# release failure analysis). Schema: camunda/sdk-infra schema/sdk-agent.schema.json.
+# The workflows read this file from the base branch or the released commit, so a
+# change here takes effect once it is merged.
+language: rust
+# Commands that define "verified": an agent's commits are published only if all pass.
+verify-commands: |
+  make check
+  python3 "${SDK_INFRA}/scripts/check-example-coverage.py" --spec external-spec/bundled/rest-api.bundle.json --map examples/operation-map.json --examples-dir examples --key-style camelCase
+# Tracked files the verify commands may regenerate.
+verify-artifacts: |
+  Cargo.lock
+# Run before verify-commands by example coverage only: it closes coverage gaps
+# against the live spec. The follow-up and release-fix agents must not refresh it.
+spec-refresh-commands: |
+  make bundle-spec
+spec-refresh-artifacts: |
+  external-spec/bundled/**
