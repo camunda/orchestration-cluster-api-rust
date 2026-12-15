@@ -31,7 +31,7 @@ jobs:
       id-token: write          # mint GitHub OIDC token for Vault JWT auth
       copilot-requests: write  # Copilot CLI auth via GITHUB_TOKEN (billed to the org)
       issues: write            # report the outcome back on the issue
-    uses: camunda/sdk-infra/.github/workflows/sdk-agent-example-coverage.yml@4e1b12d4a6bfafd60da42b21c58b165193c99128 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-agent-example-coverage.yml@1fb40f169af2293cc1e8ccf591ba76ff9fea6c11 # v1
     # Explicit rather than `inherit`: the shared workflow needs only Vault auth,
     # and this job hands the repo to an LLM agent.
     secrets:
@@ -40,22 +40,7 @@ jobs:
       VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
       VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
     with:
-      language: rust
       issue-number: ${{ github.event.issue.number || inputs.issue-number }}
-      # Bundle first: the coverage check reads the spec committed in this repo, so
-      # without a refresh it reports full coverage for operations that only exist
-      # upstream — which is how a run in the Python SDK once closed a real gap as
-      # already covered. `make check` is this repo's own gate; the coverage check is
-      # not a make target here, so it is invoked the same way CI does.
-      verify-commands: |
-        make bundle-spec
-        make check
-        python3 "${SDK_INFRA}/scripts/check-example-coverage.py" --spec external-spec/bundled/rest-api.bundle.json --map examples/operation-map.json --examples-dir examples --key-style camelCase
-      # The refresh above rewrites the bundle; `make check` re-resolves the
-      # lockfile if a new example pulls in a dependency.
-      verify-artifacts: |
-        external-spec/bundled/**
-        Cargo.lock
       extra-instructions: |
         The spec bundle under external-spec/ is a snapshot, not the live upstream spec.
         Run `make bundle-spec` before you trust any coverage result.

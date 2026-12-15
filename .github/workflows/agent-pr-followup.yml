@@ -34,7 +34,7 @@ jobs:
       pull-requests: write     # attempt labels and the outcome comment
       issues: write            # PR comments go through the Issues API
       actions: read            # read the failing run's log
-    uses: camunda/sdk-infra/.github/workflows/sdk-agent-pr-followup.yml@4e1b12d4a6bfafd60da42b21c58b165193c99128 # v1
+    uses: camunda/sdk-infra/.github/workflows/sdk-agent-pr-followup.yml@1fb40f169af2293cc1e8ccf591ba76ff9fea6c11 # v1
     # Explicit rather than `inherit`: the shared workflow needs only Vault auth,
     # and this job hands the repo to an LLM agent.
     secrets:
@@ -43,16 +43,6 @@ jobs:
       VAULT_JWT_ROLE: ${{ secrets.VAULT_JWT_ROLE }}
       VAULT_JWT_AUDIENCE: ${{ secrets.VAULT_JWT_AUDIENCE }}
     with:
-      language: rust
-      # No spec refresh here, unlike the coverage caller: the branch already carries
-      # whatever bundle that run committed, and re-bundling mid-follow-up would move
-      # the target the CI failure was reported against.
-      verify-commands: |
-        make check
-        python3 "${SDK_INFRA}/scripts/check-example-coverage.py" --spec external-spec/bundled/rest-api.bundle.json --map examples/operation-map.json --examples-dir examples --key-style camelCase
-      # `make check` re-resolves the lockfile if a fix pulls in a dependency.
-      verify-artifacts: |
-        Cargo.lock
       extra-instructions: |
         src/runtime/facade_generated.rs and client/ are generated output — do not
         hand-edit them. If a fix needs regeneration, run `make generate`; the runner
