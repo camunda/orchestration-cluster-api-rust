@@ -22,7 +22,7 @@ pub struct UserTaskSearchQuery {
     /// The user task search filters.
     #[serde(rename = "filter", skip_serializing_if = "Option::is_none")]
     pub filter: Option<Box<models::UserTaskFilter>>,
-    /// The names of the variables to return with each user task. It never filters user tasks: every user task that matches the filter is returned, each with the named variables it has, so a user task that has only some or none of them is still returned. An empty array returns an empty `variables` array for every user task. A name repeated in the array still counts toward the limit, and its variable is returned once.  When this is set, the request is rejected with a 400 `INVALID_ARGUMENT` if it names more than 10 variables or if `page.limit` is greater than 100.
+    /// The names of the variables to return with each user task. It never filters user tasks: every user task that matches the filter is returned, each with the named variables it has, so a user task that has only some or none of them is still returned. An empty array returns an empty `variables` array for every user task. A name repeated in the array still counts toward the limit, and its variable is returned once.  The request is rejected with a 400 `INVALID_ARGUMENT` if it names more than 10 variables or if `page.limit` is greater than 100. An empty array is not limited.
     #[serde(rename = "includeVariables", skip_serializing_if = "Option::is_none")]
     pub include_variables: Option<Vec<String>>,
 }
