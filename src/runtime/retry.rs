@@ -1423,7 +1423,7 @@ mod tests {
             let calls = AtomicU32::new(0);
             let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let req = http.post("http://exa mple.invalid:notaport/").body("{}");
+                let req = http.post("https://exa mple.invalid:notaport/").body("{}");
                 async move {
                     req.send()
                         .await
@@ -1447,7 +1447,7 @@ mod tests {
             let calls = AtomicU32::new(0);
             let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let req = http.post("http://exa mple.invalid:notaport/").body("{}");
+                let req = http.post("https://exa mple.invalid:notaport/").body("{}");
                 async move {
                     req.send()
                         .await
