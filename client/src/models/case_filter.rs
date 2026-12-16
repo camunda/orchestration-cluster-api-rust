@@ -38,7 +38,7 @@ pub struct CaseFilter {
     /// The state of the case.
     #[serde(rename = "state", skip_serializing_if = "Option::is_none")]
     pub state: Option<Box<models::CaseStateFilterProperty>>,
-    /// Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries.
+    /// Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries. At most 10 entries are allowed; a request with more is rejected with a 400 `INVALID_ARGUMENT`.
     #[serde(rename = "stages", skip_serializing_if = "Option::is_none")]
     pub stages: Option<Vec<models::CaseStageFilter>>,
 }

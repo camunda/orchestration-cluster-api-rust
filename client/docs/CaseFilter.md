@@ -11,7 +11,7 @@ Name | Type | Description | Notes
 **business_id** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The business id of the case. | [optional]
 **title** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The title of the case. | [optional]
 **state** | Option<[**models::CaseStateFilterProperty**](CaseStateFilterProperty.md)> | The state of the case. | [optional]
-**stages** | Option<[**Vec<models::CaseStageFilter>**](CaseStageFilter.md)> | Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries.  | [optional]
+**stages** | Option<[**Vec<models::CaseStageFilter>**](CaseStageFilter.md)> | Filters cases by their stages. A case matches an entry when at least one of its stages matches all properties of that entry. The case must match all entries. At most 10 entries are allowed; a request with more is rejected with a 400 `INVALID_ARGUMENT`.  | [optional]
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

@@ -88,6 +88,7 @@ Class | Method | HTTP request | Description
 *BatchOperationApi* | [**search_batch_operation_items**](docs/BatchOperationApi.md#search_batch_operation_items) | **POST** /batch-operation-items/search | Search batch operation items
 *BatchOperationApi* | [**search_batch_operations**](docs/BatchOperationApi.md#search_batch_operations) | **POST** /batch-operations/search | Search batch operations
 *BatchOperationApi* | [**suspend_batch_operation**](docs/BatchOperationApi.md#suspend_batch_operation) | **POST** /batch-operations/{batchOperationKey}/suspension | Suspend Batch operation
+*CaseApi* | [**get_case**](docs/CaseApi.md#get_case) | **GET** /cases/{caseKey} | Get case
 *CaseApi* | [**search_cases**](docs/CaseApi.md#search_cases) | **POST** /cases/search | Search cases
 *ClockApi* | [**add_clock**](docs/ClockApi.md#add_clock) | **POST** /clock/add | Add time to internal clock
 *ClockApi* | [**get_clock**](docs/ClockApi.md#get_clock) | **GET** /clock | Get internal clock

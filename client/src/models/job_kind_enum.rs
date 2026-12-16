@@ -23,6 +23,8 @@ pub enum JobKindEnum {
     TaskListener,
     #[serde(rename = "AD_HOC_SUB_PROCESS")]
     AdHocSubProcess,
+    #[serde(rename = "CALL_ACTIVITY_STUB")]
+    CallActivityStub,
 }
 
 impl std::fmt::Display for JobKindEnum {
@@ -32,6 +34,7 @@ impl std::fmt::Display for JobKindEnum {
             Self::ExecutionListener => write!(f, "EXECUTION_LISTENER"),
             Self::TaskListener => write!(f, "TASK_LISTENER"),
             Self::AdHocSubProcess => write!(f, "AD_HOC_SUB_PROCESS"),
+            Self::CallActivityStub => write!(f, "CALL_ACTIVITY_STUB"),
         }
     }
 }
