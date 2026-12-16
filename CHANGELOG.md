@@ -1,3 +1,10 @@
+# [11.0.0-alpha.22](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.21...v11.0.0-alpha.22) (2026-12-16)
+
+
+### Features
+
+* fail fast on 429/503 for initiating calls, with an opt-in retry ([#341](https://github.com/camunda/orchestration-cluster-api-rust/issues/341)) ([13a62ae](https://github.com/camunda/orchestration-cluster-api-rust/commit/13a62aef31d983537bf84c66b2f8620389eda080)), closes [#339](https://github.com/camunda/orchestration-cluster-api-rust/issues/339)
+
 # [11.0.0-alpha.21](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.20...v11.0.0-alpha.21) (2026-12-16)
 
 
