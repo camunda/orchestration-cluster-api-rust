@@ -1,3 +1,10 @@
+# [11.0.0-alpha.21](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.20...v11.0.0-alpha.21) (2026-12-16)
+
+
+### Bug Fixes
+
+* don't auto-retry createProcessInstance after an unknown outcome ([#338](https://github.com/camunda/orchestration-cluster-api-rust/issues/338)) ([c4c70bb](https://github.com/camunda/orchestration-cluster-api-rust/commit/c4c70bb32165d3c44d6e3e28f0a1298b9e536f84)), closes [#337](https://github.com/camunda/orchestration-cluster-api-rust/issues/337)
+
 # [11.0.0-alpha.20](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.19...v11.0.0-alpha.20) (2026-12-16)
 
 
