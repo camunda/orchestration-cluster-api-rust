@@ -581,10 +581,9 @@ where
         let delay_ms = if unknown {
             // A 429 / 503 is only resent with the backpressure opt-in, even when the
             // outcome is unknown (redirected, or classified unknown by a custom client).
-            let backpressure = matches!(
-                &err,
-                CamundaError::Api { status, .. } if contract::is_backpressure_status(i32::from(*status))
-            );
+            let backpressure = err
+                .status()
+                .is_some_and(|s| contract::is_backpressure_status(i32::from(s)));
             if !retry_unknown_outcome
                 || attempt >= max_attempts
                 || (backpressure && !retry_backpressure)
@@ -1516,33 +1515,37 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unknown_outcome_backpressure_honours_backpressure_opt_out() {
         for status in [429u16, 503] {
-            for (retry_bp, expected) in [(false, 1u32), (true, max_attempts(&cfg()))] {
-                let calls = AtomicU32::new(0);
-                let err = with_retry_non_idempotent(
-                    &cfg(),
-                    LIVE.as_ref(),
-                    &Fixed(0.5),
-                    true,
-                    retry_bp,
-                    || {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        async move {
-                            Err::<(), _>(NonIdempotentFailure::Dispatched {
-                                err: CamundaError::Api { status, body: None },
-                                pre_dispatch_known: false,
-                                redirected: true,
-                            })
-                        }
-                    },
-                )
-                .await
-                .expect_err("redirected failure");
-                assert!(err.is_outcome_unknown(), "{status}: {err:?}");
-                assert_eq!(
-                    calls.load(Ordering::SeqCst),
-                    expected,
-                    "{status} bp={retry_bp}"
-                );
+            for wrapped in [false, true] {
+                for (retry_bp, expected) in [(false, 1u32), (true, max_attempts(&cfg()))] {
+                    let calls = AtomicU32::new(0);
+                    let err = with_retry_non_idempotent(
+                        &cfg(),
+                        LIVE.as_ref(),
+                        &Fixed(0.5),
+                        true,
+                        retry_bp,
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                let api = CamundaError::Api { status, body: None };
+                                Err::<(), _>(NonIdempotentFailure::Dispatched {
+                                    // Pre-wrapped OutcomeUnknown (custom client) or redirected.
+                                    err: if wrapped { outcome_unknown(api) } else { api },
+                                    pre_dispatch_known: false,
+                                    redirected: !wrapped,
+                                })
+                            }
+                        },
+                    )
+                    .await
+                    .expect_err("redirected failure");
+                    assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        expected,
+                        "{status} wrapped={wrapped} bp={retry_bp}"
+                    );
+                }
             }
         }
     }
