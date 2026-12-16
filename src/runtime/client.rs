@@ -57,6 +57,10 @@ pub struct CamundaOptions {
     /// Job-command retry rule. When set, it overrides `CAMUNDA_JOB_COMMAND_RETRY_*` from the
     /// environment (and from [`config`](Self::config)); a worker's own setting overrides it.
     pub job_command_retry: Option<JobCommandRetryConfig>,
+    /// Whether non-idempotent calls are resent after an unknown outcome. When set, it
+    /// overrides `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`; a per-call
+    /// [`CreateProcessInstanceOptions::retry_unknown_outcome`] overrides it.
+    pub retry_unknown_outcome: Option<bool>,
 }
 
 impl CamundaOptions {
@@ -96,6 +100,37 @@ impl CamundaOptions {
     /// precedence over `CAMUNDA_JOB_COMMAND_RETRY_*`; a worker's own setting overrides it.
     pub fn with_job_command_retry(mut self, retry: JobCommandRetryConfig) -> Self {
         self.job_command_retry = Some(retry);
+        self
+    }
+
+    /// Resend non-idempotent calls (`createProcessInstance`) after an unknown outcome
+    /// (500/502/504, or a reset after sending). Off by default: such a call fails with
+    /// [`CamundaError::OutcomeUnknown`]. Takes precedence over
+    /// `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`.
+    pub fn with_retry_unknown_outcome(mut self, retry: bool) -> Self {
+        self.retry_unknown_outcome = Some(retry);
+        self
+    }
+}
+
+/// Per-call options for [`CamundaClient::create_process_instance_with_options`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CreateProcessInstanceOptions {
+    /// Resend after an unknown outcome. `None` uses the client setting
+    /// ([`CamundaConfig::retry_unknown_outcome`]); `Some` wins over it and the environment.
+    pub retry_unknown_outcome: Option<bool>,
+}
+
+impl CreateProcessInstanceOptions {
+    /// Create empty options (the client settings apply).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override whether this call is resent after an unknown outcome.
+    pub fn with_retry_unknown_outcome(mut self, retry: bool) -> Self {
+        self.retry_unknown_outcome = Some(retry);
         self
     }
 }
@@ -150,6 +185,9 @@ impl CamundaClient {
         let mut config = CamundaConfig::from_env_with_overrides(&overrides)?;
         if let Some(retry) = options.job_command_retry {
             config.job_command_retry = retry;
+        }
+        if let Some(retry) = options.retry_unknown_outcome {
+            config.retry_unknown_outcome = retry;
         }
         let observes_redirects = options.http_client.is_none();
         // The Falcon command-stream connector must apply the same TLS policy as REST, so
@@ -450,30 +488,87 @@ impl CamundaClient {
 
     /// Create (start) a process instance. The configured default tenant id is applied when
     /// the instruction does not already specify one.
+    ///
+    /// Not-applied failures (429, 503, a connect failure before sending) are retried. An
+    /// **unknown outcome** (500/502/504, or a timeout or reset after sending) is not
+    /// resent, since the instance may already exist: the call fails with
+    /// [`CamundaError::OutcomeUnknown`]. Opt in to resending with
+    /// [`CamundaOptions::with_retry_unknown_outcome`], `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`,
+    /// or per call with [`Self::create_process_instance_with_options`].
     pub async fn create_process_instance(
         &self,
         instruction: models::ProcessInstanceCreationInstruction,
     ) -> Result<models::CreateProcessInstanceResult> {
+        // Injection is idempotent; `_with_options` applies it too.
+        let instruction = self.inject_instance_tenant(instruction);
+        self.create_process_instance_with_options(
+            instruction,
+            CreateProcessInstanceOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Self::create_process_instance`] with per-call options; a per-call
+    /// `retry_unknown_outcome` wins over the client setting and the environment.
+    pub async fn create_process_instance_with_options(
+        &self,
+        instruction: models::ProcessInstanceCreationInstruction,
+        options: CreateProcessInstanceOptions,
+    ) -> Result<models::CreateProcessInstanceResult> {
+        let retry_unknown_outcome = options
+            .retry_unknown_outcome
+            .unwrap_or(self.config.retry_unknown_outcome);
         let instruction = self.inject_instance_tenant(instruction);
 
-        // Falcon upgrade: route the create over the credit-metered command stream.
-        if self.falcon_caps().await.is_some() {
-            if let Some(result) = self.create_process_instance_falcon(&instruction).await? {
-                return Ok(result);
-            }
+        // Each attempt goes over the Falcon command stream when the gateway advertises it,
+        // else REST; both feed the same unknown-outcome policy. Only REST attempts take a
+        // backpressure permit: the Falcon stream is credit-metered by the gateway, and an
+        // `await_completion` create would otherwise hold a permit for the whole wait and
+        // starve other initiating calls (e.g. job activation) on the same client.
+        let result = retry::with_retry_non_idempotent(
+            &self.config.retry,
+            self.clock.as_ref(),
+            self.random.as_ref(),
+            retry_unknown_outcome,
+            &|| {
+                let instruction = instruction.clone();
+                async move {
+                    use retry::NonIdempotentFailure as F;
+                    if self.falcon_caps().await.is_some() {
+                        if let Some(result) =
+                            self.create_process_instance_falcon(&instruction).await?
+                        {
+                            return Ok(result);
+                        }
+                    }
+                    let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
+                    // Preparing (e.g. fetching an OAuth token) never sends the create.
+                    let cfg = self.configuration().await.map_err(F::NotSent)?;
+                    let params = process_instance_api::CreateProcessInstanceParams {
+                        process_instance_creation_instruction: instruction,
+                    };
+                    let (result, redirected) = observe_redirects(
+                        process_instance_api::create_process_instance(&cfg, params),
+                    )
+                    .await;
+                    result.map_err(|e| F::Dispatched {
+                        err: e.into(),
+                        pre_dispatch_known: self.observes_redirects && !redirected,
+                        // A caller-supplied client cannot report redirects, so a
+                        // not-applied status may have come from a redirect target after the
+                        // POST was sent: fail closed and treat it as redirected.
+                        redirected: redirected || !self.observes_redirects,
+                    })
+                }
+            },
+        )
+        .await;
+        match &result {
+            Ok(_) => self.bp.record_healthy_hint(),
+            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
+            Err(_) => {}
         }
-
-        self.guarded(|| {
-            let instruction = instruction.clone();
-            async move {
-                let cfg = self.configuration().await?;
-                let params = process_instance_api::CreateProcessInstanceParams {
-                    process_instance_creation_instruction: instruction,
-                };
-                Ok(process_instance_api::create_process_instance(&cfg, params).await?)
-            }
-        })
-        .await
+        result
     }
 
     /// Create a process instance over the falcon stream. Returns `Ok(None)` to
@@ -481,7 +576,8 @@ impl CamundaClient {
     async fn create_process_instance_falcon(
         &self,
         instruction: &models::ProcessInstanceCreationInstruction,
-    ) -> Result<Option<models::CreateProcessInstanceResult>> {
+    ) -> std::result::Result<Option<models::CreateProcessInstanceResult>, retry::NonIdempotentFailure>
+    {
         use models::ProcessInstanceCreationInstruction as I;
 
         // Extract the fields the command stream understands. The stream create takes a
@@ -552,7 +648,19 @@ impl CamundaClient {
                 fetch_variables,
                 request_timeout,
             )
-            .await?;
+            .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => match falcon_create_failure(e) {
+                // The frame never left the client (link reconnecting/closed): nothing was
+                // sent, so fall back to REST like an unavailable producer does.
+                retry::NonIdempotentFailure::NotSent(e) => {
+                    tracing::warn!(error = %e, "falcon create not sent; falling back to REST");
+                    return Ok(None);
+                }
+                failure => return Err(failure),
+            },
+        };
         tracing::debug!(
             process_instance_key = %outcome.process_instance_key,
             process_completed = outcome.process_completed,
@@ -1355,6 +1463,22 @@ async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) 
         .await
 }
 
+/// Classify a Falcon create failure for the non-idempotent retry policy. A failure to
+/// send the frame (link reconnecting/closed) never left the client. A server answer is
+/// classified by its status; a lost or timed-out acknowledgement (or await-completion
+/// result) comes after the frame was sent, so its outcome is unknown.
+fn falcon_create_failure(err: CamundaError) -> retry::NonIdempotentFailure {
+    use retry::NonIdempotentFailure as F;
+    match err {
+        err @ (CamundaError::Api { .. } | CamundaError::OutcomeUnknown { .. }) => F::Dispatched {
+            err,
+            pre_dispatch_known: true,
+            redirected: false,
+        },
+        err => F::NotSent(err),
+    }
+}
+
 /// Under the `BEARER` strategy, attach the static token as a default header on the SDK's
 /// HTTP client. Operations the spec marks unauthenticated (`/status`, `/topology`, …) skip
 /// the generated client's bearer handling, but a Nano >= 0.16.0 gateway requires the token
@@ -1617,6 +1741,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// Falcon create failures: an answer is classified by status; a lost ack is an
+    /// unknown outcome; a failure to send the frame never reached the server.
+    #[test]
+    fn falcon_create_failures_are_classified() {
+        use retry::NonIdempotentFailure as F;
+        assert!(matches!(
+            falcon_create_failure(CamundaError::Api {
+                status: 503,
+                body: None
+            }),
+            F::Dispatched {
+                err: CamundaError::Api { status: 503, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            falcon_create_failure(CamundaError::OutcomeUnknown {
+                source: Box::new(CamundaError::config("falcon create timed out")),
+            }),
+            F::Dispatched {
+                err: CamundaError::OutcomeUnknown { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            falcon_create_failure(CamundaError::config("link closed")),
+            F::NotSent(_)
+        ));
+    }
     use camunda_orchestration_api_client::apis::process_definition_api;
 
     /// Build a config carrying the given default tenant id (and nothing else).
@@ -2107,5 +2261,201 @@ mod tests {
         .err()
         .expect("construction must fail");
         assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
+    }
+
+    // --- Unknown outcome on createProcessInstance (issue #337) ----------------
+
+    /// A server answering request `n` with `statuses[n]` (the last one repeats). Returns
+    /// its address and the number of requests it received.
+    async fn scripted_server(
+        statuses: Vec<u16>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicU32::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let mut req = Vec::new();
+                // Read the head, then the body by content-length.
+                let head_end = loop {
+                    if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break 0,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                };
+                if head_end == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while req.len() < head_end + len {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let n = seen.fetch_add(1, Ordering::SeqCst) as usize;
+                let status = statuses[n.min(statuses.len() - 1)];
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, count)
+    }
+
+    fn unknown_outcome_client(addr: std::net::SocketAddr, opts: CamundaOptions) -> CamundaClient {
+        CamundaClient::new(
+            opts.with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "false")
+                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "4")
+                .with("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", "1")
+                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "2"),
+        )
+        .expect("client builds")
+    }
+
+    fn create_instruction() -> models::ProcessInstanceCreationInstruction {
+        serde_json::from_value(serde_json::json!({"processDefinitionId": "p"})).unwrap()
+    }
+
+    async fn run_create(
+        statuses: Vec<u16>,
+        opts: CamundaOptions,
+        call: CreateProcessInstanceOptions,
+    ) -> (Result<models::CreateProcessInstanceResult>, u32) {
+        let (addr, count) = scripted_server(statuses).await;
+        let client = unknown_outcome_client(addr, opts);
+        let res = client
+            .create_process_instance_with_options(create_instruction(), call)
+            .await;
+        (res, count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn create_unknown_outcome_is_attempted_once_by_default() {
+        for status in [500, 502, 504] {
+            let (res, attempts) = run_create(
+                vec![status],
+                CamundaOptions::new(),
+                CreateProcessInstanceOptions::new(),
+            )
+            .await;
+            let err = res.expect_err("fails");
+            assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+            assert_eq!(err.status(), Some(status));
+            assert_eq!(attempts, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_not_applied_failures_are_still_retried() {
+        for status in [429, 503] {
+            let (res, attempts) = run_create(
+                vec![status, status, 400],
+                CamundaOptions::new(),
+                CreateProcessInstanceOptions::new(),
+            )
+            .await;
+            let err = res.expect_err("ends with 400");
+            assert!(!err.is_outcome_unknown());
+            assert_eq!(err.status(), Some(400));
+            assert_eq!(attempts, 3, "{status}");
+        }
+        // Exhausting the budget on not-applied failures is not an unknown outcome.
+        let (res, attempts) = run_create(
+            vec![503],
+            CamundaOptions::new(),
+            CreateProcessInstanceOptions::new(),
+        )
+        .await;
+        assert!(!res.expect_err("fails").is_outcome_unknown());
+        assert_eq!(attempts, 4);
+    }
+
+    /// A caller-supplied client cannot report redirects, so a not-applied status (which
+    /// may come from a redirect target after the POST was sent) is not retried without
+    /// the opt-in: it is an unknown outcome.
+    #[tokio::test]
+    async fn create_on_custom_client_does_not_retry_not_applied_status() {
+        for status in [429, 503] {
+            let (res, attempts) = run_create(
+                vec![status],
+                CamundaOptions::new().with_http_client(reqwest::Client::new()),
+                CreateProcessInstanceOptions::new(),
+            )
+            .await;
+            let err = res.expect_err("fails");
+            assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+            assert_eq!(attempts, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_opt_in_resends_up_to_the_budget() {
+        let (res, attempts) = run_create(
+            vec![504],
+            CamundaOptions::new().with_retry_unknown_outcome(true),
+            CreateProcessInstanceOptions::new(),
+        )
+        .await;
+        assert!(res.expect_err("fails").is_outcome_unknown());
+        assert_eq!(attempts, 4);
+        // The environment variable enables it too.
+        let (_, attempts) = run_create(
+            vec![504],
+            CamundaOptions::new().with("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", "true"),
+            CreateProcessInstanceOptions::new(),
+        )
+        .await;
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test]
+    async fn create_per_call_override_wins() {
+        let (_, attempts) = run_create(
+            vec![504],
+            CamundaOptions::new()
+                .with("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", "true")
+                .with_retry_unknown_outcome(true),
+            CreateProcessInstanceOptions::new().with_retry_unknown_outcome(false),
+        )
+        .await;
+        assert_eq!(attempts, 1);
+        let (_, attempts) = run_create(
+            vec![504],
+            CamundaOptions::new()
+                .with("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", "false")
+                .with_retry_unknown_outcome(false),
+            CreateProcessInstanceOptions::new().with_retry_unknown_outcome(true),
+        )
+        .await;
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn client_setting_overrides_the_env_var() {
+        let client = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", "true")
+                .with_retry_unknown_outcome(false),
+        )
+        .unwrap();
+        assert!(!client.config().retry_unknown_outcome);
+        let client = CamundaClient::new(CamundaOptions::new()).unwrap();
+        assert!(!client.config().retry_unknown_outcome, "off by default");
     }
 }

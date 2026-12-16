@@ -144,6 +144,8 @@ pub fn is_backpressure_response(status: u16, body: Option<&str>) -> bool {
 pub fn is_backpressure_error(err: &CamundaError) -> bool {
     match err {
         CamundaError::Api { status, body } => is_backpressure_response(*status, body.as_deref()),
+        // An unknown outcome wraps the server's answer; its backpressure signal still counts.
+        CamundaError::OutcomeUnknown { source } => is_backpressure_error(source),
         _ => false,
     }
 }
@@ -799,6 +801,23 @@ mod tests {
         assert!(!is_backpressure_error(&CamundaError::Validation(
             "x".into()
         )));
+    }
+
+    /// A create's 500 + RESOURCE_EXHAUSTED surfaces as outcome-unknown; it is still
+    /// backpressure.
+    #[test]
+    fn is_backpressure_error_sees_through_outcome_unknown() {
+        let wrap = |status, body: Option<&str>| CamundaError::OutcomeUnknown {
+            source: Box::new(CamundaError::Api {
+                status,
+                body: body.map(str::to_owned),
+            }),
+        };
+        assert!(is_backpressure_error(&wrap(
+            500,
+            Some("RESOURCE_EXHAUSTED")
+        )));
+        assert!(!is_backpressure_error(&wrap(504, None)));
     }
 
     #[test]

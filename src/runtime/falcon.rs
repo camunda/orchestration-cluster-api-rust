@@ -839,6 +839,10 @@ impl FalconProducer {
     }
 
     /// Create a process instance over the command stream.
+    ///
+    /// A failure after the frame was sent (a lost or timed-out acknowledgement) is a
+    /// [`CamundaError::OutcomeUnknown`]: the instance may exist. A failure to send the
+    /// frame is any other non-`Api` error.
     pub async fn create(
         &self,
         process_definition_id: Option<&str>,
@@ -898,8 +902,8 @@ impl FalconProducer {
 
         let (status, body) = tokio::time::timeout(CREATE_ACK_TIMEOUT, ack_rx)
             .await
-            .map_err(|_| CamundaError::Config("falcon create timed out".into()))?
-            .map_err(|_| CamundaError::Config("falcon stream closed".into()))?;
+            .map_err(|_| sent_but_unanswered("falcon create timed out"))?
+            .map_err(|_| sent_but_unanswered("falcon stream closed"))?;
 
         if status != 200 {
             self.shared.await_pending.lock().unwrap().remove(&corr);
@@ -945,8 +949,8 @@ impl FalconProducer {
                 // gateway will still run it; this is an at-least-once create signal).
                 _ => {
                     self.shared.await_pending.lock().unwrap().remove(&corr);
-                    return Err(CamundaError::Config(
-                        "falcon await-completion timed out (node paused or partitioned)".into(),
+                    return Err(sent_but_unanswered(
+                        "falcon await-completion timed out (node paused or partitioned)",
                     ));
                 }
             }
@@ -1965,5 +1969,12 @@ mod tests_support {
         fn next_f64(&self) -> f64 {
             0.5
         }
+    }
+}
+
+/// A failure after a create frame was sent: the instance may exist.
+fn sent_but_unanswered(msg: &str) -> CamundaError {
+    CamundaError::OutcomeUnknown {
+        source: Box::new(CamundaError::Config(msg.into())),
     }
 }

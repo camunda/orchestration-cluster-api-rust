@@ -270,6 +270,7 @@ default header on that client.
 | `CAMUNDA_SDK_LOG_LEVEL` | SDK log level for `CamundaClient::init_logging`: `OFF` \| `ERROR` \| `WARN` \| `INFO` (default) \| `DEBUG` \| `TRACE`. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | Default timeout for `CamundaClient::eventual` consistency polling (default `10000`). |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | Max attempts for transient-error retry of initiating operations (default `4`; `1` disables retry). |
+| `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `true` resends non-idempotent calls (`create_process_instance`) after an unknown outcome (500/502/504, reset after send); default `false`: fail with `CamundaError::OutcomeUnknown`. |
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` / `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | Full-jitter backoff bounds for HTTP retry (defaults `250` / `5000`). |
 | `CAMUNDA_MTLS_CERT` / `CAMUNDA_MTLS_CERT_PATH` | Client certificate (inline PEM or file path) for mutual TLS. |
 | `CAMUNDA_MTLS_KEY` / `CAMUNDA_MTLS_KEY_PATH` | Client private key (inline PEM or file path) for mutual TLS. |
@@ -307,6 +308,15 @@ The runtime mirrors the JS/Python/C# SDKs:
 - **Transient HTTP retry** — initiating operations retry `429`/`502`/`503`/`504` and network
   errors with full-jitter backoff (`CAMUNDA_SDK_HTTP_RETRY_*`). Drain operations are never
   retried blindly.
+- **No resend after an unknown outcome** — `create_process_instance` is not idempotent. A
+  `500`/`502`/`504`, or a timeout or reset after the request was sent, may already have
+  created the instance, so it is not resent: the call fails with
+  `CamundaError::OutcomeUnknown` (check with `err.is_outcome_unknown()`) and you reconcile,
+  e.g. by searching for the instance. `429`/`503` and failures before sending are still
+  retried. Opt in to resending (within the normal attempt budget) with
+  `CamundaOptions::with_retry_unknown_outcome(true)`, `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME=true`,
+  or per call with `create_process_instance_with_options(.., CreateProcessInstanceOptions::new().with_retry_unknown_outcome(true))`,
+  which wins over both.
 - **Job-command retry** — `complete_job`, `fail_job` and `throw_job_error` retry by whether
   the command is fenced by a job lease token; see
   [Job-command retry](#job-command-retry). No job-command error ever turns into a `failJob`.

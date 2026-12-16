@@ -152,6 +152,12 @@ pub struct CamundaConfig {
     /// Job-command retry rule for unfenced fail / throw-error after an unknown outcome
     /// (`CAMUNDA_JOB_COMMAND_RETRY_*`).
     pub job_command_retry: JobCommandRetryConfig,
+    /// Whether a non-idempotent call (`createProcessInstance`) is resent after an
+    /// **unknown outcome** (HTTP 500/502/504, or a timeout or connection reset after the
+    /// request was sent) (`CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`, default `false`). Off, such a
+    /// call fails at once with [`CamundaError::OutcomeUnknown`](super::errors::CamundaError::OutcomeUnknown);
+    /// on, it is resent within the normal attempt budget and may create a duplicate.
+    pub retry_unknown_outcome: bool,
     /// TLS / mutual-TLS configuration.
     pub tls: TlsConfig,
     /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`.
@@ -185,6 +191,7 @@ impl std::fmt::Debug for CamundaConfig {
             .field("eventual_poll_default_ms", &self.eventual_poll_default_ms)
             .field("retry", &self.retry)
             .field("job_command_retry", &self.job_command_retry)
+            .field("retry_unknown_outcome", &self.retry_unknown_outcome)
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
@@ -518,6 +525,7 @@ impl CamundaConfig {
                     DEFAULT_LEASE_MARGIN_MS,
                 )?,
             },
+            retry_unknown_outcome: parse_bool(&get, "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", false),
             tls: TlsConfig {
                 cert: get("CAMUNDA_MTLS_CERT"),
                 key: get("CAMUNDA_MTLS_KEY"),

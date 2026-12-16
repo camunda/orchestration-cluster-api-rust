@@ -859,7 +859,7 @@ def _render_methods_detail(
 # ---------------------------------------------------------------------------
 
 # Bucket definition: (slug, title, sidebar_position, member type names)
-CLIENT_TYPES = ["CamundaClient", "CamundaOptions"]
+CLIENT_TYPES = ["CamundaClient", "CamundaOptions", "CreateProcessInstanceOptions"]
 CONFIGURATION_TYPES = [
     "CamundaConfig",
     "Authentication",
