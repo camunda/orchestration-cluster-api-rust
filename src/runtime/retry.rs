@@ -394,12 +394,54 @@ where
     }
 }
 
+/// How a non-idempotent attempt failed, so the retry policy can tell a failure that never
+/// reached the server from one whose request was dispatched.
+#[derive(Debug)]
+pub(crate) enum NonIdempotentFailure {
+    /// The request was never dispatched (e.g. an auth/token or configuration failure while
+    /// preparing it). Retried like an ordinary call; never an unknown outcome on its own.
+    NotSent(CamundaError),
+    /// The request was dispatched (or may have been). `pre_dispatch_known` says a connect
+    /// failure is known to be pre-dispatch: no redirect was followed, on a client that
+    /// reports redirects. Otherwise a connect failure may be on a later hop, after the
+    /// original request was sent, so its outcome is unknown.
+    Dispatched {
+        err: CamundaError,
+        pre_dispatch_known: bool,
+    },
+}
+
+impl NonIdempotentFailure {
+    /// A dispatched failure on a request that followed no redirect (tests, transports
+    /// without redirects).
+    #[cfg(test)]
+    pub(crate) fn sent(err: CamundaError) -> Self {
+        NonIdempotentFailure::Dispatched {
+            err,
+            pre_dispatch_known: true,
+        }
+    }
+}
+
+/// Wrap `err` as [`CamundaError::OutcomeUnknown`] (once).
+fn outcome_unknown(err: CamundaError) -> CamundaError {
+    if err.is_outcome_unknown() {
+        err
+    } else {
+        CamundaError::OutcomeUnknown {
+            source: Box::new(err),
+        }
+    }
+}
+
 /// Run a **non-idempotent** call (`createProcessInstance`), retrying failures that were
-/// not applied (429 / 503, transport failure before sending) as [`with_retry`] does. A
-/// failure whose outcome is unknown (500 / 502 / 504, or a transport failure after
-/// sending) is not resent unless `retry_unknown_outcome` is set; it surfaces as
-/// [`CamundaError::OutcomeUnknown`]. With the opt-in it is resent within the same attempt
-/// budget, and the last error is still wrapped as outcome-unknown.
+/// not applied (429 / 503, transport failure before sending, a failure preparing the
+/// request) as [`with_retry`] does. A failure whose outcome is unknown (500 / 502 / 504,
+/// a transport failure after sending or on a redirect hop) is not resent unless
+/// `retry_unknown_outcome` is set; it surfaces as [`CamundaError::OutcomeUnknown`]. With
+/// the opt-in it is resent within the same attempt budget. Once any attempt had an
+/// unknown outcome, every later terminal error is still reported as outcome-unknown: a
+/// later not-applied response does not resolve whether the earlier attempt applied.
 pub(crate) async fn with_retry_non_idempotent<T, F, Fut>(
     cfg: &RetryConfig,
     clock: &dyn Clock,
@@ -409,36 +451,53 @@ pub(crate) async fn with_retry_non_idempotent<T, F, Fut>(
 ) -> Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T>>,
+    Fut: Future<Output = std::result::Result<T, NonIdempotentFailure>>,
 {
     let max_attempts = max_attempts(cfg);
     let mut attempt = 0u32;
+    let mut saw_unknown = false;
     loop {
-        let err = match op().await {
+        let failure = match op().await {
             Ok(value) => return Ok(value),
-            Err(err) => err,
+            Err(failure) => failure,
         };
         attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
-        let unknown = is_unknown_outcome(&err);
-        let wrap = |err: CamundaError| {
-            if unknown {
-                CamundaError::OutcomeUnknown {
-                    source: Box::new(err),
-                }
+        let (err, unknown, status) = match failure {
+            NonIdempotentFailure::NotSent(err) => {
+                let status = match &err {
+                    CamundaError::Network(_) => Some((0, false)),
+                    _ => None,
+                };
+                (err, false, status)
+            }
+            NonIdempotentFailure::Dispatched {
+                err,
+                pre_dispatch_known,
+            } => {
+                let later_hop = matches!(&err, CamundaError::Network(e) if e.is_connect() && !pre_dispatch_known);
+                let unknown = later_hop || err.is_outcome_unknown() || is_unknown_outcome(&err);
+                let status = if unknown { None } else { call_status(&err) };
+                (err, unknown, status)
+            }
+        };
+        saw_unknown |= unknown;
+        let finish = |err: CamundaError| {
+            if saw_unknown {
+                outcome_unknown(err)
             } else {
                 err
             }
         };
-        let Some((status, request_sent)) = call_status(&err) else {
-            return Err(wrap(err));
-        };
         let delay_ms = if unknown {
             if !retry_unknown_outcome || attempt >= max_attempts {
-                return Err(wrap(err));
+                return Err(finish(err));
             }
             let max = cfg.max_delay_ms.clamp(1, contract::MAX_DELAY_MS);
             contract::retry_delay_ms(attempt, cfg.base_delay_ms.clamp(1, max), max)
         } else {
+            let Some((status, request_sent)) = status else {
+                return Err(finish(err));
+            };
             let decision = contract::step(StepInput {
                 class: CallClass::Ordinary,
                 attempt,
@@ -453,7 +512,7 @@ where
                 within_cutoff: false,
             });
             if decision.action != RetryAction::Retry {
-                return Err(err);
+                return Err(finish(err));
             }
             decision.delay_ms
         };
@@ -658,6 +717,65 @@ mod tests {
         );
         assert!(!is_unknown_outcome(&err));
         assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts);
+    }
+
+    /// An earlier unknown outcome is not resolved by later not-applied or client errors.
+    #[tokio::test]
+    async fn non_idempotent_unknown_outcome_survives_mixed_statuses() {
+        for statuses in [
+            &[504, 503][..],
+            &[500, 429],
+            &[502, 400],
+            &[504, 503, 503, 503],
+        ] {
+            let (res, calls) = non_idempotent(statuses, true).await;
+            let err = res.expect_err("fails");
+            assert!(err.is_outcome_unknown(), "{statuses:?}: {err:?}");
+            assert_eq!(err.status(), Some(*statuses.last().unwrap()));
+            let want = if statuses.last() == Some(&400) {
+                2
+            } else {
+                cfg().max_attempts
+            };
+            assert_eq!(calls, want, "{statuses:?}");
+        }
+    }
+
+    /// A failure preparing the request (e.g. a token fetch) never sent the create: it is
+    /// retried when transient and never reported as outcome-unknown.
+    #[tokio::test]
+    async fn non_idempotent_preparation_failures_are_not_unknown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let (url, _received) = mute_server(false).await;
+        let http = reqwest::Client::new();
+        for target in [dead, url] {
+            let calls = AtomicU32::new(0);
+            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post(&target).body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("token endpoint fails");
+            assert!(!err.is_outcome_unknown(), "{err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts, "{target}");
+        }
+        let calls = AtomicU32::new(0);
+        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(NonIdempotentFailure::NotSent(CamundaError::config("bad"))) }
+        })
+        .await
+        .expect_err("config");
+        assert!(!err.is_outcome_unknown());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// Issue #218: the server read the command, then closed without answering. The command
@@ -1146,7 +1264,10 @@ mod tests {
                 if status == 200 {
                     Ok(())
                 } else {
-                    Err(CamundaError::Api { status, body: None })
+                    Err(NonIdempotentFailure::sent(CamundaError::Api {
+                        status,
+                        body: None,
+                    }))
                 }
             }
         })
@@ -1201,7 +1322,9 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             let req = http.post(&url).body("{}");
             async move {
-                req.send().await?;
+                req.send()
+                    .await
+                    .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
                 Ok(())
             }
         })
@@ -1219,7 +1342,9 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             let req = http.post(&dead).body("{}");
             async move {
-                req.send().await?;
+                req.send()
+                    .await
+                    .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
                 Ok(())
             }
         })
@@ -1227,5 +1352,25 @@ mod tests {
         .expect_err("refused");
         assert!(!err.is_outcome_unknown(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts);
+
+        // The same refused connect on a redirect hop: the original request was sent.
+        let calls = AtomicU32::new(0);
+        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let req = http.post(&dead).body("{}");
+            async move {
+                req.send()
+                    .await
+                    .map_err(|e| NonIdempotentFailure::Dispatched {
+                        err: e.into(),
+                        pre_dispatch_known: false,
+                    })?;
+                Ok(())
+            }
+        })
+        .await
+        .expect_err("refused on a later hop");
+        assert!(err.is_outcome_unknown(), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -335,7 +335,7 @@ impl CamundaClient {
     ) -> Result<T>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
+        Fut: std::future::Future<Output = std::result::Result<T, retry::NonIdempotentFailure>>,
     {
         let _permit = self.bp.acquire_guard().await?;
         let result = retry::with_retry_non_idempotent(
@@ -550,21 +550,29 @@ impl CamundaClient {
             .unwrap_or(self.config.retry_unknown_outcome);
         let instruction = self.inject_instance_tenant(instruction);
 
-        // Falcon upgrade: route the create over the credit-metered command stream.
-        if self.falcon_caps().await.is_some() {
-            if let Some(result) = self.create_process_instance_falcon(&instruction).await? {
-                return Ok(result);
-            }
-        }
-
+        // Each attempt goes over the Falcon command stream when the gateway advertises it,
+        // else REST; both feed the same unknown-outcome policy.
         self.guarded_non_idempotent(retry_unknown_outcome, || {
             let instruction = instruction.clone();
             async move {
-                let cfg = self.configuration().await?;
+                use retry::NonIdempotentFailure as F;
+                if self.falcon_caps().await.is_some() {
+                    if let Some(result) = self.create_process_instance_falcon(&instruction).await? {
+                        return Ok(result);
+                    }
+                }
+                // Preparing (e.g. fetching an OAuth token) never sends the create.
+                let cfg = self.configuration().await.map_err(F::NotSent)?;
                 let params = process_instance_api::CreateProcessInstanceParams {
                     process_instance_creation_instruction: instruction,
                 };
-                Ok(process_instance_api::create_process_instance(&cfg, params).await?)
+                let (result, redirected) =
+                    observe_redirects(process_instance_api::create_process_instance(&cfg, params))
+                        .await;
+                result.map_err(|e| F::Dispatched {
+                    err: e.into(),
+                    pre_dispatch_known: self.observes_redirects && !redirected,
+                })
             }
         })
         .await
@@ -575,7 +583,8 @@ impl CamundaClient {
     async fn create_process_instance_falcon(
         &self,
         instruction: &models::ProcessInstanceCreationInstruction,
-    ) -> Result<Option<models::CreateProcessInstanceResult>> {
+    ) -> std::result::Result<Option<models::CreateProcessInstanceResult>, retry::NonIdempotentFailure>
+    {
         use models::ProcessInstanceCreationInstruction as I;
 
         // Extract the fields the command stream understands. The stream create takes a
@@ -646,7 +655,8 @@ impl CamundaClient {
                 fetch_variables,
                 request_timeout,
             )
-            .await?;
+            .await
+            .map_err(falcon_create_failure)?;
         tracing::debug!(
             process_instance_key = %outcome.process_instance_key,
             process_completed = outcome.process_completed,
@@ -1449,6 +1459,21 @@ async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) 
         .await
 }
 
+/// Classify a Falcon create failure for the non-idempotent retry policy. A failure to
+/// send the frame (link reconnecting/closed) never left the client. A server answer is
+/// classified by its status; a lost or timed-out acknowledgement (or await-completion
+/// result) comes after the frame was sent, so its outcome is unknown.
+fn falcon_create_failure(err: CamundaError) -> retry::NonIdempotentFailure {
+    use retry::NonIdempotentFailure as F;
+    match err {
+        err @ (CamundaError::Api { .. } | CamundaError::OutcomeUnknown { .. }) => F::Dispatched {
+            err,
+            pre_dispatch_known: true,
+        },
+        err => F::NotSent(err),
+    }
+}
+
 /// Under the `BEARER` strategy, attach the static token as a default header on the SDK's
 /// HTTP client. Operations the spec marks unauthenticated (`/status`, `/topology`, …) skip
 /// the generated client's bearer handling, but a Nano >= 0.16.0 gateway requires the token
@@ -1711,6 +1736,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// Falcon create failures: an answer is classified by status; a lost ack is an
+    /// unknown outcome; a failure to send the frame never reached the server.
+    #[test]
+    fn falcon_create_failures_are_classified() {
+        use retry::NonIdempotentFailure as F;
+        assert!(matches!(
+            falcon_create_failure(CamundaError::Api {
+                status: 503,
+                body: None
+            }),
+            F::Dispatched {
+                err: CamundaError::Api { status: 503, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            falcon_create_failure(CamundaError::OutcomeUnknown {
+                source: Box::new(CamundaError::config("falcon create timed out")),
+            }),
+            F::Dispatched {
+                err: CamundaError::OutcomeUnknown { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            falcon_create_failure(CamundaError::config("link closed")),
+            F::NotSent(_)
+        ));
+    }
     use camunda_orchestration_api_client::apis::process_definition_api;
 
     /// Build a config carrying the given default tenant id (and nothing else).
