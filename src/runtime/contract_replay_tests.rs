@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const TRACES: [(&str, &str); 8] = [
+const TRACES: [(&str, &str); 9] = [
     (
         "slots.json",
         include_str!("../../tests/contract/traces/slots.json"),
@@ -42,6 +42,10 @@ const TRACES: [(&str, &str); 8] = [
     (
         "settle.json",
         include_str!("../../tests/contract/traces/settle.json"),
+    ),
+    (
+        "initiation.json",
+        include_str!("../../tests/contract/traces/initiation.json"),
     ),
 ];
 
@@ -210,28 +214,138 @@ impl Machine for Retry {
                     saw_unknown: b(e, "sawUnknown"),
                     within_cutoff: b(e, "withinCutoff"),
                 });
-                json!({
-                    "action": match d.action {
-                        RetryAction::Done => "done",
-                        RetryAction::Retry => "retry",
-                        RetryAction::GiveUp => "giveUp",
-                    },
-                    "reason": match d.reason {
-                        GiveUpReason::None => "none",
-                        GiveUpReason::Exhausted => "exhausted",
-                        GiveUpReason::OutcomeUnknown => "outcomeUnknown",
-                        GiveUpReason::NotFound => "notFound",
-                        GiveUpReason::Terminal => "terminal",
-                    },
-                    "delayMs": d.delay_ms,
-                    "nextAttempt": d.next_attempt,
-                })
+                decision_json(d)
             }
             t => panic!("unknown retry event {t}"),
         }
     }
     fn state(&self) -> Value {
         json!({})
+    }
+}
+
+fn decision_json(d: RetryDecision) -> Value {
+    json!({
+        "action": match d.action {
+            RetryAction::Done => "done",
+            RetryAction::Retry => "retry",
+            RetryAction::GiveUp => "giveUp",
+        },
+        "reason": match d.reason {
+            GiveUpReason::None => "none",
+            GiveUpReason::Exhausted => "exhausted",
+            GiveUpReason::OutcomeUnknown => "outcomeUnknown",
+            GiveUpReason::NotFound => "notFound",
+            GiveUpReason::Terminal => "terminal",
+        },
+        "delayMs": d.delay_ms,
+        "nextAttempt": d.next_attempt,
+    })
+}
+
+/// The initiation machine: the optional in-flight limiter, `Initiation_Step` and
+/// `Route_Outcome` into the activation gate, with the case's `initial` parameters.
+struct Initiation {
+    init: Value,
+    limiter: InitiationLimiter,
+    activation_gate: HttpGate,
+}
+
+impl Initiation {
+    fn new(init: &Value) -> Self {
+        let limiter = if b(init, "enabled") {
+            InitiationLimiter::new(
+                u32_(init, "cap"),
+                match s(init, "overflow") {
+                    "failFast" => InitiationOverflow::FailFast,
+                    "block" => InitiationOverflow::Block,
+                    other => panic!("unknown overflow {other}"),
+                },
+                u(init, "maxWaitMs"),
+            )
+        } else {
+            InitiationLimiter::disabled()
+        };
+        Initiation {
+            init: init.clone(),
+            limiter,
+            activation_gate: HttpGate::new(false),
+        }
+    }
+}
+
+/// An optional boolean event argument (absent = the kernel's default, false).
+fn opt_b(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+impl Machine for Initiation {
+    fn apply(&mut self, e: &Value) -> Value {
+        let init = &self.init;
+        match s(e, "type") {
+            "acquire" => json!({
+                "admission": match self.limiter.acquire(u(e, "waitedMs")) {
+                    InitiationAdmission::Admitted => "admitted",
+                    InitiationAdmission::Wait => "wait",
+                    InitiationAdmission::Rejected => "rejected",
+                },
+            }),
+            "release" => {
+                self.limiter.release();
+                json!({})
+            }
+            "step" => decision_json(initiation_step(InitiationStepInput {
+                attempt: u32_(e, "attempt"),
+                status: i32::try_from(i(e, "status")).unwrap(),
+                request_sent: b(e, "requestSent"),
+                max_attempts: u32_(init, "maxAttempts"),
+                base_ms: u(init, "baseMs"),
+                max_delay_ms: u(init, "maxDelayMs"),
+                saw_unknown: b(e, "sawUnknown"),
+                idempotent: opt_b(e, "idempotent"),
+                retry_unknown_outcome: opt_b(e, "retryUnknownOutcome"),
+                retry_backpressure: opt_b(e, "retryBackpressure"),
+            })),
+            "outcome" => {
+                let class = match s(e, "class") {
+                    "activation" => SignalClass::Activation,
+                    "initiation" => SignalClass::Initiation,
+                    "exempt" => SignalClass::Exempt,
+                    other => panic!("unknown class {other}"),
+                };
+                let route = route_outcome(class);
+                if route == OutcomeRoute::HttpGate {
+                    let status = i32::try_from(i(e, "status")).unwrap();
+                    if (200..=299).contains(&status) {
+                        self.activation_gate.on_healthy(u(e, "nowMs"));
+                    } else if is_backpressure_status(status) {
+                        self.activation_gate.on_backpressure(u(e, "nowMs"));
+                    }
+                }
+                json!({
+                    "route": match route {
+                        OutcomeRoute::HttpGate => "httpGate",
+                        OutcomeRoute::Caller => "caller",
+                        OutcomeRoute::None => "none",
+                    },
+                })
+            }
+            t => panic!("unknown initiation event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        let l = &self.limiter;
+        json!({
+            "enabled": l.enabled,
+            "cap": l.cap,
+            "overflow": match l.overflow {
+                InitiationOverflow::FailFast => "failFast",
+                InitiationOverflow::Block => "block",
+            },
+            "maxWaitMs": l.max_wait_ms,
+            "inFlight": l.in_flight,
+            "activationGate": gate_observe(&self.activation_gate),
+        })
     }
 }
 
@@ -243,19 +357,22 @@ fn severity(s: Severity) -> &'static str {
     }
 }
 
+/// An http-gate `observe` output.
+fn gate_observe(g: &HttpGate) -> Value {
+    let snap = g.snapshot();
+    json!({
+        "unlimited": g.unlimited,
+        "permitsMax": snap.permits_max,
+        "inFlight": g.in_flight,
+        "severity": severity(snap.severity),
+        "consecutive": snap.consecutive,
+    })
+}
+
 impl Machine for HttpGate {
     fn apply(&mut self, e: &Value) -> Value {
         match s(e, "type") {
-            "observe" => {
-                let snap = self.snapshot();
-                json!({
-                    "unlimited": self.unlimited,
-                    "permitsMax": snap.permits_max,
-                    "inFlight": self.in_flight,
-                    "severity": severity(snap.severity),
-                    "consecutive": snap.consecutive,
-                })
-            }
+            "observe" => gate_observe(self),
             "acquire" => {
                 let (acquired, token) = self.acquire();
                 json!({
@@ -421,6 +538,7 @@ fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
         "retry" => Box::new(Retry(init.clone())),
         "httpGate" => Box::new(HttpGate::new(b(init, "observeOnly"))),
         "handler" => Box::new(Handler),
+        "initiation" => Box::new(Initiation::new(init)),
         "settle" => Box::new(CommandSettle::new(
             match s(init, "transport") {
                 "rest" => SettleTransport::Rest,

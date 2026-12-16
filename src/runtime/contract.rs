@@ -221,7 +221,6 @@ pub(crate) fn is_retryable_status(status: i32) -> bool {
 }
 
 /// `Is_Backpressure_Status`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) fn is_backpressure_status(status: i32) -> bool {
     matches!(status, 429 | 503)
 }
@@ -370,6 +369,223 @@ pub(crate) fn step(i: StepInput) -> RetryDecision {
         };
     }
     stop(GiveUpReason::Terminal)
+}
+
+// ---------------------------------------------------------------------------------------
+// Initiating calls (`initiation.json`)
+// ---------------------------------------------------------------------------------------
+
+/// The arguments of [`initiation_step`] (`Initiation_Step`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InitiationStepInput {
+    /// 1-based attempt that just failed (or succeeded).
+    pub attempt: u32,
+    /// HTTP status; 0 is a transport error.
+    pub status: i32,
+    pub request_sent: bool,
+    pub max_attempts: u32,
+    pub base_ms: u64,
+    pub max_delay_ms: u64,
+    pub saw_unknown: bool,
+    /// `false` for `createProcessInstance`: an unknown outcome is not resent unless
+    /// `retry_unknown_outcome` is set.
+    pub idempotent: bool,
+    pub retry_unknown_outcome: bool,
+    /// The `initiate.retry-backpressure` opt-in: retry 429 / 503 with the ordinary budget.
+    pub retry_backpressure: bool,
+}
+
+/// `Initiation_Step`: the retry decision for an initiating call (`createProcessInstance`,
+/// `deployResource`, `publishMessage`, `broadcastSignal`). A 429 / 503 gives up at once
+/// (`initiate.fail-fast`) unless `retry_backpressure` is set; everything else follows
+/// [`step`] for an ordinary call.
+pub(crate) fn initiation_step(i: InitiationStepInput) -> RetryDecision {
+    let attempt = i.attempt.clamp(1, MAX_ATTEMPT);
+    if is_backpressure_status(i.status) && !i.retry_backpressure {
+        return RetryDecision {
+            action: RetryAction::GiveUp,
+            reason: if i.saw_unknown {
+                GiveUpReason::OutcomeUnknown
+            } else {
+                GiveUpReason::Terminal
+            },
+            delay_ms: 0,
+            next_attempt: attempt,
+        };
+    }
+    let ordinary = StepInput {
+        class: CallClass::Ordinary,
+        attempt,
+        status: i.status,
+        request_sent: i.request_sent,
+        max_attempts: i.max_attempts,
+        base_ms: i.base_ms,
+        max_delay_ms: i.max_delay_ms,
+        command: RetryCommand::Complete,
+        fenced: false,
+        saw_unknown: i.saw_unknown,
+        within_cutoff: false,
+    };
+    if i.idempotent {
+        return step(ordinary);
+    }
+    // `Step` with `Idempotent => False`.
+    let max_attempts = i.max_attempts.clamp(1, MAX_ATTEMPT);
+    let max_delay_ms = i.max_delay_ms.clamp(1, MAX_DELAY_MS);
+    let base_ms = i.base_ms.clamp(1, max_delay_ms);
+    let stop = |why| RetryDecision {
+        action: RetryAction::GiveUp,
+        reason: why,
+        delay_ms: 0,
+        next_attempt: attempt,
+    };
+    if (200..=299).contains(&i.status) {
+        return RetryDecision {
+            action: RetryAction::Done,
+            reason: GiveUpReason::None,
+            delay_ms: 0,
+            next_attempt: attempt,
+        };
+    }
+    let unknown_status = is_job_command_outcome_unknown(i.status, i.request_sent);
+    let unknown_now = i.saw_unknown || unknown_status;
+    if is_job_command_retryable(i.status, i.request_sent)
+        || (i.retry_unknown_outcome && is_retryable_status(i.status) && unknown_status)
+    {
+        return if attempt < max_attempts && attempt < MAX_ATTEMPT {
+            RetryDecision {
+                action: RetryAction::Retry,
+                reason: GiveUpReason::None,
+                delay_ms: retry_delay_ms(attempt, base_ms, max_delay_ms),
+                next_attempt: attempt + 1,
+            }
+        } else if unknown_now {
+            stop(GiveUpReason::OutcomeUnknown)
+        } else {
+            stop(GiveUpReason::Exhausted)
+        };
+    }
+    if unknown_now {
+        // A later rejection does not show the earlier unknown attempt was not applied.
+        return stop(GiveUpReason::OutcomeUnknown);
+    }
+    stop(GiveUpReason::Terminal)
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+/// `Signal_Class`: which kind of call an HTTP outcome came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignalClass {
+    Activation,
+    Initiation,
+    Exempt,
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+/// Where `Route_Outcome` sends an HTTP outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutcomeRoute {
+    /// Fed to the activation (HTTP permit) gate.
+    HttpGate,
+    /// Returned to the caller only: an initiating call's 429 / 503 never moves the
+    /// activation gate.
+    Caller,
+    /// Not a signal.
+    None,
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+/// `Route_Outcome`: only activation outcomes move the HTTP gate.
+pub(crate) fn route_outcome(class: SignalClass) -> OutcomeRoute {
+    match class {
+        SignalClass::Activation => OutcomeRoute::HttpGate,
+        SignalClass::Initiation => OutcomeRoute::Caller,
+        SignalClass::Exempt => OutcomeRoute::None,
+    }
+}
+
+/// `Default_Initiation_Cap`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_INITIATION_CAP: u32 = 256;
+
+/// `Initiation_Overflow`: what an admission does when the cap is reached.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitiationOverflow {
+    FailFast,
+    Block,
+}
+
+/// `Initiation_Admission`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitiationAdmission {
+    Admitted,
+    Wait,
+    Rejected,
+}
+
+/// `Initiation_Limiter_State`: the optional in-flight cap on initiating calls. Disabled by
+/// default, so initiating calls are ungated.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InitiationLimiter {
+    pub enabled: bool,
+    pub cap: u32,
+    pub overflow: InitiationOverflow,
+    pub max_wait_ms: u64,
+    pub in_flight: u32,
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+impl InitiationLimiter {
+    /// `Make_Initiation_Limiter` without arguments: disabled.
+    pub fn disabled() -> Self {
+        InitiationLimiter {
+            enabled: false,
+            cap: DEFAULT_INITIATION_CAP,
+            overflow: InitiationOverflow::FailFast,
+            max_wait_ms: 0,
+            in_flight: 0,
+        }
+    }
+
+    /// `Make_Initiation_Limiter` with a cap: enabled.
+    pub fn new(cap: u32, overflow: InitiationOverflow, max_wait_ms: u64) -> Self {
+        InitiationLimiter {
+            enabled: true,
+            cap: cap.clamp(1, SLOTS_LAST),
+            overflow,
+            max_wait_ms,
+            in_flight: 0,
+        }
+    }
+
+    /// `Initiation_Acquire`.
+    pub fn acquire(&mut self, waited_ms: u64) -> InitiationAdmission {
+        if !self.enabled {
+            InitiationAdmission::Admitted
+        } else if self.overflow == InitiationOverflow::Block
+            && waited_ms > 0
+            && waited_ms >= self.max_wait_ms
+        {
+            // The BLOCK deadline expired while waiting: never admit late, even if a slot
+            // just freed. A first try (waited 0) is still admitted immediately.
+            InitiationAdmission::Rejected
+        } else if self.in_flight < self.cap {
+            self.in_flight += 1;
+            InitiationAdmission::Admitted
+        } else if self.overflow == InitiationOverflow::Block && waited_ms < self.max_wait_ms {
+            InitiationAdmission::Wait
+        } else {
+            InitiationAdmission::Rejected
+        }
+    }
+
+    /// `Initiation_Release`.
+    pub fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
 }
 
 // ---------------------------------------------------------------------------------------

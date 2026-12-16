@@ -49,6 +49,19 @@ pub enum CamundaError {
         source: Box<CamundaError>,
     },
 
+    /// The server rejected an **initiating call** (`createProcessInstance`,
+    /// `deployResource`, `publishMessage`, `broadcastSignal`) with backpressure: HTTP 429
+    /// or 503. The call was not applied. By default the SDK sends it once and does not
+    /// retry, so it keeps no hidden queue on the producer path: back off and try again,
+    /// or shed the load. With `retry_initiation_backpressure` on, this is returned once the
+    /// retry budget is spent.
+    #[error("server backpressure: the initiating call was not applied: {source}")]
+    ServerBackpressure {
+        /// The server's answer (a [`CamundaError::Api`] with status 429 or 503).
+        #[source]
+        source: Box<CamundaError>,
+    },
+
     /// A response payload could not be (de)serialized.
     #[error("serialization error: {0}")]
     Serialization(#[source] serde_json::Error),
@@ -101,7 +114,8 @@ impl CamundaError {
     pub fn status(&self) -> Option<u16> {
         match self {
             CamundaError::Api { status, .. } => Some(*status),
-            CamundaError::OutcomeUnknown { source } => source.status(),
+            CamundaError::OutcomeUnknown { source }
+            | CamundaError::ServerBackpressure { source } => source.status(),
             _ => None,
         }
     }
@@ -109,6 +123,11 @@ impl CamundaError {
     /// Whether this is a [`CamundaError::OutcomeUnknown`] error.
     pub fn is_outcome_unknown(&self) -> bool {
         matches!(self, CamundaError::OutcomeUnknown { .. })
+    }
+
+    /// Whether this is a [`CamundaError::ServerBackpressure`] error.
+    pub fn is_server_backpressure(&self) -> bool {
+        matches!(self, CamundaError::ServerBackpressure { .. })
     }
 }
 
