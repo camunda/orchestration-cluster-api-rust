@@ -37,6 +37,18 @@ pub enum CamundaError {
         body: Option<String>,
     },
 
+    /// A **non-idempotent** call (`createProcessInstance`) failed after the request was
+    /// sent, so it may or may not have been applied: HTTP 500/502/504, or a timeout or
+    /// connection reset after sending. The SDK does not resend it (unless
+    /// `retry_unknown_outcome` is on), because a resend could apply it twice. Reconcile
+    /// before trying again, e.g. by searching for the process instance.
+    #[error("outcome unknown: the request may have been applied: {source}")]
+    OutcomeUnknown {
+        /// The underlying failure (an [`CamundaError::Api`] or [`CamundaError::Network`]).
+        #[source]
+        source: Box<CamundaError>,
+    },
+
     /// A response payload could not be (de)serialized.
     #[error("serialization error: {0}")]
     Serialization(#[source] serde_json::Error),
@@ -89,8 +101,14 @@ impl CamundaError {
     pub fn status(&self) -> Option<u16> {
         match self {
             CamundaError::Api { status, .. } => Some(*status),
+            CamundaError::OutcomeUnknown { source } => source.status(),
             _ => None,
         }
+    }
+
+    /// Whether this is a [`CamundaError::OutcomeUnknown`] error.
+    pub fn is_outcome_unknown(&self) -> bool {
+        matches!(self, CamundaError::OutcomeUnknown { .. })
     }
 }
 

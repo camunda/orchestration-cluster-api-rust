@@ -32,7 +32,7 @@ pub use runtime::auth::{AuthStrategy, Authentication};
 pub use runtime::backpressure::{
     BackpressureManager, BackpressureProfile, BackpressureSeverity, BackpressureState,
 };
-pub use runtime::client::{CamundaClient, CamundaOptions};
+pub use runtime::client::{CamundaClient, CamundaOptions, CreateProcessInstanceOptions};
 pub use runtime::clock::{live_clock, Clock, ClockController, EngineClock, LiveClock};
 pub use runtime::config::{
     CamundaConfig, JobCommandRetryConfig, LogLevel, RetryConfig, TlsConfig, UnfencedFailAndError,

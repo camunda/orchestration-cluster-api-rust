@@ -394,6 +394,82 @@ where
     }
 }
 
+/// Run a **non-idempotent** call (`createProcessInstance`), retrying failures that were
+/// not applied (429 / 503, transport failure before sending) as [`with_retry`] does. A
+/// failure whose outcome is unknown (500 / 502 / 504, or a transport failure after
+/// sending) is not resent unless `retry_unknown_outcome` is set; it surfaces as
+/// [`CamundaError::OutcomeUnknown`]. With the opt-in it is resent within the same attempt
+/// budget, and the last error is still wrapped as outcome-unknown.
+pub(crate) async fn with_retry_non_idempotent<T, F, Fut>(
+    cfg: &RetryConfig,
+    clock: &dyn Clock,
+    random: &dyn Random,
+    retry_unknown_outcome: bool,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let max_attempts = max_attempts(cfg);
+    let mut attempt = 0u32;
+    loop {
+        let err = match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
+        let unknown = is_unknown_outcome(&err);
+        let wrap = |err: CamundaError| {
+            if unknown {
+                CamundaError::OutcomeUnknown {
+                    source: Box::new(err),
+                }
+            } else {
+                err
+            }
+        };
+        let Some((status, request_sent)) = call_status(&err) else {
+            return Err(wrap(err));
+        };
+        let delay_ms = if unknown {
+            if !retry_unknown_outcome || attempt >= max_attempts {
+                return Err(wrap(err));
+            }
+            let max = cfg.max_delay_ms.clamp(1, contract::MAX_DELAY_MS);
+            contract::retry_delay_ms(attempt, cfg.base_delay_ms.clamp(1, max), max)
+        } else {
+            let decision = contract::step(StepInput {
+                class: CallClass::Ordinary,
+                attempt,
+                status,
+                request_sent,
+                max_attempts,
+                base_ms: cfg.base_delay_ms,
+                max_delay_ms: cfg.max_delay_ms,
+                command: RetryCommand::Complete,
+                fenced: false,
+                saw_unknown: false,
+                within_cutoff: false,
+            });
+            if decision.action != RetryAction::Retry {
+                return Err(err);
+            }
+            decision.delay_ms
+        };
+        let delay = jitter(delay_ms, random);
+        tracing::debug!(
+            attempt,
+            max_attempts,
+            unknown_outcome = unknown,
+            delay_ms = delay.as_millis() as u64,
+            error = %err,
+            "retrying non-idempotent call"
+        );
+        clock.sleep(delay).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1133,99 @@ mod tests {
             run(404, 404, true).await,
             JobCommandOutcome::Failed(_)
         ));
+    }
+
+    // --- Non-idempotent calls (issue #337) ---------------------------------
+
+    async fn non_idempotent(statuses: &[u16], opt_in: bool) -> (Result<()>, u32) {
+        let calls = AtomicU32::new(0);
+        let res = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) as usize;
+            let status = statuses[n.min(statuses.len() - 1)];
+            async move {
+                if status == 200 {
+                    Ok(())
+                } else {
+                    Err(CamundaError::Api { status, body: None })
+                }
+            }
+        })
+        .await;
+        (res, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_unknown_outcome_is_attempted_once() {
+        for status in [500, 502, 504] {
+            let (res, calls) = non_idempotent(&[status], false).await;
+            let err = res.expect_err("fails");
+            assert!(err.is_outcome_unknown(), "{status}");
+            assert_eq!(err.status(), Some(status));
+            assert_eq!(calls, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_not_applied_is_retried() {
+        let (res, calls) = non_idempotent(&[429, 429, 200], false).await;
+        assert!(res.is_ok());
+        assert_eq!(calls, 3);
+        let (res, calls) = non_idempotent(&[503], false).await;
+        assert!(!res.expect_err("fails").is_outcome_unknown());
+        assert_eq!(calls, cfg().max_attempts);
+        let (res, calls) = non_idempotent(&[400], false).await;
+        assert!(!res.expect_err("fails").is_outcome_unknown());
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_opt_in_resends_to_the_budget() {
+        for status in [500, 502, 504] {
+            let (res, calls) = non_idempotent(&[status], true).await;
+            assert!(res.expect_err("fails").is_outcome_unknown());
+            assert_eq!(calls, cfg().max_attempts, "{status}");
+        }
+        let (res, calls) = non_idempotent(&[504, 200], true).await;
+        assert!(res.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    /// A reset after sending is an unknown outcome: sent once; a refused connection was
+    /// never sent, so it is retried.
+    #[tokio::test]
+    async fn non_idempotent_transport_failures() {
+        let http = reqwest::Client::new();
+        let (url, received) = mute_server(false).await;
+        let calls = AtomicU32::new(0);
+        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let req = http.post(&url).body("{}");
+            async move {
+                req.send().await?;
+                Ok(())
+            }
+        })
+        .await
+        .expect_err("closed without answering");
+        assert!(err.is_outcome_unknown(), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let calls = AtomicU32::new(0);
+        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let req = http.post(&dead).body("{}");
+            async move {
+                req.send().await?;
+                Ok(())
+            }
+        })
+        .await
+        .expect_err("refused");
+        assert!(!err.is_outcome_unknown(), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts);
     }
 }
