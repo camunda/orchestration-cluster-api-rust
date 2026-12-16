@@ -579,7 +579,16 @@ where
             }
         };
         let delay_ms = if unknown {
-            if !retry_unknown_outcome || attempt >= max_attempts {
+            // A 429 / 503 is only resent with the backpressure opt-in, even when the
+            // outcome is unknown (redirected, or classified unknown by a custom client).
+            let backpressure = matches!(
+                &err,
+                CamundaError::Api { status, .. } if contract::is_backpressure_status(i32::from(*status))
+            );
+            if !retry_unknown_outcome
+                || attempt >= max_attempts
+                || (backpressure && !retry_backpressure)
+            {
                 return Err(finish(err));
             }
             let max = cfg.max_delay_ms.clamp(1, contract::MAX_DELAY_MS);
@@ -1499,6 +1508,42 @@ mod tests {
                 .expect_err("redirected failure");
             assert!(err.is_outcome_unknown(), "{status}: {err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    /// An unknown-outcome 429/503 (here: redirected) is resent with the unknown-outcome
+    /// opt-in only when the backpressure opt-in is also set; otherwise one attempt.
+    #[tokio::test(start_paused = true)]
+    async fn unknown_outcome_backpressure_honours_backpressure_opt_out() {
+        for status in [429u16, 503] {
+            for (retry_bp, expected) in [(false, 1u32), (true, max_attempts(&cfg()))] {
+                let calls = AtomicU32::new(0);
+                let err = with_retry_non_idempotent(
+                    &cfg(),
+                    LIVE.as_ref(),
+                    &Fixed(0.5),
+                    true,
+                    retry_bp,
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Err::<(), _>(NonIdempotentFailure::Dispatched {
+                                err: CamundaError::Api { status, body: None },
+                                pre_dispatch_known: false,
+                                redirected: true,
+                            })
+                        }
+                    },
+                )
+                .await
+                .expect_err("redirected failure");
+                assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    expected,
+                    "{status} bp={retry_bp}"
+                );
+            }
         }
     }
 
