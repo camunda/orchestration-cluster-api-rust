@@ -39,6 +39,8 @@ fn is_terminal_gateway_timeout(body: Option<&str>) -> bool {
 /// that reports a probe as over.
 fn call_status(err: &CamundaError) -> Option<(i32, bool)> {
     match err {
+        // A request that could not be built was never sent and never will be: terminal.
+        CamundaError::Network(e) if e.is_builder() => None,
         CamundaError::Network(e) => Some((0, !e.is_connect())),
         CamundaError::Api {
             status: 504, body, ..
@@ -408,6 +410,11 @@ pub(crate) enum NonIdempotentFailure {
     Dispatched {
         err: CamundaError,
         pre_dispatch_known: bool,
+        /// The SDK observed a followed redirect. The original request was then sent and
+        /// answered with a redirect, so *any* failure on a later hop (including a 429 /
+        /// 503 that would otherwise mean "not applied") leaves the create's outcome
+        /// unknown.
+        redirected: bool,
     },
 }
 
@@ -419,6 +426,7 @@ impl NonIdempotentFailure {
         NonIdempotentFailure::Dispatched {
             err,
             pre_dispatch_known: true,
+            redirected: false,
         }
     }
 }
@@ -473,9 +481,15 @@ where
             NonIdempotentFailure::Dispatched {
                 err,
                 pre_dispatch_known,
+                redirected,
             } => {
+                let builder = matches!(&err, CamundaError::Network(e) if e.is_builder());
                 let later_hop = matches!(&err, CamundaError::Network(e) if e.is_connect() && !pre_dispatch_known);
-                let unknown = later_hop || err.is_outcome_unknown() || is_unknown_outcome(&err);
+                let unknown = !builder
+                    && (redirected
+                        || later_hop
+                        || err.is_outcome_unknown()
+                        || is_unknown_outcome(&err));
                 let status = if unknown { None } else { call_status(&err) };
                 (err, unknown, status)
             }
@@ -1364,6 +1378,7 @@ mod tests {
                     .map_err(|e| NonIdempotentFailure::Dispatched {
                         err: e.into(),
                         pre_dispatch_known: false,
+                        redirected: true,
                     })?;
                 Ok(())
             }
@@ -1372,5 +1387,52 @@ mod tests {
         .expect_err("refused on a later hop");
         assert!(err.is_outcome_unknown(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// POST -> 303 -> GET answered 429/503: the original create was sent and answered, so
+    /// the later-hop "not applied" status does not make a resend safe.
+    #[tokio::test(start_paused = true)]
+    async fn redirected_not_applied_status_is_outcome_unknown() {
+        for status in [429u16, 503] {
+            let calls = AtomicU32::new(0);
+            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err::<(), _>(NonIdempotentFailure::Dispatched {
+                        err: CamundaError::Api { status, body: None },
+                        pre_dispatch_known: false,
+                        redirected: true,
+                    })
+                }
+            })
+            .await
+            .expect_err("redirected failure");
+            assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    /// A request that fails to build (invalid URL) was never sent: terminal, not unknown,
+    /// and not retried even with the opt-in.
+    #[tokio::test(start_paused = true)]
+    async fn builder_error_is_terminal_not_unknown() {
+        let http = reqwest::Client::new();
+        for opt_in in [false, true] {
+            let calls = AtomicU32::new(0);
+            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post("http://exa mple.invalid:notaport/").body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("builder");
+            assert!(!err.is_outcome_unknown(), "{err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

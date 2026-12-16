@@ -572,6 +572,7 @@ impl CamundaClient {
                 result.map_err(|e| F::Dispatched {
                     err: e.into(),
                     pre_dispatch_known: self.observes_redirects && !redirected,
+                    redirected,
                 })
             }
         })
@@ -655,8 +656,19 @@ impl CamundaClient {
                 fetch_variables,
                 request_timeout,
             )
-            .await
-            .map_err(falcon_create_failure)?;
+            .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => match falcon_create_failure(e) {
+                // The frame never left the client (link reconnecting/closed): nothing was
+                // sent, so fall back to REST like an unavailable producer does.
+                retry::NonIdempotentFailure::NotSent(e) => {
+                    tracing::warn!(error = %e, "falcon create not sent; falling back to REST");
+                    return Ok(None);
+                }
+                failure => return Err(failure),
+            },
+        };
         tracing::debug!(
             process_instance_key = %outcome.process_instance_key,
             process_completed = outcome.process_completed,
@@ -1469,6 +1481,7 @@ fn falcon_create_failure(err: CamundaError) -> retry::NonIdempotentFailure {
         err @ (CamundaError::Api { .. } | CamundaError::OutcomeUnknown { .. }) => F::Dispatched {
             err,
             pre_dispatch_known: true,
+            redirected: false,
         },
         err => F::NotSent(err),
     }
