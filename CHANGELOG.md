@@ -1,3 +1,10 @@
+# [11.0.0-alpha.20](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.19...v11.0.0-alpha.20) (2026-12-16)
+
+
+### Features
+
+* add example coverage for getCase ([#331](https://github.com/camunda/orchestration-cluster-api-rust/issues/331)) ([85dbfae](https://github.com/camunda/orchestration-cluster-api-rust/commit/85dbfae175100c90226d78d36179cd3c59b90a6e))
+
 # [11.0.0-alpha.19](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.18...v11.0.0-alpha.19) (2026-12-14)
 
 
