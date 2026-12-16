@@ -572,7 +572,10 @@ impl CamundaClient {
                 result.map_err(|e| F::Dispatched {
                     err: e.into(),
                     pre_dispatch_known: self.observes_redirects && !redirected,
-                    redirected,
+                    // A caller-supplied client cannot report redirects, so a
+                    // not-applied status may have come from a redirect target after the
+                    // POST was sent: fail closed and treat it as redirected.
+                    redirected: redirected || !self.observes_redirects,
                 })
             }
         })
@@ -2392,6 +2395,24 @@ mod tests {
         .await;
         assert!(!res.expect_err("fails").is_outcome_unknown());
         assert_eq!(attempts, 4);
+    }
+
+    /// A caller-supplied client cannot report redirects, so a not-applied status (which
+    /// may come from a redirect target after the POST was sent) is not retried without
+    /// the opt-in: it is an unknown outcome.
+    #[tokio::test]
+    async fn create_on_custom_client_does_not_retry_not_applied_status() {
+        for status in [429, 503] {
+            let (res, attempts) = run_create(
+                vec![status],
+                CamundaOptions::new().with_http_client(reqwest::Client::new()),
+                CreateProcessInstanceOptions::new(),
+            )
+            .await;
+            let err = res.expect_err("fails");
+            assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+            assert_eq!(attempts, 1, "{status}");
+        }
     }
 
     #[tokio::test]
