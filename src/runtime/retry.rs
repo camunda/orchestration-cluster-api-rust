@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use super::clock::Clock;
 use super::config::{JobCommandRetryConfig, RetryConfig, UnfencedFailAndError};
-use super::contract::{self, CallClass, GiveUpReason, RetryAction, RetryCommand, StepInput};
+use super::contract::{
+    self, CallClass, GiveUpReason, InitiationStepInput, RetryAction, RetryCommand, StepInput,
+};
 use super::errors::{CamundaError, Result};
 use super::random::Random;
 
@@ -396,6 +398,75 @@ where
     }
 }
 
+/// Run an **initiating call** (`deployResource`, `publishMessage`, `broadcastSignal`),
+/// each decision made by the kernel's `Initiation_Step`. A 429 / 503 is not retried
+/// (`initiate.fail-fast`) unless `retry_backpressure` is set, and surfaces as
+/// [`CamundaError::ServerBackpressure`], also once an opted-in retry budget is spent.
+/// Every other failure is retried as [`with_retry`] does.
+pub(crate) async fn with_retry_initiating<T, F, Fut>(
+    cfg: &RetryConfig,
+    clock: &dyn Clock,
+    random: &dyn Random,
+    retry_backpressure: bool,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let max_attempts = max_attempts(cfg);
+    let mut attempt = 0u32;
+    loop {
+        let err = match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
+        let Some((status, request_sent)) = call_status(&err) else {
+            return Err(err);
+        };
+        let decision = contract::initiation_step(InitiationStepInput {
+            attempt,
+            status,
+            request_sent,
+            max_attempts,
+            base_ms: cfg.base_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            saw_unknown: false,
+            idempotent: true,
+            retry_unknown_outcome: false,
+            retry_backpressure,
+        });
+        if decision.action != RetryAction::Retry {
+            return Err(if contract::is_backpressure_status(status) {
+                server_backpressure(err)
+            } else {
+                err
+            });
+        }
+        let delay = jitter(decision.delay_ms, random);
+        tracing::debug!(
+            attempt,
+            max_attempts,
+            delay_ms = delay.as_millis() as u64,
+            error = %err,
+            "retrying initiating call"
+        );
+        clock.sleep(delay).await;
+    }
+}
+
+/// Wrap a 429 / 503 as [`CamundaError::ServerBackpressure`] (once).
+fn server_backpressure(err: CamundaError) -> CamundaError {
+    if err.is_server_backpressure() {
+        err
+    } else {
+        CamundaError::ServerBackpressure {
+            source: Box::new(err),
+        }
+    }
+}
+
 /// How a non-idempotent attempt failed, so the retry policy can tell a failure that never
 /// reached the server from one whose request was dispatched.
 #[derive(Debug)]
@@ -447,7 +518,9 @@ fn outcome_unknown(err: CamundaError) -> CamundaError {
 /// request) as [`with_retry`] does. A failure whose outcome is unknown (500 / 502 / 504,
 /// a transport failure after sending or on a redirect hop) is not resent unless
 /// `retry_unknown_outcome` is set; it surfaces as [`CamundaError::OutcomeUnknown`]. With
-/// the opt-in it is resent within the same attempt budget. Once any attempt had an
+/// the opt-in it is resent within the same attempt budget. A 429 / 503 is not retried
+/// unless `retry_backpressure` is set (`initiate.fail-fast`); it surfaces as
+/// [`CamundaError::ServerBackpressure`]. Once any attempt had an
 /// unknown outcome, every later terminal error is still reported as outcome-unknown: a
 /// later not-applied response does not resolve whether the earlier attempt applied.
 pub(crate) async fn with_retry_non_idempotent<T, F, Fut>(
@@ -455,6 +528,7 @@ pub(crate) async fn with_retry_non_idempotent<T, F, Fut>(
     clock: &dyn Clock,
     random: &dyn Random,
     retry_unknown_outcome: bool,
+    retry_backpressure: bool,
     mut op: F,
 ) -> Result<T>
 where
@@ -505,7 +579,15 @@ where
             }
         };
         let delay_ms = if unknown {
-            if !retry_unknown_outcome || attempt >= max_attempts {
+            // A 429 / 503 is only resent with the backpressure opt-in, even when the
+            // outcome is unknown (redirected, or classified unknown by a custom client).
+            let backpressure = err
+                .status()
+                .is_some_and(|s| contract::is_backpressure_status(i32::from(s)));
+            if !retry_unknown_outcome
+                || attempt >= max_attempts
+                || (backpressure && !retry_backpressure)
+            {
                 return Err(finish(err));
             }
             let max = cfg.max_delay_ms.clamp(1, contract::MAX_DELAY_MS);
@@ -514,21 +596,28 @@ where
             let Some((status, request_sent)) = status else {
                 return Err(finish(err));
             };
-            let decision = contract::step(StepInput {
-                class: CallClass::Ordinary,
+            // Earlier unknown outcomes are reported by `finish`; the kernel decides only
+            // whether this not-applied failure is retried.
+            let decision = contract::initiation_step(InitiationStepInput {
                 attempt,
                 status,
                 request_sent,
                 max_attempts,
                 base_ms: cfg.base_delay_ms,
                 max_delay_ms: cfg.max_delay_ms,
-                command: RetryCommand::Complete,
-                fenced: false,
                 saw_unknown: false,
-                within_cutoff: false,
+                idempotent: false,
+                retry_unknown_outcome,
+                retry_backpressure,
             });
             if decision.action != RetryAction::Retry {
-                return Err(finish(err));
+                return Err(
+                    if !saw_unknown && contract::is_backpressure_status(status) {
+                        server_backpressure(err)
+                    } else {
+                        finish(err)
+                    },
+                );
             }
             decision.delay_ms
         };
@@ -768,28 +857,30 @@ mod tests {
         let http = reqwest::Client::new();
         for target in [dead, url] {
             let calls = AtomicU32::new(0);
-            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let req = http.post(&target).body("{}");
-                async move {
-                    req.send()
-                        .await
-                        .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
-                    Ok(())
-                }
-            })
-            .await
-            .expect_err("token endpoint fails");
+            let err =
+                with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let req = http.post(&target).body("{}");
+                    async move {
+                        req.send()
+                            .await
+                            .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect_err("token endpoint fails");
             assert!(!err.is_outcome_unknown(), "{err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts, "{target}");
         }
         let calls = AtomicU32::new(0);
-        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err::<(), _>(NonIdempotentFailure::NotSent(CamundaError::config("bad"))) }
-        })
-        .await
-        .expect_err("config");
+        let err =
+            with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(NonIdempotentFailure::NotSent(CamundaError::config("bad"))) }
+            })
+            .await
+            .expect_err("config");
         assert!(!err.is_outcome_unknown());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1273,21 +1364,22 @@ mod tests {
 
     async fn non_idempotent(statuses: &[u16], opt_in: bool) -> (Result<()>, u32) {
         let calls = AtomicU32::new(0);
-        let res = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
-            let n = calls.fetch_add(1, Ordering::SeqCst) as usize;
-            let status = statuses[n.min(statuses.len() - 1)];
-            async move {
-                if status == 200 {
-                    Ok(())
-                } else {
-                    Err(NonIdempotentFailure::sent(CamundaError::Api {
-                        status,
-                        body: None,
-                    }))
+        let res =
+            with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, true, || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) as usize;
+                let status = statuses[n.min(statuses.len() - 1)];
+                async move {
+                    if status == 200 {
+                        Ok(())
+                    } else {
+                        Err(NonIdempotentFailure::sent(CamundaError::Api {
+                            status,
+                            body: None,
+                        }))
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         (res, calls.load(Ordering::SeqCst))
     }
 
@@ -1334,18 +1426,19 @@ mod tests {
         let http = reqwest::Client::new();
         let (url, received) = mute_server(false).await;
         let calls = AtomicU32::new(0);
-        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let req = http.post(&url).body("{}");
-            async move {
-                req.send()
-                    .await
-                    .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
-                Ok(())
-            }
-        })
-        .await
-        .expect_err("closed without answering");
+        let err =
+            with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post(&url).body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("closed without answering");
         assert!(err.is_outcome_unknown(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(received.load(Ordering::SeqCst), 1);
@@ -1354,39 +1447,41 @@ mod tests {
         let dead = format!("http://{}/", listener.local_addr().unwrap());
         drop(listener);
         let calls = AtomicU32::new(0);
-        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let req = http.post(&dead).body("{}");
-            async move {
-                req.send()
-                    .await
-                    .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
-                Ok(())
-            }
-        })
-        .await
-        .expect_err("refused");
+        let err =
+            with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post(&dead).body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("refused");
         assert!(!err.is_outcome_unknown(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), cfg().max_attempts);
 
         // The same refused connect on a redirect hop: the original request was sent.
         let calls = AtomicU32::new(0);
-        let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let req = http.post(&dead).body("{}");
-            async move {
-                req.send()
-                    .await
-                    .map_err(|e| NonIdempotentFailure::Dispatched {
-                        err: e.into(),
-                        pre_dispatch_known: false,
-                        redirected: true,
-                    })?;
-                Ok(())
-            }
-        })
-        .await
-        .expect_err("refused on a later hop");
+        let err =
+            with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post(&dead).body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::Dispatched {
+                            err: e.into(),
+                            pre_dispatch_known: false,
+                            redirected: true,
+                        })?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("refused on a later hop");
         assert!(err.is_outcome_unknown(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1397,20 +1492,61 @@ mod tests {
     async fn redirected_not_applied_status_is_outcome_unknown() {
         for status in [429u16, 503] {
             let calls = AtomicU32::new(0);
-            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    Err::<(), _>(NonIdempotentFailure::Dispatched {
-                        err: CamundaError::Api { status, body: None },
-                        pre_dispatch_known: false,
-                        redirected: true,
-                    })
-                }
-            })
-            .await
-            .expect_err("redirected failure");
+            let err =
+                with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), false, true, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Err::<(), _>(NonIdempotentFailure::Dispatched {
+                            err: CamundaError::Api { status, body: None },
+                            pre_dispatch_known: false,
+                            redirected: true,
+                        })
+                    }
+                })
+                .await
+                .expect_err("redirected failure");
             assert!(err.is_outcome_unknown(), "{status}: {err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    /// An unknown-outcome 429/503 (here: redirected) is resent with the unknown-outcome
+    /// opt-in only when the backpressure opt-in is also set; otherwise one attempt.
+    #[tokio::test(start_paused = true)]
+    async fn unknown_outcome_backpressure_honours_backpressure_opt_out() {
+        for status in [429u16, 503] {
+            for wrapped in [false, true] {
+                for (retry_bp, expected) in [(false, 1u32), (true, max_attempts(&cfg()))] {
+                    let calls = AtomicU32::new(0);
+                    let err = with_retry_non_idempotent(
+                        &cfg(),
+                        LIVE.as_ref(),
+                        &Fixed(0.5),
+                        true,
+                        retry_bp,
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                let api = CamundaError::Api { status, body: None };
+                                Err::<(), _>(NonIdempotentFailure::Dispatched {
+                                    // Pre-wrapped OutcomeUnknown (custom client) or redirected.
+                                    err: if wrapped { outcome_unknown(api) } else { api },
+                                    pre_dispatch_known: false,
+                                    redirected: !wrapped,
+                                })
+                            }
+                        },
+                    )
+                    .await
+                    .expect_err("redirected failure");
+                    assert!(err.is_outcome_unknown(), "{status}: {err:?}");
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        expected,
+                        "{status} wrapped={wrapped} bp={retry_bp}"
+                    );
+                }
+            }
         }
     }
 
@@ -1421,18 +1557,19 @@ mod tests {
         let http = reqwest::Client::new();
         for opt_in in [false, true] {
             let calls = AtomicU32::new(0);
-            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let req = http.post("https://exa mple.invalid:notaport/").body("{}");
-                async move {
-                    req.send()
-                        .await
-                        .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
-                    Ok(())
-                }
-            })
-            .await
-            .expect_err("builder");
+            let err =
+                with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, true, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let req = http.post("https://exa mple.invalid:notaport/").body("{}");
+                    async move {
+                        req.send()
+                            .await
+                            .map_err(|e| NonIdempotentFailure::sent(e.into()))?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect_err("builder");
             assert!(!err.is_outcome_unknown(), "{err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
@@ -1445,18 +1582,19 @@ mod tests {
         let http = reqwest::Client::new();
         for opt_in in [false, true] {
             let calls = AtomicU32::new(0);
-            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let req = http.post("https://exa mple.invalid:notaport/").body("{}");
-                async move {
-                    req.send()
-                        .await
-                        .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
-                    Ok(())
-                }
-            })
-            .await
-            .expect_err("builder");
+            let err =
+                with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, true, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let req = http.post("https://exa mple.invalid:notaport/").body("{}");
+                    async move {
+                        req.send()
+                            .await
+                            .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect_err("builder");
             assert!(
                 matches!(&err, CamundaError::Network(e) if e.is_builder()),
                 "{err:?}"

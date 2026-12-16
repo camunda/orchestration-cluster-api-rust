@@ -61,6 +61,10 @@ pub struct CamundaOptions {
     /// overrides `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`; a per-call
     /// [`CreateProcessInstanceOptions::retry_unknown_outcome`] overrides it.
     pub retry_unknown_outcome: Option<bool>,
+    /// Whether initiating calls are retried on 429 / 503. When set, it overrides
+    /// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`; a per-call
+    /// [`CreateProcessInstanceOptions::retry_initiation_backpressure`] overrides it.
+    pub retry_initiation_backpressure: Option<bool>,
 }
 
 impl CamundaOptions {
@@ -111,6 +115,16 @@ impl CamundaOptions {
         self.retry_unknown_outcome = Some(retry);
         self
     }
+
+    /// Retry initiating calls (`createProcessInstance`, `deployResource`, `publishMessage`,
+    /// `broadcastSignal`) when the server answers 429 / 503, with the normal retry backoff
+    /// and budget. Off by default: such a call is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`]. Takes precedence over
+    /// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
+    pub fn with_retry_initiation_backpressure(mut self, retry: bool) -> Self {
+        self.retry_initiation_backpressure = Some(retry);
+        self
+    }
 }
 
 /// Per-call options for [`CamundaClient::create_process_instance_with_options`].
@@ -120,6 +134,10 @@ pub struct CreateProcessInstanceOptions {
     /// Resend after an unknown outcome. `None` uses the client setting
     /// ([`CamundaConfig::retry_unknown_outcome`]); `Some` wins over it and the environment.
     pub retry_unknown_outcome: Option<bool>,
+    /// Retry on 429 / 503. `None` uses the client setting
+    /// ([`CamundaConfig::retry_initiation_backpressure`]); `Some` wins over it and the
+    /// environment.
+    pub retry_initiation_backpressure: Option<bool>,
 }
 
 impl CreateProcessInstanceOptions {
@@ -131,6 +149,12 @@ impl CreateProcessInstanceOptions {
     /// Override whether this call is resent after an unknown outcome.
     pub fn with_retry_unknown_outcome(mut self, retry: bool) -> Self {
         self.retry_unknown_outcome = Some(retry);
+        self
+    }
+
+    /// Override whether this call is retried when the server answers 429 / 503.
+    pub fn with_retry_initiation_backpressure(mut self, retry: bool) -> Self {
+        self.retry_initiation_backpressure = Some(retry);
         self
     }
 }
@@ -188,6 +212,9 @@ impl CamundaClient {
         }
         if let Some(retry) = options.retry_unknown_outcome {
             config.retry_unknown_outcome = retry;
+        }
+        if let Some(retry) = options.retry_initiation_backpressure {
+            config.retry_initiation_backpressure = retry;
         }
         let observes_redirects = options.http_client.is_none();
         // The Falcon command-stream connector must apply the same TLS policy as REST, so
@@ -313,6 +340,32 @@ impl CamundaClient {
             &self.config.retry,
             self.clock.as_ref(),
             self.random.as_ref(),
+            &op,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.bp.record_healthy_hint(),
+            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Run an initiating call (`deployResource`, `publishMessage`, `broadcastSignal`) under
+    /// the adaptive backpressure gate and [`retry::with_retry_initiating`]: a 429 / 503 is
+    /// sent once and fails with [`CamundaError::ServerBackpressure`] unless
+    /// [`CamundaConfig::retry_initiation_backpressure`] is on.
+    pub(crate) async fn guarded_initiating<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let _permit = self.bp.acquire_guard().await?;
+        let result = retry::with_retry_initiating(
+            &self.config.retry,
+            self.clock.as_ref(),
+            self.random.as_ref(),
+            self.config.retry_initiation_backpressure,
             &op,
         )
         .await;
@@ -489,8 +542,11 @@ impl CamundaClient {
     /// Create (start) a process instance. The configured default tenant id is applied when
     /// the instruction does not already specify one.
     ///
-    /// Not-applied failures (429, 503, a connect failure before sending) are retried. An
-    /// **unknown outcome** (500/502/504, or a timeout or reset after sending) is not
+    /// A **429 / 503** is not retried by default: the call is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`]. Opt in to retrying it with
+    /// [`CamundaOptions::with_retry_initiation_backpressure`],
+    /// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`, or per call. A connect failure before
+    /// sending is retried. An **unknown outcome** (500/502/504, or a timeout or reset after sending) is not
     /// resent, since the instance may already exist: the call fails with
     /// [`CamundaError::OutcomeUnknown`]. Opt in to resending with
     /// [`CamundaOptions::with_retry_unknown_outcome`], `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME`,
@@ -509,7 +565,8 @@ impl CamundaClient {
     }
 
     /// [`Self::create_process_instance`] with per-call options; a per-call
-    /// `retry_unknown_outcome` wins over the client setting and the environment.
+    /// `retry_unknown_outcome` or `retry_initiation_backpressure` wins over the client
+    /// setting and the environment.
     pub async fn create_process_instance_with_options(
         &self,
         instruction: models::ProcessInstanceCreationInstruction,
@@ -518,6 +575,9 @@ impl CamundaClient {
         let retry_unknown_outcome = options
             .retry_unknown_outcome
             .unwrap_or(self.config.retry_unknown_outcome);
+        let retry_backpressure = options
+            .retry_initiation_backpressure
+            .unwrap_or(self.config.retry_initiation_backpressure);
         let instruction = self.inject_instance_tenant(instruction);
 
         // Each attempt goes over the Falcon command stream when the gateway advertises it,
@@ -530,6 +590,7 @@ impl CamundaClient {
             self.clock.as_ref(),
             self.random.as_ref(),
             retry_unknown_outcome,
+            retry_backpressure,
             &|| {
                 let instruction = instruction.clone();
                 async move {
@@ -734,13 +795,17 @@ impl CamundaClient {
 
     /// Deploy one or more resources (BPMN, DMN, forms) from local file paths. The
     /// configured default tenant id is applied when `tenant_id` is `None`.
+    ///
+    /// An initiating call: a 429 / 503 is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`] unless
+    /// [`CamundaOptions::with_retry_initiation_backpressure`] is on.
     pub async fn deploy_resources(
         &self,
         resources: Vec<std::path::PathBuf>,
         tenant_id: Option<String>,
     ) -> Result<models::DeploymentResult> {
         let tenant_id = apply_default_tenant_str(tenant_id, &self.config);
-        self.guarded(|| {
+        self.guarded_initiating(|| {
             let resources = resources.clone();
             let tenant_id = tenant_id.clone();
             async move {
@@ -760,12 +825,16 @@ impl CamundaClient {
     ///
     /// This is the params-struct twin of [`CamundaClient::deploy_resources`], kept so the
     /// generated-facade surface applies the default tenant like the sibling SDKs do.
+    ///
+    /// An initiating call: a 429 / 503 is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`] unless
+    /// [`CamundaOptions::with_retry_initiation_backpressure`] is on.
     pub async fn create_deployment(
         &self,
         params: resource_api::CreateDeploymentParams,
     ) -> Result<models::DeploymentResult> {
         let tenant_id = apply_default_tenant_str(params.tenant_id, &self.config);
-        self.guarded(|| {
+        self.guarded_initiating(|| {
             let resources = params.resources.clone();
             let tenant_id = tenant_id.clone();
             async move {
@@ -784,12 +853,16 @@ impl CamundaClient {
 
     /// Publish a message (no correlation key matching against active subscriptions only —
     /// buffered). The configured default tenant id is applied when unset.
+    ///
+    /// An initiating call: a 429 / 503 is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`] unless
+    /// [`CamundaOptions::with_retry_initiation_backpressure`] is on.
     pub async fn publish_message(
         &self,
         mut request: models::MessagePublicationRequest,
     ) -> Result<models::MessagePublicationResult> {
         request.tenant_id = self.with_default_tenant(request.tenant_id);
-        self.guarded(|| {
+        self.guarded_initiating(|| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -823,12 +896,16 @@ impl CamundaClient {
     }
 
     /// Broadcast a signal. The configured default tenant id is applied when unset.
+    ///
+    /// An initiating call: a 429 / 503 is sent once and fails with
+    /// [`CamundaError::ServerBackpressure`] unless
+    /// [`CamundaOptions::with_retry_initiation_backpressure`] is on.
     pub async fn broadcast_signal(
         &self,
         mut request: models::SignalBroadcastRequest,
     ) -> Result<models::SignalBroadcastResult> {
         request.tenant_id = self.with_default_tenant(request.tenant_id);
-        self.guarded(|| {
+        self.guarded_initiating(|| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -2265,6 +2342,12 @@ mod tests {
 
     // --- Unknown outcome on createProcessInstance (issue #337) ----------------
 
+    const SCRIPTED_OK_BODY: &str = concat!(
+        r#"{"processDefinitionId":"p","processDefinitionVersion":1,"tenantId":"<default>","#,
+        r#""variables":{},"processDefinitionKey":"1","processInstanceKey":"2","tags":[],"businessId":null,"#,
+        r#""deploymentKey":"3","deployments":[],"messageKey":"4","signalKey":"5"}"#
+    );
+
     /// A server answering request `n` with `statuses[n]` (the last one repeats). Returns
     /// its address and the number of requests it received.
     async fn scripted_server(
@@ -2299,7 +2382,14 @@ mod tests {
                     .find_map(|l| l.strip_prefix("content-length:"))
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(0);
-                while req.len() < head_end + len {
+                // A streamed (multipart file) body is chunked: read to the last chunk, so
+                // the answer never races the upload.
+                let chunked = head.contains("transfer-encoding: chunked");
+                while if chunked {
+                    !req[head_end..].ends_with(b"0\r\n\r\n")
+                } else {
+                    req.len() < head_end + len
+                } {
                     match sock.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => req.extend_from_slice(&buf[..n]),
@@ -2307,8 +2397,16 @@ mod tests {
                 }
                 let n = seen.fetch_add(1, Ordering::SeqCst) as usize;
                 let status = statuses[n.min(statuses.len() - 1)];
+                // A 2xx body every initiating result (create, deploy, publish, broadcast)
+                // deserializes from; serde ignores the fields a result does not have.
+                let body = if (200..300).contains(&status) {
+                    SCRIPTED_OK_BODY
+                } else {
+                    "{}"
+                };
                 let resp = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
@@ -2361,29 +2459,204 @@ mod tests {
         }
     }
 
+    // --- Initiating calls on 429 / 503 (issue #339) ----------------------------
+
+    /// By default a create that gets 429 / 503 is sent once and fails with the typed
+    /// backpressure error, not an unknown outcome.
     #[tokio::test]
-    async fn create_not_applied_failures_are_still_retried() {
+    async fn create_backpressure_fails_fast_by_default() {
         for status in [429, 503] {
             let (res, attempts) = run_create(
-                vec![status, status, 400],
+                vec![status, 200],
                 CamundaOptions::new(),
                 CreateProcessInstanceOptions::new(),
             )
             .await;
-            let err = res.expect_err("ends with 400");
+            let err = res.expect_err("fails fast");
+            assert!(err.is_server_backpressure(), "{status}: {err:?}");
             assert!(!err.is_outcome_unknown());
-            assert_eq!(err.status(), Some(400));
+            assert_eq!(err.status(), Some(status));
+            assert_eq!(attempts, 1, "{status}");
+        }
+    }
+
+    /// With the opt-in, a create that gets 429 / 503 is retried and succeeds once the
+    /// server recovers; a spent budget still fails with the typed backpressure error.
+    #[tokio::test]
+    async fn create_backpressure_is_retried_with_the_opt_in() {
+        for status in [429, 503] {
+            let (res, attempts) = run_create(
+                vec![status, status, 200],
+                CamundaOptions::new().with_retry_initiation_backpressure(true),
+                CreateProcessInstanceOptions::new(),
+            )
+            .await;
+            res.expect("succeeds once the server recovers");
             assert_eq!(attempts, 3, "{status}");
         }
-        // Exhausting the budget on not-applied failures is not an unknown outcome.
         let (res, attempts) = run_create(
             vec![503],
-            CamundaOptions::new(),
+            CamundaOptions::new().with_retry_initiation_backpressure(true),
             CreateProcessInstanceOptions::new(),
         )
         .await;
-        assert!(!res.expect_err("fails").is_outcome_unknown());
-        assert_eq!(attempts, 4);
+        let err = res.expect_err("budget spent");
+        assert!(err.is_server_backpressure(), "{err:?}");
+        assert_eq!(attempts, 4, "max attempts");
+        // A later terminal error ends the retries as itself.
+        let (res, attempts) = run_create(
+            vec![429, 400],
+            CamundaOptions::new().with_retry_initiation_backpressure(true),
+            CreateProcessInstanceOptions::new(),
+        )
+        .await;
+        let err = res.expect_err("ends with 400");
+        assert_eq!(err.status(), Some(400));
+        assert!(!err.is_server_backpressure());
+        assert_eq!(attempts, 2);
+    }
+
+    /// The env var turns the opt-in on; the client setting beats it and a per-call
+    /// setting beats both.
+    #[tokio::test]
+    async fn create_backpressure_opt_in_precedence() {
+        for (opts, call, want_attempts) in [
+            (
+                CamundaOptions::new().with("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", "on"),
+                CreateProcessInstanceOptions::new(),
+                2,
+            ),
+            (
+                CamundaOptions::new()
+                    .with("CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE", "true")
+                    .with_retry_initiation_backpressure(false),
+                CreateProcessInstanceOptions::new(),
+                1,
+            ),
+            (
+                CamundaOptions::new().with_retry_initiation_backpressure(true),
+                CreateProcessInstanceOptions::new().with_retry_initiation_backpressure(false),
+                1,
+            ),
+            (
+                CamundaOptions::new(),
+                CreateProcessInstanceOptions::new().with_retry_initiation_backpressure(true),
+                2,
+            ),
+        ] {
+            let (res, attempts) = run_create(vec![429, 200], opts, call).await;
+            assert_eq!(attempts, want_attempts);
+            assert_eq!(res.is_ok(), want_attempts == 2);
+        }
+        let client = unknown_outcome_client("127.0.0.1:1".parse().unwrap(), CamundaOptions::new());
+        assert!(
+            !client.config().retry_initiation_backpressure,
+            "off by default"
+        );
+    }
+
+    /// A connect failure before sending is still retried by default.
+    #[tokio::test]
+    async fn create_not_sent_failures_are_still_retried() {
+        // Nothing listens on the port: every attempt fails before sending.
+        let client = unknown_outcome_client("127.0.0.1:1".parse().unwrap(), CamundaOptions::new());
+        let err = client
+            .create_process_instance(create_instruction())
+            .await
+            .expect_err("unreachable");
+        assert!(!err.is_server_backpressure());
+        assert!(!err.is_outcome_unknown(), "{err:?}");
+    }
+
+    /// Which initiating call [`run_initiating`] makes.
+    #[derive(Debug, Clone, Copy)]
+    enum Initiating {
+        Deploy,
+        Publish,
+        Broadcast,
+    }
+
+    async fn run_initiating(
+        call: Initiating,
+        statuses: Vec<u16>,
+        opts: CamundaOptions,
+    ) -> (Result<()>, u32) {
+        let (addr, count) = scripted_server(statuses).await;
+        let client = unknown_outcome_client(addr, opts);
+        let res = match call {
+            Initiating::Deploy => {
+                let path = std::env::temp_dir().join(format!(
+                    "camunda-sdk-339-{}-{}.bpmn",
+                    std::process::id(),
+                    addr.port()
+                ));
+                std::fs::write(&path, "<definitions/>").unwrap();
+                let res = client
+                    .create_deployment(resource_api::CreateDeploymentParams {
+                        resources: vec![path.clone()],
+                        tenant_id: None,
+                    })
+                    .await
+                    .map(drop);
+                let _ = std::fs::remove_file(&path);
+                res
+            }
+            Initiating::Publish => client
+                .publish_message(
+                    serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": "k"}))
+                        .unwrap(),
+                )
+                .await
+                .map(drop),
+            Initiating::Broadcast => client
+                .broadcast_signal(
+                    serde_json::from_value(serde_json::json!({"signalName": "s"})).unwrap(),
+                )
+                .await
+                .map(drop),
+        };
+        (res, count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Deploy, publish message and broadcast signal fail fast on 429 / 503 by default and
+    /// retry them with the opt-in.
+    #[tokio::test]
+    async fn other_initiating_calls_fail_fast_on_backpressure_unless_opted_in() {
+        for call in [
+            Initiating::Deploy,
+            Initiating::Publish,
+            Initiating::Broadcast,
+        ] {
+            for status in [429, 503] {
+                let (res, attempts) =
+                    run_initiating(call, vec![status, 200], CamundaOptions::new()).await;
+                let err = res.expect_err("fails fast");
+                assert!(err.is_server_backpressure(), "{call:?} {status}: {err:?}");
+                assert_eq!(err.status(), Some(status));
+                assert_eq!(attempts, 1, "{call:?} {status}");
+
+                let (res, attempts) = run_initiating(
+                    call,
+                    vec![status, status, 200],
+                    CamundaOptions::new().with_retry_initiation_backpressure(true),
+                )
+                .await;
+                res.unwrap_or_else(|e| panic!("{call:?} {status}: {e:?}"));
+                assert_eq!(attempts, 3, "{call:?} {status}");
+            }
+            let (res, attempts) = run_initiating(
+                call,
+                vec![503],
+                CamundaOptions::new().with_retry_initiation_backpressure(true),
+            )
+            .await;
+            assert!(res.expect_err("spent").is_server_backpressure(), "{call:?}");
+            assert_eq!(attempts, 4, "{call:?}");
+            // Other retryable statuses keep their retry rule.
+            let (res, attempts) = run_initiating(call, vec![502, 200], CamundaOptions::new()).await;
+            res.unwrap_or_else(|e| panic!("{call:?} 502: {e:?}"));
+            assert_eq!(attempts, 2, "{call:?}");
+        }
     }
 
     /// A caller-supplied client cannot report redirects, so a not-applied status (which

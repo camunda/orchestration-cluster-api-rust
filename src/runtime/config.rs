@@ -158,6 +158,15 @@ pub struct CamundaConfig {
     /// call fails at once with [`CamundaError::OutcomeUnknown`](super::errors::CamundaError::OutcomeUnknown);
     /// on, it is resent within the normal attempt budget and may create a duplicate.
     pub retry_unknown_outcome: bool,
+    /// Whether an **initiating call** (`createProcessInstance`, `deployResource`,
+    /// `publishMessage`, `broadcastSignal`) is retried when the server answers 429 / 503
+    /// (`CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`, default `false`). Off, such a call is
+    /// sent once and fails at once with
+    /// [`CamundaError::ServerBackpressure`](super::errors::CamundaError::ServerBackpressure),
+    /// so the SDK keeps no hidden queue on the producer path. On, it is retried with the
+    /// [`retry`](Self::retry) backoff and budget; a spent budget still fails with
+    /// `ServerBackpressure`.
+    pub retry_initiation_backpressure: bool,
     /// TLS / mutual-TLS configuration.
     pub tls: TlsConfig,
     /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`.
@@ -192,6 +201,10 @@ impl std::fmt::Debug for CamundaConfig {
             .field("retry", &self.retry)
             .field("job_command_retry", &self.job_command_retry)
             .field("retry_unknown_outcome", &self.retry_unknown_outcome)
+            .field(
+                "retry_initiation_backpressure",
+                &self.retry_initiation_backpressure,
+            )
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
@@ -246,8 +259,8 @@ impl LogLevel {
 
 /// Transient-error HTTP retry policy (`CAMUNDA_SDK_HTTP_RETRY_*`).
 ///
-/// Initiating operations that fail with a retryable signal (HTTP 429/502/503/504, or a
-/// network error) are retried with exponential backoff and full jitter. Job commands
+/// Operations that fail with a retryable signal (HTTP 429/502/503/504, or a network
+/// error) are retried with exponential backoff and full jitter. Job commands
 /// (complete / fail / throw error) use the same backoff and attempt limit under the
 /// job-command retry rule (see [`JobCommandRetryConfig`]).
 #[derive(Debug, Clone)]
@@ -526,6 +539,11 @@ impl CamundaConfig {
                 )?,
             },
             retry_unknown_outcome: parse_bool(&get, "CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME", false),
+            retry_initiation_backpressure: parse_bool(
+                &get,
+                "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE",
+                false,
+            ),
             tls: TlsConfig {
                 cert: get("CAMUNDA_MTLS_CERT"),
                 key: get("CAMUNDA_MTLS_KEY"),

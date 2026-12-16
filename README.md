@@ -270,6 +270,7 @@ default header on that client.
 | `CAMUNDA_SDK_LOG_LEVEL` | SDK log level for `CamundaClient::init_logging`: `OFF` \| `ERROR` \| `WARN` \| `INFO` (default) \| `DEBUG` \| `TRACE`. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | Default timeout for `CamundaClient::eventual` consistency polling (default `10000`). |
 | `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | Max attempts for transient-error retry of initiating operations (default `4`; `1` disables retry). |
+| `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `on`/`true` retries initiating calls (`create_process_instance`, `deploy_resources` / `create_deployment`, `publish_message`, `broadcast_signal`) on `429`/`503` with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget; default `false`: sent once, fail with `CamundaError::ServerBackpressure`. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `true` resends non-idempotent calls (`create_process_instance`) after an unknown outcome (500/502/504, reset after send); default `false`: fail with `CamundaError::OutcomeUnknown`. |
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` / `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | Full-jitter backoff bounds for HTTP retry (defaults `250` / `5000`). |
 | `CAMUNDA_MTLS_CERT` / `CAMUNDA_MTLS_CERT_PATH` | Client certificate (inline PEM or file path) for mutual TLS. |
@@ -305,15 +306,25 @@ live state via `CamundaClient::backpressure_state`.
 
 The runtime mirrors the JS/Python/C# SDKs:
 
-- **Transient HTTP retry** — initiating operations retry `429`/`502`/`503`/`504` and network
+- **Transient HTTP retry** — operations retry `429`/`502`/`503`/`504` and network
   errors with full-jitter backoff (`CAMUNDA_SDK_HTTP_RETRY_*`). Drain operations are never
   retried blindly.
+- **Initiating calls fail fast on backpressure** — `create_process_instance`,
+  `deploy_resources` / `create_deployment`, `publish_message` and `broadcast_signal` are
+  sent **once** when the server answers `429`/`503`: the call fails with
+  `CamundaError::ServerBackpressure` (check with `err.is_server_backpressure()`; distinct
+  from `OutcomeUnknown` and other API errors), so the SDK keeps no hidden queue on the
+  producer path. Back off and try again, or shed the load. Opt in to retrying with the normal
+  backoff and budget with `CamundaOptions::with_retry_initiation_backpressure(true)` or
+  `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE=on` (and per create with
+  `CreateProcessInstanceOptions::with_retry_initiation_backpressure`); a spent budget still
+  fails with `ServerBackpressure`. Other statuses keep their retry rules.
 - **No resend after an unknown outcome** — `create_process_instance` is not idempotent. A
   `500`/`502`/`504`, or a timeout or reset after the request was sent, may already have
   created the instance, so it is not resent: the call fails with
   `CamundaError::OutcomeUnknown` (check with `err.is_outcome_unknown()`) and you reconcile,
-  e.g. by searching for the instance. `429`/`503` and failures before sending are still
-  retried. Opt in to resending (within the normal attempt budget) with
+  e.g. by searching for the instance. Failures before sending are still retried (`429`/`503`
+  only with the opt-in above). Opt in to resending (within the normal attempt budget) with
   `CamundaOptions::with_retry_unknown_outcome(true)`, `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME=true`,
   or per call with `create_process_instance_with_options(.., CreateProcessInstanceOptions::new().with_retry_unknown_outcome(true))`,
   which wins over both.

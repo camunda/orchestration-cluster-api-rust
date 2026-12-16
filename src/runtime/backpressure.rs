@@ -145,7 +145,9 @@ pub fn is_backpressure_error(err: &CamundaError) -> bool {
     match err {
         CamundaError::Api { status, body } => is_backpressure_response(*status, body.as_deref()),
         // An unknown outcome wraps the server's answer; its backpressure signal still counts.
-        CamundaError::OutcomeUnknown { source } => is_backpressure_error(source),
+        CamundaError::OutcomeUnknown { source } | CamundaError::ServerBackpressure { source } => {
+            is_backpressure_error(source)
+        }
         _ => false,
     }
 }
