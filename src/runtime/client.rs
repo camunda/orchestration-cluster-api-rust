@@ -325,36 +325,6 @@ impl CamundaClient {
     }
 
     /// Run a **non-idempotent** initiating operation under the adaptive backpressure gate
-    /// and the unknown-outcome rule ([`retry::with_retry_non_idempotent`]): not-applied
-    /// failures are retried; an unknown outcome fails with
-    /// [`CamundaError::OutcomeUnknown`] unless `retry_unknown_outcome` is set.
-    pub(crate) async fn guarded_non_idempotent<T, F, Fut>(
-        &self,
-        retry_unknown_outcome: bool,
-        op: F,
-    ) -> Result<T>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = std::result::Result<T, retry::NonIdempotentFailure>>,
-    {
-        let _permit = self.bp.acquire_guard().await?;
-        let result = retry::with_retry_non_idempotent(
-            &self.config.retry,
-            self.clock.as_ref(),
-            self.random.as_ref(),
-            retry_unknown_outcome,
-            &op,
-        )
-        .await;
-        match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
-        }
-        result
-    }
-
-    /// Run a **non-idempotent** initiating operation under the adaptive backpressure gate
     /// but *without* the transient-retry policy: acquire a permit, await the operation
     /// exactly once, record the outcome, and release the permit.
     ///
@@ -551,35 +521,54 @@ impl CamundaClient {
         let instruction = self.inject_instance_tenant(instruction);
 
         // Each attempt goes over the Falcon command stream when the gateway advertises it,
-        // else REST; both feed the same unknown-outcome policy.
-        self.guarded_non_idempotent(retry_unknown_outcome, || {
-            let instruction = instruction.clone();
-            async move {
-                use retry::NonIdempotentFailure as F;
-                if self.falcon_caps().await.is_some() {
-                    if let Some(result) = self.create_process_instance_falcon(&instruction).await? {
-                        return Ok(result);
+        // else REST; both feed the same unknown-outcome policy. Only REST attempts take a
+        // backpressure permit: the Falcon stream is credit-metered by the gateway, and an
+        // `await_completion` create would otherwise hold a permit for the whole wait and
+        // starve other initiating calls (e.g. job activation) on the same client.
+        let result = retry::with_retry_non_idempotent(
+            &self.config.retry,
+            self.clock.as_ref(),
+            self.random.as_ref(),
+            retry_unknown_outcome,
+            &|| {
+                let instruction = instruction.clone();
+                async move {
+                    use retry::NonIdempotentFailure as F;
+                    if self.falcon_caps().await.is_some() {
+                        if let Some(result) =
+                            self.create_process_instance_falcon(&instruction).await?
+                        {
+                            return Ok(result);
+                        }
                     }
+                    let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
+                    // Preparing (e.g. fetching an OAuth token) never sends the create.
+                    let cfg = self.configuration().await.map_err(F::NotSent)?;
+                    let params = process_instance_api::CreateProcessInstanceParams {
+                        process_instance_creation_instruction: instruction,
+                    };
+                    let (result, redirected) = observe_redirects(
+                        process_instance_api::create_process_instance(&cfg, params),
+                    )
+                    .await;
+                    result.map_err(|e| F::Dispatched {
+                        err: e.into(),
+                        pre_dispatch_known: self.observes_redirects && !redirected,
+                        // A caller-supplied client cannot report redirects, so a
+                        // not-applied status may have come from a redirect target after the
+                        // POST was sent: fail closed and treat it as redirected.
+                        redirected: redirected || !self.observes_redirects,
+                    })
                 }
-                // Preparing (e.g. fetching an OAuth token) never sends the create.
-                let cfg = self.configuration().await.map_err(F::NotSent)?;
-                let params = process_instance_api::CreateProcessInstanceParams {
-                    process_instance_creation_instruction: instruction,
-                };
-                let (result, redirected) =
-                    observe_redirects(process_instance_api::create_process_instance(&cfg, params))
-                        .await;
-                result.map_err(|e| F::Dispatched {
-                    err: e.into(),
-                    pre_dispatch_known: self.observes_redirects && !redirected,
-                    // A caller-supplied client cannot report redirects, so a
-                    // not-applied status may have come from a redirect target after the
-                    // POST was sent: fail closed and treat it as redirected.
-                    redirected: redirected || !self.observes_redirects,
-                })
-            }
-        })
-        .await
+            },
+        )
+        .await;
+        match &result {
+            Ok(_) => self.bp.record_healthy_hint(),
+            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
+            Err(_) => {}
+        }
+        result
     }
 
     /// Create a process instance over the falcon stream. Returns `Ok(None)` to
