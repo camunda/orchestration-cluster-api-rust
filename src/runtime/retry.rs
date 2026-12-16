@@ -473,6 +473,8 @@ where
         let (err, unknown, status) = match failure {
             NonIdempotentFailure::NotSent(err) => {
                 let status = match &err {
+                    // A request that could not be built is a permanent client error.
+                    CamundaError::Network(e) if e.is_builder() => None,
                     CamundaError::Network(_) => Some((0, false)),
                     _ => None,
                 };
@@ -1433,6 +1435,33 @@ mod tests {
             .expect_err("builder");
             assert!(!err.is_outcome_unknown(), "{err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// A preparation-stage builder error (reported before dispatch, e.g. an invalid URL)
+    /// is a permanent client error: exactly one attempt, the error returned as-is.
+    #[tokio::test(start_paused = true)]
+    async fn preparation_builder_error_makes_exactly_one_attempt() {
+        let http = reqwest::Client::new();
+        for opt_in in [false, true] {
+            let calls = AtomicU32::new(0);
+            let err = with_retry_non_idempotent(&cfg(), LIVE.as_ref(), &Fixed(0.5), opt_in, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let req = http.post("http://exa mple.invalid:notaport/").body("{}");
+                async move {
+                    req.send()
+                        .await
+                        .map_err(|e| NonIdempotentFailure::NotSent(e.into()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("builder");
+            assert!(
+                matches!(&err, CamundaError::Network(e) if e.is_builder()),
+                "{err:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "opt_in={opt_in}");
         }
     }
 }
