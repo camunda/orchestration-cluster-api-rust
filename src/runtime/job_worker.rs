@@ -138,11 +138,11 @@ impl Drop for SlotLease {
     }
 }
 
-/// Default ceiling for the poll-failure back-off.
-const DEFAULT_MAX_POLL_BACKOFF_MS: u64 = 30_000;
+/// Default ceiling for the poll-failure back-off (`activate.error-backoff` cap).
+const DEFAULT_MAX_POLL_BACKOFF_MS: u64 = 60_000;
 
-/// Floor for the poll-failure back-off base, so a zero `poll_interval_ms` still backs off.
-const MIN_POLL_BACKOFF_BASE_MS: u64 = 100;
+/// Default base of the poll-failure back-off (`activate.error-backoff` base).
+const DEFAULT_POLL_BACKOFF_BASE_MS: u64 = 2_000;
 
 /// Whether a poll error is a configuration error that no amount of retrying fixes. Every
 /// other error (network, 5xx, backpressure, auth refresh races, ...) is ridden out with a
@@ -158,24 +158,91 @@ fn is_fatal_poll_error(e: &CamundaError) -> bool {
     }
 }
 
-/// The back-off before the next poll after `failures` (>= 1) consecutive poll failures:
-/// `base × 2^(failures-1)` capped at `max_ms`, with equal jitter (half fixed, half
-/// random) so it keeps growing while workers still spread out. Returns the delay and the
-/// un-jittered ceiling for that step.
+/// Whether a poll error is an authentication / authorization rejection (401 / 403, or a
+/// failed token fetch). These neither extend nor reset the transient error streak
+/// (`activate.error-backoff`); they are held separately.
+fn is_auth_poll_error(e: &CamundaError) -> bool {
+    matches!(e, CamundaError::Auth(_)) || matches!(e.status(), Some(401 | 403))
+}
+
+/// The delay before the next activation after the `streak`-th (>= 1) consecutive
+/// transient activation failure (`activate.error-backoff`):
+/// `D = min(cap, base × 2^(streak-1))`, and the delay is drawn uniformly (equal jitter)
+/// from `[max(D - D/2, P), max(D, P)]`, where `P` is the poll interval. Never zero.
+/// Returns the delay and `D`.
 fn poll_failure_backoff(
-    base: Duration,
-    max_ms: u64,
-    failures: u32,
+    base_ms: u64,
+    cap_ms: u64,
+    poll_interval: Duration,
+    streak: u32,
     random: &dyn super::random::Random,
 ) -> (Duration, u64) {
-    let base_ms = (base.as_millis() as u64).max(MIN_POLL_BACKOFF_BASE_MS);
-    let exp = failures.saturating_sub(1).min(32);
-    let step = base_ms.saturating_mul(1u64 << exp).min(max_ms.max(1));
-    let half = step / 2;
-    let jitter = ((step - half) as f64 * random.next_f64()) as u64;
+    let poll_ms = poll_interval.as_millis() as u64;
+    // 2^(streak-1), saturating at u64::MAX once the shift would overflow, so the
+    // product keeps growing until it reaches the cap.
+    let factor = 1u64
+        .checked_shl(streak.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    let d = base_ms.saturating_mul(factor).min(cap_ms);
+    let lo = (d - d / 2).max(poll_ms);
+    let hi = d.max(poll_ms);
+    // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so scale
+    // by the count of values (`hi - lo + 1`) or the upper endpoint is never drawn.
+    let jitter = ((hi - lo).saturating_add(1) as f64 * random.next_f64()) as u64;
     // Never zero: a zero delay skips the clock entirely and would hot-loop on fast
-    // failures (e.g. with a 0/1 ms cap, where `half` and the truncated jitter are both 0).
-    (Duration::from_millis((half + jitter).max(1)), step)
+    // failures (e.g. with a zero base, cap and poll interval).
+    (Duration::from_millis((lo + jitter).min(hi).max(1)), d)
+}
+
+/// The poll loop's transient error streak: `activate.error-backoff` grows it,
+/// `activate.backoff-reset` clears it on any successful activation, and an auth rejection
+/// neither grows nor clears it.
+struct PollErrorBackoff {
+    base_ms: u64,
+    cap_ms: u64,
+    poll_interval: Duration,
+    streak: u32,
+}
+
+impl PollErrorBackoff {
+    fn new(base_ms: u64, cap_ms: u64, poll_interval: Duration) -> Self {
+        Self {
+            base_ms,
+            cap_ms,
+            poll_interval,
+            streak: 0,
+        }
+    }
+
+    /// `activate.backoff-reset`: a successful activation, with or without jobs.
+    fn on_success(&mut self) {
+        self.streak = 0;
+    }
+
+    /// The delay before the next activation after a failed one, and its un-jittered step.
+    fn on_error(
+        &mut self,
+        e: &CamundaError,
+        random: &dyn super::random::Random,
+    ) -> (Duration, u64) {
+        if is_auth_poll_error(e) {
+            // Held apart from the transient streak: wait the base delay (never under the
+            // poll interval) without touching the streak.
+            let hold = self
+                .base_ms
+                .max(self.poll_interval.as_millis() as u64)
+                .max(1);
+            return (Duration::from_millis(hold), hold);
+        }
+        self.streak = self.streak.saturating_add(1);
+        poll_failure_backoff(
+            self.base_ms,
+            self.cap_ms,
+            self.poll_interval,
+            self.streak,
+            random,
+        )
+    }
 }
 
 /// Boxed, shareable job handler. You normally pass a closure to [`JobWorker::run`]
@@ -230,12 +297,17 @@ pub struct JobWorkerConfig {
     /// (Falcon subscription established, or REST poll loop entered). Set via
     /// [`JobWorkerConfig::on_ready`]. Excluded from [`Debug`] output.
     pub on_ready: Option<ReadyCallback>,
-    /// Ceiling for the back-off between polls after consecutive poll failures, in
-    /// milliseconds (default 30 000). A failed `activate_jobs` call (gateway restart,
-    /// network blip, sustained `503`) does not stop the worker: it waits
-    /// `poll_interval_ms × 2^n` (jittered, capped here) and polls again, and resets the
-    /// delay on the next successful poll.
+    /// Ceiling for the back-off between polls after consecutive transient poll failures,
+    /// in milliseconds (default 60 000). A failed `activate_jobs` call (gateway restart,
+    /// network blip, sustained `503` / `429`) does not stop the worker: after the n-th
+    /// consecutive failure it waits a jittered delay in `[max(D/2, P), max(D, P)]`, where
+    /// `D = min(max_poll_backoff_ms, poll_backoff_base_ms × 2^(n-1))` and `P` is
+    /// `poll_interval_ms`, then polls again. Any successful poll, with or without jobs,
+    /// resets the streak.
     pub max_poll_backoff_ms: u64,
+    /// Base of the back-off between polls after a transient poll failure, in
+    /// milliseconds (default 2 000). See [`max_poll_backoff_ms`](Self::max_poll_backoff_ms).
+    pub poll_backoff_base_ms: u64,
     /// Stop the worker with the last poll error after this many consecutive poll
     /// failures. `None` (the default) retries until the worker is stopped. Set it to
     /// fail fast instead of riding out an outage.
@@ -274,6 +346,7 @@ impl std::fmt::Debug for JobWorkerConfig {
             )
             .field("with_lease", &self.with_lease)
             .field("max_poll_backoff_ms", &self.max_poll_backoff_ms)
+            .field("poll_backoff_base_ms", &self.poll_backoff_base_ms)
             .field(
                 "max_consecutive_poll_failures",
                 &self.max_consecutive_poll_failures,
@@ -302,6 +375,7 @@ impl JobWorkerConfig {
             with_lease: false,
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
+            poll_backoff_base_ms: DEFAULT_POLL_BACKOFF_BASE_MS,
             max_consecutive_poll_failures: None,
             activation_threshold: None,
             unfenced_fail_and_error: None,
@@ -325,6 +399,7 @@ impl JobWorkerConfig {
             with_lease: false,
             on_ready: None,
             max_poll_backoff_ms: DEFAULT_MAX_POLL_BACKOFF_MS,
+            poll_backoff_base_ms: DEFAULT_POLL_BACKOFF_BASE_MS,
             max_consecutive_poll_failures: None,
             activation_threshold: None,
             unfenced_fail_and_error: None,
@@ -390,6 +465,13 @@ impl JobWorkerConfig {
     /// poll failures. See [`JobWorkerConfig::max_poll_backoff_ms`](Self::max_poll_backoff_ms).
     pub fn max_poll_backoff_ms(mut self, ms: u64) -> Self {
         self.max_poll_backoff_ms = ms;
+        self
+    }
+
+    /// Set the base (milliseconds) of the back-off between polls after a transient poll
+    /// failure. See [`JobWorkerConfig::poll_backoff_base_ms`](Self::poll_backoff_base_ms).
+    pub fn poll_backoff_base_ms(mut self, ms: u64) -> Self {
+        self.poll_backoff_base_ms = ms;
         self
     }
 
@@ -1155,7 +1237,14 @@ impl JobWorker {
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
         // Poll-failure back-off state: reset on the next successful poll.
+        // `consecutive_failures` counts every failure (for `max_consecutive_poll_failures`);
+        // `error_backoff` tracks only the transient streak (`activate.error-backoff`).
         let mut consecutive_failures: u32 = 0;
+        let mut error_backoff = PollErrorBackoff::new(
+            self.config.poll_backoff_base_ms,
+            self.config.max_poll_backoff_ms,
+            poll_interval,
+        );
         let mut last_backoff_step: u64 = 0;
 
         loop {
@@ -1183,8 +1272,14 @@ impl JobWorker {
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
 
-            let jobs = match self.poll(want).await {
+            // Only a retry that already slept its `activate.error-backoff` delay skips the
+            // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
+            // honours the shared backpressure gate like every other request.
+            let jobs = match self.poll(want, consecutive_failures > 0).await {
                 Ok(jobs) => {
+                    // `activate.backoff-reset`: any successful activation, with or
+                    // without jobs, resets the transient streak.
+                    error_backoff.on_success();
                     if consecutive_failures > 0 {
                         tracing::info!(
                             job_type = %self.config.job_type,
@@ -1219,15 +1314,18 @@ impl JobWorker {
                         Self::drain_all(&mut tasks).await;
                         return Err(e);
                     }
-                    let (delay, step) = poll_failure_backoff(
-                        poll_interval,
-                        self.config.max_poll_backoff_ms,
-                        consecutive_failures,
-                        self.client.random().as_ref(),
-                    );
-                    // Warn once per escalation of the back-off; once it has hit the
-                    // ceiling, further failures are only logged at debug.
-                    if step > last_backoff_step {
+                    let auth = is_auth_poll_error(&e);
+                    let (delay, step) = error_backoff.on_error(&e, self.client.random().as_ref());
+                    // Warn once per escalation of the transient back-off; once it has hit
+                    // the ceiling, further failures are only logged at debug. An auth
+                    // failure is held apart from the transient streak: it warns on the
+                    // first failure of an outage but never moves the transient threshold.
+                    let warn = if auth {
+                        consecutive_failures == 1
+                    } else {
+                        step > last_backoff_step
+                    };
+                    if warn {
                         tracing::warn!(
                             job_type = %self.config.job_type,
                             failures = consecutive_failures,
@@ -1244,7 +1342,9 @@ impl JobWorker {
                             "job polling still failing",
                         );
                     }
-                    last_backoff_step = step;
+                    if !auth {
+                        last_backoff_step = step;
+                    }
                     Self::reap_finished(&mut tasks);
                     self.sleep_unless_stopped(delay).await;
                     continue;
@@ -1324,9 +1424,16 @@ impl JobWorker {
         }
     }
 
-    async fn poll(&self, max_jobs_to_activate: i32) -> Result<Vec<models::ActivatedJobResult>> {
+    async fn poll(
+        &self,
+        max_jobs_to_activate: i32,
+        after_error_backoff: bool,
+    ) -> Result<Vec<models::ActivatedJobResult>> {
         let request = self.build_activation_request(max_jobs_to_activate);
-        let result = self.client.activate_jobs(request).await?;
+        let result = self
+            .client
+            .activate_jobs_once(request, after_error_backoff)
+            .await?;
         enforce_lease_presence(self.config.with_lease, &result.jobs)?;
         Ok(result.jobs)
     }
@@ -4651,6 +4758,10 @@ mod tests {
             /// that returns a job: the worker takes the reset-and-release path without
             /// dispatching a handler.
             empty_activations: &'static [usize],
+            /// Status line for a failed activation. Most tests use a 500, which the HTTP
+            /// retry never resends; a retryable status (e.g. 502) pins that the poll loop
+            /// sends activations once and owns the retry cadence itself.
+            failure_status: &'static str,
         }
 
         /// An in-process stand-in for the job endpoints, routing on the request path.
@@ -4731,10 +4842,7 @@ mod tests {
                                             if n > limit
                                                 && behaviour.recover_at.is_none_or(|r| n < r));
                                 if scripted_failure || window_failure {
-                                    (
-                                        "500 Internal Server Error",
-                                        r#"{"title":"boom"}"#.to_string(),
-                                    )
+                                    (behaviour.failure_status, r#"{"title":"boom"}"#.to_string())
                                 } else if behaviour.empty_activations.contains(&n) {
                                     (
                                         "200 OK",
@@ -4921,6 +5029,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5031,6 +5140,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5080,6 +5190,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5140,6 +5251,7 @@ mod tests {
                 recover_at: Some(5),
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5181,13 +5293,14 @@ mod tests {
             )));
         }
 
-        /// A 0/1/2 ms cap must still yield a non-zero delay, or fast failures hot-loop.
+        /// A zero base, cap and poll interval must still yield a non-zero delay, or fast
+        /// failures hot-loop.
         #[test]
         fn poll_failure_backoff_is_never_zero_for_tiny_caps() {
             let random = super::super::super::random::SeededRandom::new(7);
             for cap in [0u64, 1, 2] {
                 for n in 1..=5 {
-                    let (delay, _) = poll_failure_backoff(Duration::ZERO, cap, n, &random);
+                    let (delay, _) = poll_failure_backoff(0, cap, Duration::ZERO, n, &random);
                     assert!(
                         delay >= Duration::from_millis(1),
                         "cap {cap} n {n}: {delay:?}"
@@ -5196,33 +5309,157 @@ mod tests {
             }
         }
 
-        /// The back-off doubles from the poll interval, is capped, and is jittered within
-        /// the upper half of each step.
+        /// The exponent must not clamp before the cap: base 1 ms, cap 2^33 ms reaches
+        /// the cap on the 34th failure and stays there.
         #[test]
-        fn poll_failure_backoff_grows_and_caps() {
+        fn poll_failure_backoff_grows_past_two_to_the_32() {
+            let random = super::super::super::random::SeededRandom::new(7);
+            let cap = 1u64 << 33;
+            let (_, d33) = poll_failure_backoff(1, cap, Duration::ZERO, 33, &random);
+            assert_eq!(d33, 1u64 << 32);
+            for n in [34u32, 64, 65, 200, u32::MAX] {
+                let (_, d) = poll_failure_backoff(1, cap, Duration::ZERO, n, &random);
+                assert_eq!(d, cap, "n {n}");
+            }
+        }
+
+        /// `activate.error-backoff` with the defaults (base 2000 ms, cap 60000 ms) and the
+        /// default 100 ms poll interval: after the n-th consecutive transient failure the
+        /// delay lies in `[D - D/2, D]`, `D = min(cap, base * 2^(n-1))` -- one error gives
+        /// [1000, 2000] ms, a streak of two [2000, 4000] ms (`poll.json`
+        /// `poll:errors-success-empty-polls`, `poll:transient-errors-then-success`).
+        #[test]
+        fn poll_failure_backoff_follows_the_error_backoff_rule() {
             let random = super::super::super::random::SeededRandom::new(42);
-            let base = Duration::from_millis(100);
-            let steps: Vec<u64> = (1..=10)
-                .map(|n| poll_failure_backoff(base, 30_000, n, &random).1)
+            let p = Duration::from_millis(100);
+            let ds: Vec<u64> = (1..=8)
+                .map(|n| poll_failure_backoff(2_000, 60_000, p, n, &random).1)
                 .collect();
             assert_eq!(
-                steps,
-                [100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000]
+                ds,
+                [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]
             );
+            let (mut saw_low, mut saw_high) = (false, false);
             for n in 1..=40 {
-                let (delay, step) = poll_failure_backoff(base, 30_000, n, &random);
-                let ms = delay.as_millis() as u64;
-                assert!(
-                    ms >= step / 2 && ms <= step,
-                    "{ms} outside [{}, {step}]",
-                    step / 2
-                );
+                for _ in 0..50 {
+                    let (delay, d) = poll_failure_backoff(2_000, 60_000, p, n, &random);
+                    let ms = delay.as_millis() as u64;
+                    assert!(
+                        ms >= d - d / 2 && ms <= d,
+                        "{ms} outside [{}, {d}]",
+                        d - d / 2
+                    );
+                    if n == 1 {
+                        saw_low |= ms < 1_250;
+                        saw_high |= ms > 1_750;
+                    }
+                }
             }
-            // A zero poll interval still backs off.
+            assert!(saw_low && saw_high, "equal jitter must span the range");
+            let (first, _) = poll_failure_backoff(2_000, 60_000, p, 1, &random);
+            assert!((1_000..=2_000).contains(&(first.as_millis() as u64)));
+            let (second, _) = poll_failure_backoff(2_000, 60_000, p, 2, &random);
+            assert!((2_000..=4_000).contains(&(second.as_millis() as u64)));
+        }
+
+        /// The poll interval floors the back-off (`poll:floor-above-backoff`): with a
+        /// 5000 ms poll interval a streak of one or two waits exactly 5000 ms (`D` is 2000
+        /// / 4000, under the floor) and a streak of three waits in [5000, 8000].
+        #[test]
+        fn poll_failure_backoff_is_floored_by_the_poll_interval() {
+            let random = super::super::super::random::SeededRandom::new(3);
+            let p = Duration::from_millis(5_000);
+            for _ in 0..50 {
+                let (one, _) = poll_failure_backoff(2_000, 60_000, p, 1, &random);
+                assert_eq!(one, p);
+                let (two, _) = poll_failure_backoff(2_000, 60_000, p, 2, &random);
+                assert_eq!(two, p);
+                let (three, _) = poll_failure_backoff(2_000, 60_000, p, 3, &random);
+                let ms = three.as_millis() as u64;
+                assert!((5_000..=8_000).contains(&ms), "{ms}");
+            }
+        }
+
+        /// `activate.backoff-reset`: a successful activation (with or without jobs) resets
+        /// the streak, so the next error waits in the base range again; an auth rejection
+        /// holds the streak (`poll:auth-rejection-holds-transient-streak`).
+        #[test]
+        fn a_successful_activation_resets_the_streak_and_auth_holds_it() {
+            let random = super::super::super::random::SeededRandom::new(9);
+            let in_range = |d: Duration, lo: u64, hi: u64| {
+                let ms = d.as_millis() as u64;
+                assert!((lo..=hi).contains(&ms), "{ms} outside [{lo}, {hi}]");
+            };
+            let e503 = CamundaError::Api {
+                status: 503,
+                body: None,
+            };
+            let e401 = CamundaError::Api {
+                status: 401,
+                body: None,
+            };
+            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(100));
+            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
+            in_range(b.on_error(&e503, &random).0, 2_000, 4_000);
+            b.on_success();
+            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
+            // The auth hold is the base delay and does not grow the streak...
+            assert_eq!(b.on_error(&e401, &random).0, Duration::from_millis(2_000));
+            // ...nor reset it: the next transient error is the second of the streak.
+            in_range(b.on_error(&e503, &random).0, 2_000, 4_000);
+            b.on_success();
+            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
+        }
+
+        /// The jitter window is closed: a draw just below 1 reaches the upper endpoint, so
+        /// a 2 ms back-off over a 1 ms poll interval jitters across both 1 and 2 ms.
+        #[test]
+        fn poll_failure_backoff_includes_the_upper_endpoint() {
+            #[derive(Debug)]
+            struct Fixed(f64);
+            impl super::super::super::random::Random for Fixed {
+                fn next_f64(&self) -> f64 {
+                    self.0
+                }
+            }
+            let p = Duration::from_millis(1);
             assert_eq!(
-                poll_failure_backoff(Duration::ZERO, 30_000, 1, &random).1,
-                100
+                poll_failure_backoff(2, 60_000, p, 1, &Fixed(0.0))
+                    .0
+                    .as_millis(),
+                1
             );
+            assert_eq!(
+                poll_failure_backoff(2, 60_000, p, 1, &Fixed(0.999))
+                    .0
+                    .as_millis(),
+                2
+            );
+            assert_eq!(
+                poll_failure_backoff(2_000, 60_000, p, 1, &Fixed(0.99999))
+                    .0
+                    .as_millis(),
+                2_000
+            );
+        }
+
+        /// Auth rejections are held apart from the transient streak; transport, 5xx and
+        /// 429 failures are transient.
+        #[test]
+        fn auth_poll_errors_are_classified_apart() {
+            assert!(is_auth_poll_error(&CamundaError::Auth("x".into())));
+            for status in [401, 403] {
+                assert!(is_auth_poll_error(&CamundaError::Api {
+                    status,
+                    body: None
+                }));
+            }
+            for status in [429, 500, 503] {
+                assert!(!is_auth_poll_error(&CamundaError::Api {
+                    status,
+                    body: None
+                }));
+            }
         }
 
         /// A poll failure must not abort jobs already dispatched. `run_rest_poll` drains the
@@ -5244,6 +5481,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5341,6 +5579,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: Some(&[2, 4, 5]),
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5401,6 +5640,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: Some(&[2, 4, 5]),
                 empty_activations: &[3],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5435,12 +5675,57 @@ mod tests {
             );
         }
 
+        /// The poll loop sends each activation once: a *retryable* failure (502, which the
+        /// HTTP-layer retry would resend) must reach the poll loop on its first attempt,
+        /// and an empty success must still reset the streak. Script: job 1, fail 2, idle
+        /// success 3, fail 4, fail 5. With `max_consecutive_poll_failures(2)` the worker
+        /// stops at exactly activation 5; an activation path that retried underneath would
+        /// have sent more requests, and a missing reset would stop at 4.
+        #[tokio::test]
+        async fn a_retryable_activation_failure_is_sent_once_and_reaches_the_poll_loop() {
+            let stub = JobStub::start(StubBehaviour {
+                completion_status: "204 No Content",
+                activations_before_error: None,
+                recover_at: None,
+                fail_activations: Some(&[2, 4, 5]),
+                empty_activations: &[3],
+                failure_status: "502 Bad Gateway",
+            })
+            .await;
+            let client = stub.client();
+            let worker = client.create_job_worker(
+                JobWorkerConfig::new("test-type")
+                    .max_jobs_to_activate(1)
+                    .max_poll_backoff_ms(50)
+                    .max_consecutive_poll_failures(2),
+            );
+            let handle = worker.spawn(|_job| async { JobAction::complete() });
+
+            wait_for(
+                client.clock(),
+                "the worker to stop at the failure limit",
+                || handle.is_finished(),
+            )
+            .await;
+            let err = handle
+                .shutdown()
+                .await
+                .expect_err("two consecutive failures must hit the limit");
+            assert_eq!(err.status(), Some(502), "{err}");
+            assert_eq!(
+                stub.activations(),
+                5,
+                "each failed activation must be sent once (no HTTP-layer retry) and the \
+                 idle success must reset the streak"
+            );
+        }
+
         /// A back-off longer than one second is slept in one-second slices so `stop()`
         /// lands mid-back-off, not after it. The recovery test above caps its back-off at
         /// 400 ms, so it never enters the slicing loop: replacing it with one long sleep
         /// would still pass every other test while delaying shutdown by up to 30 s.
         ///
-        /// Here the outage never ends, so the back-off grows to its 30 s ceiling; the test
+        /// Here the outage never ends, so every back-off is at least one second; the test
         /// waits for the first one-second slice to be recorded, stops the worker during
         /// it, and asserts through the injected clock that no further slice is slept and
         /// no further activation is attempted. A handler is left in flight across the
@@ -5450,11 +5735,12 @@ mod tests {
             let stub = JobStub::start(StubBehaviour {
                 completion_status: "204 No Content",
                 // Activation 1 succeeds (its job stays in flight); every later one fails,
-                // so the back-off grows to the 30 s ceiling and is slept in slices.
+                // so the back-off (2 s base) is slept in slices.
                 activations_before_error: Some(1),
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let clock = Arc::new(crate::runtime::clock::RecordingClock::default());
@@ -5493,11 +5779,11 @@ mod tests {
                 })
             };
 
-            // The worker is backing off once the second activation has failed. The
-            // back-off doubles per failure (100 ms base, 30 s ceiling), so by the sixth
-            // activation it exceeds one second and is slept in one-second slices.
-            wait_for(client.clock(), "the sixth, failing activation", || {
-                stub.activations() >= 6
+            // The worker is backing off once the second activation has failed. The first
+            // back-off is already at least one second (2 s base), so it is slept in
+            // one-second slices.
+            wait_for(client.clock(), "the second, failing activation", || {
+                stub.activations() >= 2
             })
             .await;
             wait_for(client.clock(), "a one-second back-off slice", || {
