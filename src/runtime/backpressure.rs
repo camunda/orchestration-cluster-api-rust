@@ -250,12 +250,14 @@ impl BackpressureManager {
     /// (`MAX_WAITERS`), preventing unbounded memory growth under sustained backpressure.
     /// In the `Legacy` profile this is a no-op.
     pub async fn acquire(&self) -> Result<(), CamundaError> {
-        self.acquire_inner().await.map(|_| ())
+        self.acquire_inner(true).await.map(|_| ())
     }
 
     /// Acquire a permit, returning the [`Acquisition`] record describing whether a permit
     /// was actually counted against the cap and which cap era (`generation`) it belongs to.
-    async fn acquire_inner(&self) -> Result<Acquisition, CamundaError> {
+    /// `apply_backoff == false` skips the backoff-at-floor sleep but still waits for a
+    /// permit: for callers (the worker poll loop) that already own their retry delay.
+    async fn acquire_inner(&self, apply_backoff: bool) -> Result<Acquisition, CamundaError> {
         if self.observe_only {
             return Ok(Acquisition::uncounted(0));
         }
@@ -269,7 +271,7 @@ impl BackpressureManager {
                 }
                 st.backoff
             };
-            if !backoff.is_zero() {
+            if apply_backoff && !backoff.is_zero() {
                 self.clock.sleep(backoff).await;
             }
 
@@ -361,11 +363,31 @@ impl BackpressureManager {
     /// an acquisition made while unlimited never decrements a counted permit after the
     /// manager later caps.
     pub(crate) async fn acquire_guard(self: &Arc<Self>) -> Result<PermitGuard, CamundaError> {
-        let acq = self.acquire_inner().await?;
+        let acq = self.acquire_inner(true).await?;
         Ok(PermitGuard {
             mgr: Arc::clone(self),
             acq,
         })
+    }
+
+    /// Like [`acquire_guard`](Self::acquire_guard), but without the backoff-at-floor
+    /// sleep: the permit cap still applies. For callers that already waited their own
+    /// retry delay (the worker poll loop's `activate.error-backoff`), so the gate's timed
+    /// backoff is not added on top of it.
+    pub(crate) async fn acquire_guard_without_backoff(
+        self: &Arc<Self>,
+    ) -> Result<PermitGuard, CamundaError> {
+        let acq = self.acquire_inner(false).await?;
+        Ok(PermitGuard {
+            mgr: Arc::clone(self),
+            acq,
+        })
+    }
+
+    /// Test-only: set the backoff-at-floor delay.
+    #[cfg(test)]
+    pub(crate) fn test_force_backoff(&self, backoff: Duration) {
+        self.inner.lock().unwrap().backoff = backoff;
     }
 
     /// Test-only: mimic the Phase-3 recovery transition (capped → unlimited) that

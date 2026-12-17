@@ -178,8 +178,12 @@ fn poll_failure_backoff(
     random: &dyn super::random::Random,
 ) -> (Duration, u64) {
     let poll_ms = poll_interval.as_millis() as u64;
-    let exp = streak.saturating_sub(1).min(32);
-    let d = base_ms.saturating_mul(1u64 << exp).min(cap_ms);
+    // 2^(streak-1), saturating at u64::MAX once the shift would overflow, so the
+    // product keeps growing until it reaches the cap.
+    let factor = 1u64
+        .checked_shl(streak.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    let d = base_ms.saturating_mul(factor).min(cap_ms);
     let lo = (d - d / 2).max(poll_ms);
     let hi = d.max(poll_ms);
     // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so scale
@@ -1307,10 +1311,18 @@ impl JobWorker {
                         Self::drain_all(&mut tasks).await;
                         return Err(e);
                     }
+                    let auth = is_auth_poll_error(&e);
                     let (delay, step) = error_backoff.on_error(&e, self.client.random().as_ref());
-                    // Warn once per escalation of the back-off; once it has hit the
-                    // ceiling, further failures are only logged at debug.
-                    if step > last_backoff_step {
+                    // Warn once per escalation of the transient back-off; once it has hit
+                    // the ceiling, further failures are only logged at debug. An auth
+                    // failure is held apart from the transient streak: it warns on the
+                    // first failure of an outage but never moves the transient threshold.
+                    let warn = if auth {
+                        consecutive_failures == 1
+                    } else {
+                        step > last_backoff_step
+                    };
+                    if warn {
                         tracing::warn!(
                             job_type = %self.config.job_type,
                             failures = consecutive_failures,
@@ -1327,7 +1339,9 @@ impl JobWorker {
                             "job polling still failing",
                         );
                     }
-                    last_backoff_step = step;
+                    if !auth {
+                        last_backoff_step = step;
+                    }
                     Self::reap_finished(&mut tasks);
                     self.sleep_unless_stopped(delay).await;
                     continue;
@@ -5282,6 +5296,20 @@ mod tests {
                         "cap {cap} n {n}: {delay:?}"
                     );
                 }
+            }
+        }
+
+        /// The exponent must not clamp before the cap: base 1 ms, cap 2^33 ms reaches
+        /// the cap on the 34th failure and stays there.
+        #[test]
+        fn poll_failure_backoff_grows_past_two_to_the_32() {
+            let random = super::super::super::random::SeededRandom::new(7);
+            let cap = 1u64 << 33;
+            let (_, d33) = poll_failure_backoff(1, cap, Duration::ZERO, 33, &random);
+            assert_eq!(d33, 1u64 << 32);
+            for n in [34u32, 64, 65, 200, u32::MAX] {
+                let (_, d) = poll_failure_backoff(1, cap, Duration::ZERO, n, &random);
+                assert_eq!(d, cap, "n {n}");
             }
         }
 

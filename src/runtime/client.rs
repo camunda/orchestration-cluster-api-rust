@@ -399,6 +399,23 @@ impl CamundaClient {
         result
     }
 
+    /// Like [`guarded_once`](Self::guarded_once) for the worker poll loop: the permit cap
+    /// and outcome tracking apply, but the gate's backoff-at-floor sleep does not — the
+    /// poll loop has already waited its own `activate.error-backoff` delay.
+    async fn guarded_activation<T, Fut>(&self, op: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let _permit = self.bp.acquire_guard_without_backoff().await?;
+        let result = op.await;
+        match &result {
+            Ok(_) => self.bp.record_healthy_hint(),
+            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
+            Err(_) => {}
+        }
+        result
+    }
+
     /// Run a job command (complete / fail / throw error) under the job-command retry rule
     /// ([`retry::run_job_command`]). Like other drain operations it bypasses the
     /// backpressure gate.
@@ -1156,7 +1173,7 @@ impl CamundaClient {
         mut request: models::JobActivationRequest,
     ) -> Result<models::JobActivationResult> {
         apply_default_job_tenants(&mut request, &self.config);
-        self.guarded_once(async move {
+        self.guarded_activation(async move {
             // A transport failure fetching the OAuth token never sent an activation, so it
             // must not grow the transient activation streak: report it as an auth failure.
             // Configuration errors (and every other error) pass through unchanged.
@@ -2276,6 +2293,35 @@ mod tests {
     // Capturing it before `guarded_once` meant a request queued behind a capped gate could
     // send a token that expired while it waited. We prove the ordering generically at the
     // `guarded_once` seam: with the only permit held, the op future must not be polled.
+    // The worker poll loop owns its retry delay: the activation path must take a free
+    // permit without adding the gate's backoff-at-floor sleep (#346).
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_activation_skips_the_gate_backoff_but_keeps_the_cap() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        client
+            .bp
+            .test_force_backoff(std::time::Duration::from_secs(3600));
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.guarded_activation(async { Ok::<u8, CamundaError>(7) }),
+        )
+        .await
+        .expect("activation must not sleep the gate backoff");
+        assert_eq!(r.unwrap(), 7);
+
+        // The cap still applies: with the only permit held, the op waits. (Re-pin the cap:
+        // the success above may have started recovery.)
+        client.bp.test_force_cap(1);
+        let _hold = client.bp.acquire_guard_without_backoff().await.unwrap();
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.guarded_activation(async { Ok::<u8, CamundaError>(7) }),
+        )
+        .await;
+        assert!(blocked.is_err(), "activation must still wait for a permit");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn guarded_once_defers_op_until_a_permit_is_available() {
         use std::sync::atomic::{AtomicBool, Ordering};
