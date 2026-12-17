@@ -402,11 +402,16 @@ impl CamundaClient {
     /// Like [`guarded_once`](Self::guarded_once) for the worker poll loop: the permit cap
     /// and outcome tracking apply, but the gate's backoff-at-floor sleep does not — the
     /// poll loop has already waited its own `activate.error-backoff` delay.
-    async fn guarded_activation<T, Fut>(&self, op: Fut) -> Result<T>
+    /// Without `skip_backoff` it behaves exactly like `guarded_once`.
+    async fn guarded_activation<T, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let _permit = self.bp.acquire_guard_without_backoff().await?;
+        let _permit = if skip_backoff {
+            self.bp.acquire_guard_without_backoff().await?
+        } else {
+            self.bp.acquire_guard().await?
+        };
         let result = op.await;
         match &result {
             Ok(_) => self.bp.record_healthy_hint(),
@@ -1168,12 +1173,17 @@ impl CamundaClient {
     /// but sent once, without the transient HTTP retry. The poll loop owns the retry
     /// cadence (`activate.error-backoff`), so a transient failure must reach it instead of
     /// being hidden by an HTTP-layer retry.
+    ///
+    /// `after_error_backoff` is `true` only when the poll loop has just waited its own
+    /// `activate.error-backoff` delay; then the gate's backoff-at-floor sleep is skipped.
+    /// Otherwise (first poll, poll after a success) the normal gate applies.
     pub(crate) async fn activate_jobs_once(
         &self,
         mut request: models::JobActivationRequest,
+        after_error_backoff: bool,
     ) -> Result<models::JobActivationResult> {
         apply_default_job_tenants(&mut request, &self.config);
-        self.guarded_activation(async move {
+        self.guarded_activation(after_error_backoff, async move {
             // A transport failure fetching the OAuth token never sent an activation, so it
             // must not grow the transient activation streak: report it as an auth failure.
             // Configuration errors (and every other error) pass through unchanged.
@@ -2304,7 +2314,7 @@ mod tests {
             .test_force_backoff(std::time::Duration::from_secs(3600));
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.guarded_activation(async { Ok::<u8, CamundaError>(7) }),
+            client.guarded_activation(true, async { Ok::<u8, CamundaError>(7) }),
         )
         .await
         .expect("activation must not sleep the gate backoff");
@@ -2316,10 +2326,27 @@ mod tests {
         let _hold = client.bp.acquire_guard_without_backoff().await.unwrap();
         let blocked = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            client.guarded_activation(async { Ok::<u8, CamundaError>(7) }),
+            client.guarded_activation(true, async { Ok::<u8, CamundaError>(7) }),
         )
         .await;
         assert!(blocked.is_err(), "activation must still wait for a permit");
+    }
+
+    // A first poll (or any poll that did not just wait `activate.error-backoff`) must
+    // honour the gate's backoff-at-floor sleep like every other request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_activation_without_prior_backoff_honours_the_gate_backoff() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        client
+            .bp
+            .test_force_backoff(std::time::Duration::from_secs(3600));
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.guarded_activation(false, async { Ok::<u8, CamundaError>(7) }),
+        )
+        .await;
+        assert!(r.is_err(), "a first poll must wait the gate backoff");
     }
 
     #[tokio::test(flavor = "current_thread")]

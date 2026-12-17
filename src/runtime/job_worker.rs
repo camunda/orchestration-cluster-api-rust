@@ -1272,7 +1272,10 @@ impl JobWorker {
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
 
-            let jobs = match self.poll(want).await {
+            // Only a retry that already slept its `activate.error-backoff` delay skips the
+            // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
+            // honours the shared backpressure gate like every other request.
+            let jobs = match self.poll(want, consecutive_failures > 0).await {
                 Ok(jobs) => {
                     // `activate.backoff-reset`: any successful activation, with or
                     // without jobs, resets the transient streak.
@@ -1421,9 +1424,16 @@ impl JobWorker {
         }
     }
 
-    async fn poll(&self, max_jobs_to_activate: i32) -> Result<Vec<models::ActivatedJobResult>> {
+    async fn poll(
+        &self,
+        max_jobs_to_activate: i32,
+        after_error_backoff: bool,
+    ) -> Result<Vec<models::ActivatedJobResult>> {
         let request = self.build_activation_request(max_jobs_to_activate);
-        let result = self.client.activate_jobs_once(request).await?;
+        let result = self
+            .client
+            .activate_jobs_once(request, after_error_backoff)
+            .await?;
         enforce_lease_presence(self.config.with_lease, &result.jobs)?;
         Ok(result.jobs)
     }
