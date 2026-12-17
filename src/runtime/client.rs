@@ -1157,7 +1157,15 @@ impl CamundaClient {
     ) -> Result<models::JobActivationResult> {
         apply_default_job_tenants(&mut request, &self.config);
         self.guarded_once(async move {
-            let cfg = self.configuration().await?;
+            // A transport failure fetching the OAuth token never sent an activation, so it
+            // must not grow the transient activation streak: report it as an auth failure.
+            // Configuration errors (and every other error) pass through unchanged.
+            let cfg = self.configuration().await.map_err(|e| match e {
+                CamundaError::Network(err) => {
+                    CamundaError::auth(format!("token request failed: {err}"))
+                }
+                other => other,
+            })?;
             let params = job_api::ActivateJobsParams {
                 job_activation_request: request,
             };

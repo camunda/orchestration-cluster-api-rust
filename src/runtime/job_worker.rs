@@ -182,7 +182,9 @@ fn poll_failure_backoff(
     let d = base_ms.saturating_mul(1u64 << exp).min(cap_ms);
     let lo = (d - d / 2).max(poll_ms);
     let hi = d.max(poll_ms);
-    let jitter = ((hi - lo) as f64 * random.next_f64()) as u64;
+    // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so scale
+    // by the count of values (`hi - lo + 1`) or the upper endpoint is never drawn.
+    let jitter = ((hi - lo).saturating_add(1) as f64 * random.next_f64()) as u64;
     // Never zero: a zero delay skips the clock entirely and would hot-loop on fast
     // failures (e.g. with a zero base, cap and poll interval).
     (Duration::from_millis((lo + jitter).min(hi).max(1)), d)
@@ -4732,6 +4734,10 @@ mod tests {
             /// that returns a job: the worker takes the reset-and-release path without
             /// dispatching a handler.
             empty_activations: &'static [usize],
+            /// Status line for a failed activation. Most tests use a 500, which the HTTP
+            /// retry never resends; a retryable status (e.g. 502) pins that the poll loop
+            /// sends activations once and owns the retry cadence itself.
+            failure_status: &'static str,
         }
 
         /// An in-process stand-in for the job endpoints, routing on the request path.
@@ -4812,10 +4818,7 @@ mod tests {
                                             if n > limit
                                                 && behaviour.recover_at.is_none_or(|r| n < r));
                                 if scripted_failure || window_failure {
-                                    (
-                                        "500 Internal Server Error",
-                                        r#"{"title":"boom"}"#.to_string(),
-                                    )
+                                    (behaviour.failure_status, r#"{"title":"boom"}"#.to_string())
                                 } else if behaviour.empty_activations.contains(&n) {
                                     (
                                         "200 OK",
@@ -5002,6 +5005,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5112,6 +5116,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5161,6 +5166,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5221,6 +5227,7 @@ mod tests {
                 recover_at: Some(5),
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5366,6 +5373,38 @@ mod tests {
             in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
         }
 
+        /// The jitter window is closed: a draw just below 1 reaches the upper endpoint, so
+        /// a 2 ms back-off over a 1 ms poll interval jitters across both 1 and 2 ms.
+        #[test]
+        fn poll_failure_backoff_includes_the_upper_endpoint() {
+            #[derive(Debug)]
+            struct Fixed(f64);
+            impl super::super::super::random::Random for Fixed {
+                fn next_f64(&self) -> f64 {
+                    self.0
+                }
+            }
+            let p = Duration::from_millis(1);
+            assert_eq!(
+                poll_failure_backoff(2, 60_000, p, 1, &Fixed(0.0))
+                    .0
+                    .as_millis(),
+                1
+            );
+            assert_eq!(
+                poll_failure_backoff(2, 60_000, p, 1, &Fixed(0.999))
+                    .0
+                    .as_millis(),
+                2
+            );
+            assert_eq!(
+                poll_failure_backoff(2_000, 60_000, p, 1, &Fixed(0.99999))
+                    .0
+                    .as_millis(),
+                2_000
+            );
+        }
+
         /// Auth rejections are held apart from the transient streak; transport, 5xx and
         /// 429 failures are transient.
         #[test]
@@ -5404,6 +5443,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5501,6 +5541,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: Some(&[2, 4, 5]),
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5561,6 +5602,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: Some(&[2, 4, 5]),
                 empty_activations: &[3],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let client = stub.client();
@@ -5595,6 +5637,51 @@ mod tests {
             );
         }
 
+        /// The poll loop sends each activation once: a *retryable* failure (502, which the
+        /// HTTP-layer retry would resend) must reach the poll loop on its first attempt,
+        /// and an empty success must still reset the streak. Script: job 1, fail 2, idle
+        /// success 3, fail 4, fail 5. With `max_consecutive_poll_failures(2)` the worker
+        /// stops at exactly activation 5; an activation path that retried underneath would
+        /// have sent more requests, and a missing reset would stop at 4.
+        #[tokio::test]
+        async fn a_retryable_activation_failure_is_sent_once_and_reaches_the_poll_loop() {
+            let stub = JobStub::start(StubBehaviour {
+                completion_status: "204 No Content",
+                activations_before_error: None,
+                recover_at: None,
+                fail_activations: Some(&[2, 4, 5]),
+                empty_activations: &[3],
+                failure_status: "502 Bad Gateway",
+            })
+            .await;
+            let client = stub.client();
+            let worker = client.create_job_worker(
+                JobWorkerConfig::new("test-type")
+                    .max_jobs_to_activate(1)
+                    .max_poll_backoff_ms(50)
+                    .max_consecutive_poll_failures(2),
+            );
+            let handle = worker.spawn(|_job| async { JobAction::complete() });
+
+            wait_for(
+                client.clock(),
+                "the worker to stop at the failure limit",
+                || handle.is_finished(),
+            )
+            .await;
+            let err = handle
+                .shutdown()
+                .await
+                .expect_err("two consecutive failures must hit the limit");
+            assert_eq!(err.status(), Some(502), "{err}");
+            assert_eq!(
+                stub.activations(),
+                5,
+                "each failed activation must be sent once (no HTTP-layer retry) and the \
+                 idle success must reset the streak"
+            );
+        }
+
         /// A back-off longer than one second is slept in one-second slices so `stop()`
         /// lands mid-back-off, not after it. The recovery test above caps its back-off at
         /// 400 ms, so it never enters the slicing loop: replacing it with one long sleep
@@ -5615,6 +5702,7 @@ mod tests {
                 recover_at: None,
                 fail_activations: None,
                 empty_activations: &[],
+                failure_status: "500 Internal Server Error",
             })
             .await;
             let clock = Arc::new(crate::runtime::clock::RecordingClock::default());
