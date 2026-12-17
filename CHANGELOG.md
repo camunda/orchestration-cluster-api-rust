@@ -1,3 +1,10 @@
+# [11.0.0-alpha.23](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.22...v11.0.0-alpha.23) (2026-12-17)
+
+
+### Bug Fixes
+
+* **worker:** activation error backoff and streak reset per the poll contract ([#349](https://github.com/camunda/orchestration-cluster-api-rust/issues/349)) ([aa96819](https://github.com/camunda/orchestration-cluster-api-rust/commit/aa968197d5e749e4abcea3b8cdb4cb6defdf9bbc)), closes [#346](https://github.com/camunda/orchestration-cluster-api-rust/issues/346)
+
 # [11.0.0-alpha.22](https://github.com/camunda/orchestration-cluster-api-rust/compare/v11.0.0-alpha.21...v11.0.0-alpha.22) (2026-12-16)
 
 
