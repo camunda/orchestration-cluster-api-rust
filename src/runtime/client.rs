@@ -1147,6 +1147,25 @@ impl CamundaClient {
         .await
     }
 
+    /// Activate jobs for the worker poll loop: like [`activate_jobs`](Self::activate_jobs)
+    /// but sent once, without the transient HTTP retry. The poll loop owns the retry
+    /// cadence (`activate.error-backoff`), so a transient failure must reach it instead of
+    /// being hidden by an HTTP-layer retry.
+    pub(crate) async fn activate_jobs_once(
+        &self,
+        mut request: models::JobActivationRequest,
+    ) -> Result<models::JobActivationResult> {
+        apply_default_job_tenants(&mut request, &self.config);
+        self.guarded_once(async move {
+            let cfg = self.configuration().await?;
+            let params = job_api::ActivateJobsParams {
+                job_activation_request: request,
+            };
+            Ok(job_api::activate_jobs(&cfg, params).await?)
+        })
+        .await
+    }
+
     /// Complete a job, optionally with output variables.
     ///
     /// Job completion is a *drain* operation and intentionally bypasses the backpressure
