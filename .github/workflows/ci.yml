@@ -10,24 +10,15 @@ on:
       - main
       - 'stable/**'
   workflow_dispatch:
-    inputs:
-      spec_ref:
-        description: "Git ref/branch/tag/SHA in camunda/camunda.git to regenerate the client from (drift check only)."
-        required: false
-        default: ""
 
-# Least privilege: no job writes to the repo; the commitlint reusable workflow and
-# artifact upload need only read access.
+# Least privilege: no job writes to the repo; artifact upload needs only read access.
+# The commitlint and breaking-change guard jobs live in pr-checks.yml.
 permissions:
   contents: read
 
 # The Rust toolchain (channel + components) is pinned by rust-toolchain.toml, so every
 # step below uses the same compiler/rustfmt/clippy as local `make` targets.
 jobs:
-  commitlint:
-    if: github.event_name == 'pull_request'
-    uses: camunda/sdk-infra/.github/workflows/sdk-commitlint.yml@b89cbd00303265f10900b3ac5c465ed3b94fde24 # v1
-
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -125,8 +116,11 @@ jobs:
       - name: Test the API compatibility checker
         run: make test-api-compat
 
-  # Blocking: regenerate the client from upstream and fail when the committed output has drifted.
-  # The drift patch is still uploaded so the fix is `git apply` + commit (or `make bundle`).
+  # Blocking: regenerate the client from the COMMITTED spec and fail when the committed
+  # output has drifted. Upstream spec changes reach the branch only through the Spec sync
+  # PR (spec-sync.yml), so a drift here is the PR's own: a generator or hook change that
+  # landed without its regenerated output. The drift patch is still uploaded so the fix is
+  # `git apply` + commit (or `make generate`).
   generation-drift:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -149,20 +143,18 @@ jobs:
           java-version: '17'
 
       - name: Regenerate client
-        env:
-          SPEC_REF: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.spec_ref) || vars.SPEC_REF_OVERRIDE || 'main' }}
-        run: make bundle
+        run: make generate
 
       - name: Detect generation drift
         id: drift
         run: |
           # Stage new files as intent-to-add so `git diff` sees them. Without this a
           # regeneration that only adds files reports no drift, and the patch we upload
-          # silently omits every new file — the common case when upstream adds operations.
+          # silently omits every new file.
           git add -A -N
           if ! git diff --quiet; then
             echo 'drift=true' >> "$GITHUB_OUTPUT"
-            echo '::error::Regeneration produced changes. Run `make bundle` and commit, or apply the uploaded generation-drift patch.'
+            echo '::error::Regeneration from the committed spec produced changes. Run `make generate` and commit, or apply the uploaded generation-drift patch.'
             git diff --name-only | sed 's/^/CHANGED: /'
             git diff > _generation-drift.patch || true
           else

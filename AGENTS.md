@@ -92,9 +92,19 @@ if a detected field's generated code has an unexpected shape.
 ## Generation pipeline
 
 ```bash
-make bundle      # re-bundle upstream spec (ref: $SPEC_REF, default main) + regenerate
-make generate    # regenerate from the already-bundled spec
+make generate    # regenerate from the committed spec bundle (what CI and releases do)
+make bundle      # refresh the bundle from upstream (ref: $SPEC_REF, default main) + regenerate
 ```
+
+CI and releases never fetch the spec: they generate from the committed
+`external-spec/bundled/`. Upstream changes reach `main` and `stable/*` only through the
+**Spec sync** PR (`.github/workflows/spec-sync.yml`, branch `spec-sync/<branch>`), which
+runs `spec-refresh-commands` from `.github/sdk-agent.yml` (`make bundle-spec`), then
+`regenerate` from `.github/backport.yml`, and is titled with the conventional commit that
+releases it (`chore(gen)`, `fix(gen)`, `feat(gen)` or `feat(gen)!`). Its follow-up agent
+(`agent-pr-followup-spec-sync.yml`) adds examples for new operations on the same branch,
+and `agent-auto-merge.yml` merges it when its policy allows (`chore`, `fix` and `feat` on
+`main`; `chore` and `fix` on `stable/*`; never a breaking change).
 
 `scripts/generate.sh` runs:
 
@@ -131,9 +141,10 @@ make check         # full local CI gate (build, test, examples, lint, fmt-check,
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same gate (clippy with `-D warnings`) plus a
-required generation-drift job that regenerates from upstream and fails on any diff. It uploads
-the diff as the `generation-drift` artifact; `make bundle` (or applying that patch) and committing
-the result clears it.
+required generation-drift job that regenerates from the committed spec and fails on any diff,
+so a generator or hook change must land with its regenerated output. It uploads the diff as
+the `generation-drift` artifact; `make generate` (or applying that patch) and committing the
+result clears it.
 
 ### Live-cluster tests
 
@@ -196,8 +207,7 @@ every live `stable/N`. It opens cherry-pick PRs onto `stable/*` branches:
 
 Backport hand-written runtime, infra and generator changes (`src/`, `scripts/`, `tests/`)
 when the affected code exists on the stable branch. Never backport generated output on its
-own (e.g. a regeneration for upstream spec drift); each branch regenerates from its own
-upstream spec.
+own (e.g. a spec refresh); each branch's spec is refreshed by its own Spec sync PR.
 
 After the cherry-pick, the workflow adds a `chore(gen): regenerate for backport of #N`
 commit. The derived files (`generated-paths`: `external-spec/`, `client/`,
@@ -237,18 +247,23 @@ merged to a release branch:
 - `stable/N` releases `N.x.y`: `fix`/`perf`/`revert` -> patch, `feat` -> minor.
 - `main` releases prereleases of the next line, `<N+1>.0.0-alpha.M`.
 
-`scripts/verify-release-major.sh` refuses any other version, so a `BREAKING CHANGE` on
-`stable/N` stops the release instead of bumping the major. A release runs
-`scripts/set-release-version.sh` (both crates, the client path dependency, `packageVersion`
-and `Cargo.lock`), commits `chore(release): X.Y.Z` with a `CHANGELOG.md` entry, pushes the
-`vX.Y.Z` tag and creates the GitHub Release. The tag triggers `release.yml`, which publishes
-to crates.io. Its `verify` job (tag/version check, tests, API compatibility gate) runs in
+`scripts/verify-release-major.sh` refuses any other version, so a breaking change (`feat!:`)
+on `stable/N` stops the release instead of bumping the major.
+
+Releases are tag-only (camunda/sdk-infra#157): semantic-release commits nothing. It pushes
+the `vX.Y.Z` tag on the commit `version.yml` tested and creates the GitHub Release; if the
+branch moved on during the run, it stands down and the newer push's run releases. The
+committed manifests therefore keep an older version, and `CHANGELOG.md` is frozen (release
+notes are on GitHub Releases). The tag triggers `release.yml`, which stamps the tag's
+version into its workspace with `scripts/set-release-version.sh` (both crates, the client
+path dependency, `packageVersion`, `client/README.md` and `Cargo.lock`) and publishes to
+crates.io with `--allow-dirty`. Its `verify` job (version stamp, tests, API compatibility gate) runs in
 parallel with the shared security gate, and `publish` needs both. Only `publish` requests a
 crates.io token and holds the registry secret; the security gate also has `id-token: write`,
 used only by its `collect` job to log in to Vault. **Never bump versions or push `v*` tags by hand.**
 
-The workflow runs as the `camunda-sdk-automation` app, which bypasses the branch rulesets,
-and reads the repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (the newest `stable/N`).
+The workflow runs as the `camunda-sdk-automation` app, so that its tag push triggers
+`release.yml`, and reads the repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (the newest `stable/N`).
 When a new line is branched, update the variable and seed `main` with a
 `v<N+1>.0.0-alpha.0` tag on a commit made **after** the branch point, with the git note
 `refs/notes/semantic-release-v<N+1>.0.0-alpha.0` = `{"channels":["alpha"]}`. Without a
@@ -297,3 +312,9 @@ Standing operator decision (2026-12-07, https://github.com/jwulf/friction/issues
 
 Conventional Commits. Use `fix` only for user-facing bug fixes (triggers a release); use
 `chore` for review-comment fix-ups and regeneration commits.
+
+PRs are squash-merged with the PR title as the commit header, so the PR title decides the
+release; `pr-checks.yml` lints it. Mark a breaking change with `!` before the colon
+(`feat!:`, `feat(api)!:`) and explain it in the body: it releases a new major and needs the
+`breaking-change-approved` label. A `BREAKING CHANGE:` footer no longer counts, and the
+breaking-change guard rejects it.
