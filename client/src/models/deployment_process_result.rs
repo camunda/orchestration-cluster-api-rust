@@ -23,6 +23,9 @@ pub struct DeploymentProcessResult {
     /// The resource name from which this process was parsed.
     #[serde(rename = "resourceName")]
     pub resource_name: String,
+    /// The name of the process.
+    #[serde(rename = "processName", deserialize_with = "Option::deserialize")]
+    pub process_name: Option<String>,
     /// The tenant ID of the deployed process.
     #[serde(rename = "tenantId")]
     pub tenant_id: models::TenantId,
@@ -37,6 +40,7 @@ impl DeploymentProcessResult {
         process_definition_id: models::ProcessDefinitionId,
         process_definition_version: i32,
         resource_name: String,
+        process_name: Option<String>,
         tenant_id: models::TenantId,
         process_definition_key: models::ProcessDefinitionKey,
     ) -> DeploymentProcessResult {
@@ -44,6 +48,7 @@ impl DeploymentProcessResult {
             process_definition_id,
             process_definition_version,
             resource_name,
+            process_name,
             tenant_id,
             process_definition_key: Box::new(process_definition_key),
         }

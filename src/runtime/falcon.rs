@@ -697,8 +697,32 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
 pub struct CreateOutcome {
     pub process_instance_key: String,
     pub process_completed: bool,
+    /// The BPMN process name from the gateway's ack. Empty when the ack does not carry
+    /// it, which reads the same as a process with no name (the REST result's meaning).
+    pub process_name: String,
     /// Output variables, populated only for `awaitCompletion` creates.
     pub variables: Option<Value>,
+}
+
+impl CreateOutcome {
+    /// Reads the fields of a successful create ack (`commandResult` body).
+    fn from_ack(body: &Value) -> Self {
+        let str_field = |name: &str| {
+            body.get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        CreateOutcome {
+            process_instance_key: str_field("processInstanceKey"),
+            process_completed: body
+                .get("processCompleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            process_name: str_field("processName"),
+            variables: None,
+        }
+    }
 }
 
 struct PendingCreate {
@@ -917,16 +941,7 @@ impl FalconProducer {
             });
         }
 
-        let process_instance_key = body
-            .get("processInstanceKey")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let mut process_completed = body
-            .get("processCompleted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut variables = None;
+        let mut outcome = CreateOutcome::from_ack(&body);
 
         if let Some(rx) = await_rx {
             // Bound the completion wait. `instanceCompleted` arrives only once a worker
@@ -941,8 +956,8 @@ impl FalconProducer {
                 .unwrap_or(CREATE_ACK_TIMEOUT);
             match tokio::time::timeout(await_budget, rx).await {
                 Ok(Ok((completed, vars))) => {
-                    process_completed = completed;
-                    variables = Some(vars);
+                    outcome.process_completed = completed;
+                    outcome.variables = Some(vars);
                 }
                 // Timed out, or the await channel was dropped on disconnect: surface an
                 // error so the caller retries (the instance itself was created — the
@@ -956,11 +971,7 @@ impl FalconProducer {
             }
         }
 
-        Ok(CreateOutcome {
-            process_instance_key,
-            process_completed,
-            variables,
-        })
+        Ok(outcome)
     }
 }
 
@@ -1311,6 +1322,29 @@ pub(crate) fn throw_error_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_ack_carries_the_process_name() {
+        let outcome = CreateOutcome::from_ack(&serde_json::json!({
+            "processInstanceKey": "2251799813685249",
+            "processCompleted": false,
+            "processName": "Order fulfilment",
+        }));
+        assert_eq!(outcome.process_instance_key, "2251799813685249");
+        assert!(!outcome.process_completed);
+        assert_eq!(outcome.process_name, "Order fulfilment");
+        assert!(outcome.variables.is_none());
+    }
+
+    #[test]
+    fn create_ack_without_a_process_name_reads_as_unnamed() {
+        let outcome = CreateOutcome::from_ack(&serde_json::json!({
+            "processInstanceKey": "2251799813685249",
+            "processCompleted": true,
+        }));
+        assert!(outcome.process_completed);
+        assert_eq!(outcome.process_name, "");
+    }
 
     #[test]
     fn ws_url_strips_v2_and_swaps_scheme() {
