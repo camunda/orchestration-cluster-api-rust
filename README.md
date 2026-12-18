@@ -543,8 +543,8 @@ Requirements: Rust toolchain, Java 17+ (for openapi-generator), Node.js (for
 `camunda-schema-bundler` and `@openapitools/openapi-generator-cli`, both run via `npx`).
 
 ```bash
-make bundle      # re-fetch + bundle the upstream spec (ref: stable/8.10), then regenerate
-make generate    # regenerate from the already-bundled spec
+make generate    # regenerate from the committed spec bundle (what CI and releases do)
+make bundle      # refresh the bundle from the upstream spec (ref: camunda stable/8.10), then regenerate
 make build
 make test
 make lint

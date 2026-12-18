@@ -1,3 +1,7 @@
+> **This file is no longer updated.** Release notes for later versions are on
+> [GitHub Releases](https://github.com/camunda/orchestration-cluster-api-rust/releases):
+> releases no longer commit to the release branch (camunda/sdk-infra#157).
+
 ## [10.1.2](https://github.com/camunda/orchestration-cluster-api-rust/compare/v10.1.1...v10.1.2) (2026-12-14)
 
 

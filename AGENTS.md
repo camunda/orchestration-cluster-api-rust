@@ -52,9 +52,19 @@ represented, change it there.
 ## Generation pipeline
 
 ```bash
-make bundle      # re-bundle upstream spec (ref: $SPEC_REF, default stable/8.10) + regenerate
-make generate    # regenerate from the already-bundled spec
+make generate    # regenerate from the committed spec bundle (what CI and releases do)
+make bundle      # refresh the bundle from upstream (ref: $SPEC_REF, default stable/8.10) + regenerate
 ```
+
+CI and releases never fetch the spec: they generate from the committed
+`external-spec/bundled/`. Upstream changes reach `main` and `stable/*` only through the
+**Spec sync** PR (`.github/workflows/spec-sync.yml` on `main`, branch `spec-sync/<branch>`), which
+runs `spec-refresh-commands` from `.github/sdk-agent.yml` (`make bundle-spec`), then
+`regenerate` from `.github/backport.yml`, and is titled with the conventional commit that
+releases it (`chore(gen)`, `fix(gen)`, `feat(gen)` or `feat(gen)!`). Its follow-up agent
+(`agent-pr-followup-spec-sync.yml` on `main`) adds examples for new operations on the same branch,
+and `agent-auto-merge.yml` merges it when its policy allows (`chore`, `fix` and `feat` on
+`main`; `chore` and `fix` on `stable/*`; never a breaking change).
 
 `scripts/generate.sh` runs:
 
@@ -87,7 +97,10 @@ make check         # full local CI gate (build, test, examples, lint, fmt-check,
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same gate (clippy with `-D warnings`) plus a
-non-blocking generation-drift job that regenerates from upstream and reports any diff.
+required generation-drift job that regenerates from the committed spec and fails on any diff,
+so a generator or hook change must land with its regenerated output. It uploads the diff as
+the `generation-drift` artifact; `make generate` (or applying that patch) and committing the
+result clears it.
 
 ### README examples are compiled (no drift)
 
@@ -142,15 +155,20 @@ merged to a release branch:
 - `stable/N` releases `N.x.y`: `fix`/`perf`/`revert` -> patch, `feat` -> minor.
 - `main` releases prereleases of the next line, `<N+1>.0.0-alpha.M`.
 
-`scripts/verify-release-major.sh` refuses any other version, so a `BREAKING CHANGE` on
-`stable/N` stops the release instead of bumping the major. A release runs
-`scripts/set-release-version.sh` (both crates, the client path dependency, `packageVersion`
-and `Cargo.lock`), commits `chore(release): X.Y.Z` with a `CHANGELOG.md` entry, pushes the
-`vX.Y.Z` tag and creates the GitHub Release. The tag triggers `release.yml`, which publishes
-to crates.io. **Never bump versions or push `v*` tags by hand.**
+`scripts/verify-release-major.sh` refuses any other version, so a breaking change (`feat!:`)
+on `stable/N` stops the release instead of bumping the major.
 
-The workflow runs as the `camunda-sdk-automation` app, which bypasses the branch rulesets,
-and reads the repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (the newest `stable/N`).
+Releases are tag-only (camunda/sdk-infra#157): semantic-release commits nothing. It pushes
+the `vX.Y.Z` tag on the commit `version.yml` tested and creates the GitHub Release; if the
+branch moved on during the run, it stands down and the newer push's run releases. The
+committed manifests therefore keep an older version, and `CHANGELOG.md` is frozen (release
+notes are on GitHub Releases). The tag triggers `release.yml`, which stamps the tag's
+version into its workspace with `scripts/set-release-version.sh` (both crates, the client
+path dependency, `packageVersion`, `client/README.md` and `Cargo.lock`) and publishes to
+crates.io with `--allow-dirty`. **Never bump versions or push `v*` tags by hand.**
+
+The workflow runs as the `camunda-sdk-automation` app, so that its tag push triggers
+`release.yml`, and reads the repo variable `CAMUNDA_SDK_CURRENT_STABLE_MAJOR` (the newest `stable/N`).
 When a new line is branched, update the variable and seed `main` with a
 `v<N+1>.0.0-alpha.0` tag on a commit made **after** the branch point, with the git note
 `refs/notes/semantic-release-v<N+1>.0.0-alpha.0` = `{"channels":["alpha"]}`. Without a
@@ -185,3 +203,9 @@ for the API as of that PR's merge: a break added afterwards needs its own approv
 
 Conventional Commits. Use `fix` only for user-facing bug fixes (triggers a release); use
 `chore` for review-comment fix-ups and regeneration commits.
+
+PRs are squash-merged with the PR title as the commit header, so the PR title decides the
+release; `pr-checks.yml` lints it. Mark a breaking change with `!` before the colon
+(`feat!:`, `feat(api)!:`) and explain it in the body: it releases a new major and needs the
+`breaking-change-approved` label. A `BREAKING CHANGE:` footer no longer counts, and the
+breaking-change guard rejects it.
