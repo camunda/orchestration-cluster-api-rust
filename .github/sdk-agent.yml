@@ -10,8 +10,10 @@ verify-commands: |
 # Tracked files the verify commands may regenerate.
 verify-artifacts: |
   Cargo.lock
-# Run before verify-commands by example coverage only: it closes coverage gaps
-# against the live spec. The follow-up and release-fix agents must not refresh it.
+# Refresh the committed spec bundle from upstream. Only the Spec sync workflow
+# (camunda/sdk-infra sdk-spec-sync.yml) and the example-coverage agent run these;
+# builds, CI and releases generate from the committed bundle. The follow-up and
+# release-fix agents must not refresh it.
 spec-refresh-commands: |
   make bundle-spec
 spec-refresh-artifacts: |
