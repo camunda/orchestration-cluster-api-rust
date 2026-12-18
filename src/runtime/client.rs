@@ -752,7 +752,8 @@ impl CamundaClient {
 
         // The stream create returns the instance key (+ completion outcome). Synthesise a
         // typed result, echoing the request's definition identity (the stream ack does not
-        // re-send every definition field) and any awaited output variables.
+        // re-send every definition field) and any awaited output variables. The process
+        // name comes from the ack, and is empty when the ack does not carry it.
         let tenant_id = models::TenantId::assume_exists(tenant_id);
 
         let result_variables = outcome
@@ -778,6 +779,7 @@ impl CamundaClient {
             )),
             tags: Vec::new(),
             business_id: None,
+            process_name: outcome.process_name,
         }))
     }
 
@@ -2445,6 +2447,7 @@ mod tests {
     const SCRIPTED_OK_BODY: &str = concat!(
         r#"{"processDefinitionId":"p","processDefinitionVersion":1,"tenantId":"<default>","#,
         r#""variables":{},"processDefinitionKey":"1","processInstanceKey":"2","tags":[],"businessId":null,"#,
+        r#""processName":"","#,
         r#""deploymentKey":"3","deployments":[],"messageKey":"4","signalKey":"5"}"#
     );
 
