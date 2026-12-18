@@ -31,7 +31,7 @@ pub struct ProcessInstanceCreationInstructionBase {
         rename = "runtimeInstructions",
         skip_serializing_if = "Option::is_none"
     )]
-    pub runtime_instructions: Option<Vec<models::ProcessInstanceCreationTerminateInstruction>>,
+    pub runtime_instructions: Option<Vec<models::ProcessInstanceCreationRuntimeInstruction>>,
     /// Wait for the process instance to complete. If the process instance does not complete within the request timeout limit, a 504 response status will be returned. The process instance will continue to run in the background regardless of the timeout. Disabled by default.
     #[serde(rename = "awaitCompletion", skip_serializing_if = "Option::is_none")]
     pub await_completion: Option<bool>,

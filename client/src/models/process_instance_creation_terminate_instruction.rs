@@ -14,9 +14,6 @@ use serde::{Deserialize, Serialize};
 /// ProcessInstanceCreationTerminateInstruction : Terminates the process instance after a specific BPMN element is completed or terminated.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInstanceCreationTerminateInstruction {
-    /// The type of the runtime instruction
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub r#type: Option<String>,
     /// The id of the element that, once completed or terminated, will cause the process to be terminated.
     #[serde(rename = "afterElementId")]
     pub after_element_id: models::ElementId,
@@ -25,9 +22,6 @@ pub struct ProcessInstanceCreationTerminateInstruction {
 impl ProcessInstanceCreationTerminateInstruction {
     /// Terminates the process instance after a specific BPMN element is completed or terminated.
     pub fn new(after_element_id: models::ElementId) -> ProcessInstanceCreationTerminateInstruction {
-        ProcessInstanceCreationTerminateInstruction {
-            r#type: None,
-            after_element_id,
-        }
+        ProcessInstanceCreationTerminateInstruction { after_element_id }
     }
 }
