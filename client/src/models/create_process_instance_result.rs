@@ -37,6 +37,9 @@ pub struct CreateProcessInstanceResult {
     /// Business id as provided on creation.
     #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
     pub business_id: Option<models::BusinessId>,
+    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.
+    #[serde(rename = "processName")]
+    pub process_name: String,
 }
 
 impl CreateProcessInstanceResult {
@@ -49,6 +52,7 @@ impl CreateProcessInstanceResult {
         process_instance_key: models::ProcessInstanceKey,
         tags: Vec<String>,
         business_id: Option<models::BusinessId>,
+        process_name: String,
     ) -> CreateProcessInstanceResult {
         CreateProcessInstanceResult {
             process_definition_id,
@@ -59,6 +63,7 @@ impl CreateProcessInstanceResult {
             process_instance_key: Box::new(process_instance_key),
             tags,
             business_id,
+            process_name,
         }
     }
 }
