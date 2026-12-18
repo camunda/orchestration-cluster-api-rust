@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Sets the version of both workspace crates, as semantic-release's prepare step.
+# Sets the version of both workspace crates. release.yml runs it on the tag's commit
+# before testing and publishing: releases are tag-only, so the committed manifests keep
+# an older version and the release version exists only in that workspace.
 #
 # Both crates share one version, written to:
 #   - Cargo.toml                    [package] version and the client path dependency
