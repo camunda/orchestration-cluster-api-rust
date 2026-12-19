@@ -33,6 +33,7 @@ use super::client::CamundaClient;
 use super::clock::Clock;
 use super::command_ledger::{Activation, TerminalCommand};
 use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
+use super::contract::{classify_activate_error, ActivateErrorClass, PollEvent, PollState};
 use super::errors::{CamundaError, Result};
 use super::job_result::CompletionResult;
 use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
@@ -165,83 +166,84 @@ fn is_auth_poll_error(e: &CamundaError) -> bool {
     matches!(e, CamundaError::Auth(_)) || matches!(e.status(), Some(401 | 403))
 }
 
-/// The delay before the next activation after the `streak`-th (>= 1) consecutive
-/// transient activation failure (`activate.error-backoff`):
-/// `D = min(cap, base × 2^(streak-1))`, and the delay is drawn uniformly (equal jitter)
-/// from `[max(D - D/2, P), max(D, P)]`, where `P` is the poll interval. Never zero.
-/// Returns the delay and `D`.
-fn poll_failure_backoff(
-    base_ms: u64,
-    cap_ms: u64,
-    poll_interval: Duration,
-    streak: u32,
-    random: &dyn super::random::Random,
-) -> (Duration, u64) {
-    let poll_ms = poll_interval.as_millis() as u64;
-    // 2^(streak-1), saturating at u64::MAX once the shift would overflow, so the
-    // product keeps growing until it reaches the cap.
-    let factor = 1u64
-        .checked_shl(streak.saturating_sub(1))
-        .unwrap_or(u64::MAX);
-    let d = base_ms.saturating_mul(factor).min(cap_ms);
-    let lo = (d - d / 2).max(poll_ms);
-    let hi = d.max(poll_ms);
-    // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so scale
-    // by the count of values (`hi - lo + 1`) or the upper endpoint is never drawn.
-    let jitter = ((hi - lo).saturating_add(1) as f64 * random.next_f64()) as u64;
-    // Never zero: a zero delay skips the clock entirely and would hot-loop on fast
-    // failures (e.g. with a zero base, cap and poll interval).
-    (Duration::from_millis((lo + jitter).min(hi).max(1)), d)
+/// Whether an error response's RFC 7807 problem title is `RESOURCE_EXHAUSTED`.
+fn has_resource_exhausted_title(body: Option<&str>) -> bool {
+    body.and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .and_then(|v| v.get("title").and_then(|t| t.as_str().map(str::to_owned)))
+        .is_some_and(|t| t == "RESOURCE_EXHAUSTED")
 }
 
-/// The poll loop's transient error streak: `activate.error-backoff` grows it,
-/// `activate.backoff-reset` clears it on any successful activation, and an auth rejection
-/// neither grows nor clears it.
+/// `Classify_Activate_Error` for a failed activation: 401 / 403 (or a failed token fetch)
+/// are auth, 429 or a 503 titled `RESOURCE_EXHAUSTED` is backpressure, everything else
+/// (transport errors, other 5xx, other 4xx) is transient.
+fn classify_poll_error(e: &CamundaError) -> ActivateErrorClass {
+    if is_auth_poll_error(e) {
+        return ActivateErrorClass::Auth;
+    }
+    match e {
+        CamundaError::Api { status, body } => classify_activate_error(
+            i32::from(*status),
+            has_resource_exhausted_title(body.as_deref()),
+        ),
+        CamundaError::OutcomeUnknown { source } | CamundaError::ServerBackpressure { source } => {
+            classify_poll_error(source)
+        }
+        _ => ActivateErrorClass::Transient,
+    }
+}
+
+/// The poll loop's pacing after a failed activation: the contract kernel's
+/// [`PollState`] (`Poll_Step`). A transient error grows the streak
+/// (`activate.error-backoff`), a successful activation clears it
+/// (`activate.backoff-reset`), and backpressure (`activate.backpressure-pacing`) or an
+/// auth rejection neither grows nor clears it.
 struct PollErrorBackoff {
-    base_ms: u64,
-    cap_ms: u64,
-    poll_interval: Duration,
-    streak: u32,
+    kernel: PollState,
 }
 
 impl PollErrorBackoff {
     fn new(base_ms: u64, cap_ms: u64, poll_interval: Duration) -> Self {
         Self {
-            base_ms,
-            cap_ms,
-            poll_interval,
-            streak: 0,
+            kernel: PollState::new(
+                poll_interval.as_millis() as u64,
+                base_ms,
+                cap_ms.max(base_ms),
+            ),
         }
     }
 
     /// `activate.backoff-reset`: a successful activation, with or without jobs.
     fn on_success(&mut self) {
-        self.streak = 0;
+        self.kernel.step(PollEvent::ActivateOk { n_jobs: 1 });
     }
 
-    /// The delay before the next activation after a failed one, and its un-jittered step.
+    /// The delay before the next activation after a failed one, its class, and the
+    /// un-jittered transient backoff step.
     fn on_error(
         &mut self,
         e: &CamundaError,
         random: &dyn super::random::Random,
-    ) -> (Duration, u64) {
-        if is_auth_poll_error(e) {
-            // Held apart from the transient streak: wait the base delay (never under the
-            // poll interval) without touching the streak.
+    ) -> (Duration, ActivateErrorClass, u64) {
+        let class = classify_poll_error(e);
+        if class == ActivateErrorClass::Auth {
+            // The SDK has no client-scoped auth machine yet: hold the base delay (never
+            // under the poll interval) without touching the streak.
+            self.kernel.step(PollEvent::ActivateError { class });
             let hold = self
-                .base_ms
-                .max(self.poll_interval.as_millis() as u64)
+                .kernel
+                .error_base_ms
+                .max(self.kernel.poll_interval_ms)
                 .max(1);
-            return (Duration::from_millis(hold), hold);
+            return (Duration::from_millis(hold), class, hold);
         }
-        self.streak = self.streak.saturating_add(1);
-        poll_failure_backoff(
-            self.base_ms,
-            self.cap_ms,
-            self.poll_interval,
-            self.streak,
-            random,
-        )
+        let out = self.kernel.step(PollEvent::ActivateError { class });
+        let (lo, hi) = (out.min_ms, out.max_ms);
+        // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so
+        // scale by the count of values (`hi - lo + 1`) or the upper endpoint is never drawn.
+        let jitter = ((hi - lo).saturating_add(1) as f64 * random.next_f64()) as u64;
+        // Never zero: a zero delay would hot-loop on fast failures.
+        let delay = Duration::from_millis((lo + jitter).min(hi).max(1));
+        (delay, class, self.kernel.backoff_ms)
     }
 }
 
@@ -299,11 +301,13 @@ pub struct JobWorkerConfig {
     pub on_ready: Option<ReadyCallback>,
     /// Ceiling for the back-off between polls after consecutive transient poll failures,
     /// in milliseconds (default 60 000). A failed `activate_jobs` call (gateway restart,
-    /// network blip, sustained `503` / `429`) does not stop the worker: after the n-th
+    /// network blip, a `503` that is not `RESOURCE_EXHAUSTED`) does not stop the worker: after the n-th
     /// consecutive failure it waits a jittered delay in `[max(D/2, P), max(D, P)]`, where
     /// `D = min(max_poll_backoff_ms, poll_backoff_base_ms × 2^(n-1))` and `P` is
     /// `poll_interval_ms`, then polls again. Any successful poll, with or without jobs,
-    /// resets the streak.
+    /// resets the streak. Broker backpressure (`429`, or `503` with problem title
+    /// `RESOURCE_EXHAUSTED`) is not a failure: the next poll waits
+    /// `max(poll_interval_ms, 100)` and the streak is neither advanced nor reset.
     pub max_poll_backoff_ms: u64,
     /// Base of the back-off between polls after a transient poll failure, in
     /// milliseconds (default 2 000). See [`max_poll_backoff_ms`](Self::max_poll_backoff_ms).
@@ -1314,13 +1318,18 @@ impl JobWorker {
                         Self::drain_all(&mut tasks).await;
                         return Err(e);
                     }
-                    let auth = is_auth_poll_error(&e);
-                    let (delay, step) = error_backoff.on_error(&e, self.client.random().as_ref());
+                    let (delay, class, step) =
+                        error_backoff.on_error(&e, self.client.random().as_ref());
+                    let auth = class == ActivateErrorClass::Auth;
+                    let backpressure = class == ActivateErrorClass::Backpressure;
                     // Warn once per escalation of the transient back-off; once it has hit
                     // the ceiling, further failures are only logged at debug. An auth
                     // failure is held apart from the transient streak: it warns on the
                     // first failure of an outage but never moves the transient threshold.
-                    let warn = if auth {
+                    let warn = if backpressure {
+                        // Broker backpressure is not a failure: the HTTP gate throttles it.
+                        false
+                    } else if auth {
                         consecutive_failures == 1
                     } else {
                         step > last_backoff_step
@@ -1342,7 +1351,7 @@ impl JobWorker {
                             "job polling still failing",
                         );
                     }
-                    if !auth {
+                    if class == ActivateErrorClass::Transient {
                         last_backoff_step = step;
                     }
                     Self::reap_finished(&mut tasks);
@@ -5291,6 +5300,62 @@ mod tests {
             assert!(!is_fatal_poll_error(&CamundaError::Backpressure(
                 "x".into()
             )));
+        }
+
+        /// The delay and un-jittered step after the `streak`-th consecutive transient
+        /// failure, through the worker's kernel-backed pacing.
+        fn poll_failure_backoff(
+            base_ms: u64,
+            cap_ms: u64,
+            poll_interval: Duration,
+            streak: u32,
+            random: &dyn super::super::super::random::Random,
+        ) -> (Duration, u64) {
+            let e = CamundaError::Api {
+                status: 503,
+                body: None,
+            };
+            let mut b = PollErrorBackoff::new(base_ms, cap_ms, poll_interval);
+            let mut last = (Duration::ZERO, 0);
+            for _ in 0..streak {
+                let (d, _, step) = b.on_error(&e, random);
+                last = (d, step);
+            }
+            last
+        }
+
+        /// Activation backpressure (429, or 503 titled `RESOURCE_EXHAUSTED`) waits
+        /// `max(poll interval, 100 ms)` and neither grows nor resets the transient streak
+        /// (`poll:transient-then-backpressure-holds-streak`); a plain 503 stays transient.
+        #[test]
+        fn activation_backpressure_holds_the_streak_at_the_floor() {
+            let random = super::super::super::random::SeededRandom::new(3);
+            let re = CamundaError::Api {
+                status: 503,
+                body: Some(r#"{"title":"RESOURCE_EXHAUSTED","status":503}"#.into()),
+            };
+            let e429 = CamundaError::Api {
+                status: 429,
+                body: None,
+            };
+            let e503 = CamundaError::Api {
+                status: 503,
+                body: Some(r#"{"title":"SERVICE_UNAVAILABLE"}"#.into()),
+            };
+            assert_eq!(classify_poll_error(&re), ActivateErrorClass::Backpressure);
+            assert_eq!(classify_poll_error(&e429), ActivateErrorClass::Backpressure);
+            assert_eq!(classify_poll_error(&e503), ActivateErrorClass::Transient);
+            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::ZERO);
+            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
+            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(100));
+            let d = b.on_error(&e503, &random).0.as_millis() as u64;
+            assert!((1_000..=2_000).contains(&d), "{d}");
+            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
+            // The streak was held: the next transient error is the second.
+            let d = b.on_error(&e503, &random).0.as_millis() as u64;
+            assert!((2_000..=4_000).contains(&d), "{d}");
+            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(500));
+            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(500));
         }
 
         /// A zero base, cap and poll interval must still yield a non-zero delay, or fast
