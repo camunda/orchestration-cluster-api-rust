@@ -206,6 +206,10 @@ fn slept_error_backoff_after(class: ActivateErrorClass) -> bool {
 /// auth rejection neither grows nor clears it.
 struct PollErrorBackoff {
     kernel: PollState,
+    /// The configured (unclamped) base: the auth hold. Clamping to the cap applies to
+    /// the transient backoff only, so a low cap never accelerates retries against
+    /// rejected credentials or a failing token endpoint.
+    auth_hold_ms: u64,
 }
 
 impl PollErrorBackoff {
@@ -219,6 +223,7 @@ impl PollErrorBackoff {
                 base_ms.min(cap_ms),
                 cap_ms,
             ),
+            auth_hold_ms: base_ms,
         }
     }
 
@@ -239,11 +244,7 @@ impl PollErrorBackoff {
             // The SDK has no client-scoped auth machine yet: hold the base delay (never
             // under the poll interval) without touching the streak.
             self.kernel.step(PollEvent::ActivateError { class });
-            let hold = self
-                .kernel
-                .error_base_ms
-                .max(self.kernel.poll_interval_ms)
-                .max(1);
+            let hold = self.auth_hold_ms.max(self.kernel.poll_interval_ms).max(1);
             return (Duration::from_millis(hold), class, hold);
         }
         let out = self.kernel.step(PollEvent::ActivateError { class });
@@ -5514,6 +5515,33 @@ mod tests {
             in_range(b.on_error(&e503, &random).0, 2_000, 4_000);
             b.on_success();
             in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
+        }
+
+        /// A cap below the base clamps only the transient backoff: the auth hold keeps the
+        /// configured base, for both a 401/403 and a token-fetch failure, so a low cap never
+        /// accelerates retries against rejected credentials.
+        #[test]
+        fn a_cap_below_the_base_does_not_shorten_the_auth_hold() {
+            let random = super::super::super::random::SeededRandom::new(3);
+            let mut b = PollErrorBackoff::new(2_000, 400, Duration::from_millis(100));
+            for e in [
+                CamundaError::Api {
+                    status: 401,
+                    body: None,
+                },
+                CamundaError::Api {
+                    status: 403,
+                    body: None,
+                },
+                CamundaError::Auth("token endpoint down".into()),
+            ] {
+                assert_eq!(b.on_error(&e, &random).0, Duration::from_millis(2_000));
+            }
+            let e503 = CamundaError::Api {
+                status: 503,
+                body: None,
+            };
+            assert!(b.on_error(&e503, &random).0 <= Duration::from_millis(400));
         }
 
         /// The jitter window is closed: a draw just below 1 reaches the upper endpoint, so
