@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const TRACES: [(&str, &str); 9] = [
+const TRACES: [(&str, &str); 10] = [
     (
         "slots.json",
         include_str!("../../tests/contract/traces/slots.json"),
@@ -46,6 +46,10 @@ const TRACES: [(&str, &str); 9] = [
     (
         "initiation.json",
         include_str!("../../tests/contract/traces/initiation.json"),
+    ),
+    (
+        "poll.json",
+        include_str!("../../tests/contract/traces/poll.json"),
     ),
 ];
 
@@ -519,6 +523,67 @@ impl Machine for CommandSettle {
     }
 }
 
+fn pacing_name(p: PollPacing) -> &'static str {
+    match p {
+        PollPacing::Immediate => "immediate",
+        PollPacing::Empty => "empty",
+        PollPacing::Error => "error",
+        PollPacing::AuthHold => "authHold",
+        PollPacing::BackpressureHold => "backpressureHold",
+    }
+}
+
+impl Machine for PollState {
+    fn apply(&mut self, e: &Value) -> Value {
+        let o = match s(e, "type") {
+            "activateOk" => self.step(PollEvent::ActivateOk {
+                n_jobs: u32_(e, "nJobs"),
+            }),
+            "activateError" => {
+                // `class` = `Classify_Activate_Error(status, title = "RESOURCE_EXHAUSTED")`:
+                // derive it from the informational status / title and check it.
+                let title = e.get("title").and_then(Value::as_str);
+                let class = classify_activate_error(
+                    i(e, "status") as i32,
+                    title == Some("RESOURCE_EXHAUSTED"),
+                );
+                let expected = match s(e, "class") {
+                    "transient" => ActivateErrorClass::Transient,
+                    "auth" => ActivateErrorClass::Auth,
+                    "backpressure" => ActivateErrorClass::Backpressure,
+                    other => panic!("unknown class {other}"),
+                };
+                assert_eq!(class, expected, "Classify_Activate_Error for {e}");
+                self.step(PollEvent::ActivateError { class })
+            }
+            "tick" => self.step(PollEvent::Tick {
+                elapsed_ms: u(e, "elapsedMs"),
+            }),
+            "shouldRepoll" => {
+                return json!({ "shouldRepoll": should_repoll(
+                    u32_(e, "capacity"),
+                    u32_(e, "inFlight"),
+                    b(e, "stopped"),
+                ) });
+            }
+            t => panic!("unknown poll event {t}"),
+        };
+        json!({ "minMs": o.min_ms, "maxMs": o.max_ms, "pacing": pacing_name(o.pacing), "ready": o.ready })
+    }
+    fn state(&self) -> Value {
+        json!({
+            "pollIntervalMs": self.poll_interval_ms,
+            "errorBaseMs": self.error_base_ms,
+            "errorCapMs": self.error_cap_ms,
+            "streak": self.streak,
+            "backoffMs": self.backoff_ms,
+            "pacing": pacing_name(self.pacing),
+            "waitMinMs": self.wait_min_ms,
+            "waitMaxMs": self.wait_max_ms,
+        })
+    }
+}
+
 fn aimd_from(init: &Value) -> Aimd {
     Aimd::new(
         u32_(init, "minLimit"),
@@ -539,6 +604,11 @@ fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
         "httpGate" => Box::new(HttpGate::new(b(init, "observeOnly"))),
         "handler" => Box::new(Handler),
         "initiation" => Box::new(Initiation::new(init)),
+        "poll" => Box::new(PollState::new(
+            u(init, "pollIntervalMs"),
+            u(init, "errorBaseMs"),
+            u(init, "errorCapMs"),
+        )),
         "settle" => Box::new(CommandSettle::new(
             match s(init, "transport") {
                 "rest" => SettleTransport::Rest,
