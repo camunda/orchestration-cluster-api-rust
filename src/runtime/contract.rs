@@ -1159,6 +1159,174 @@ impl CommandSettle {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Poll machine (`poll.json`): per-worker activation pacing
+// ---------------------------------------------------------------------------------------
+
+/// `Min_Backpressure_Hold_Ms` (= `Default_Poll_Interval_Ms`): the floor of a backpressure
+/// hold, so a zero poll interval never re-activates at response speed
+/// (decision `activate.backpressure-pacing`).
+pub(crate) const MIN_BACKPRESSURE_HOLD_MS: u64 = 100;
+/// `Error_Streak'Last`: the transient streak saturates here.
+const POLL_STREAK_LAST: u32 = 100;
+
+/// `Activate_Error_Class`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivateErrorClass {
+    Transient,
+    Auth,
+    Backpressure,
+}
+
+/// `Classify_Activate_Error`: 401 / 403 are `Auth`; 429, or 503 whose problem title is
+/// `RESOURCE_EXHAUSTED`, is `Backpressure`; everything else (0, other 5xx, other 4xx) is
+/// `Transient`.
+pub(crate) fn classify_activate_error(status: i32, resource_exhausted: bool) -> ActivateErrorClass {
+    if status == 401 || status == 403 {
+        ActivateErrorClass::Auth
+    } else if status == 429 || (status == 503 && resource_exhausted) {
+        ActivateErrorClass::Backpressure
+    } else {
+        ActivateErrorClass::Transient
+    }
+}
+
+/// `Poll_Pacing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollPacing {
+    Immediate,
+    Empty,
+    Error,
+    AuthHold,
+    BackpressureHold,
+}
+
+/// `Poll_Event_Kind` with its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollEvent {
+    ActivateOk {
+        n_jobs: u32,
+    },
+    ActivateError {
+        class: ActivateErrorClass,
+    },
+    #[allow(dead_code)] // replayed by the golden traces; the adapter sleeps the range
+    Tick {
+        elapsed_ms: u64,
+    },
+}
+
+/// `Poll_Output`: the next activation waits a uniform draw in `[min_ms, max_ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollOutput {
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub pacing: PollPacing,
+    pub ready: bool,
+}
+
+/// `Poll_State`: one worker's activation pacing (`Make_Poll` / `Poll_Step`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PollState {
+    pub error_base_ms: u64,
+    pub error_cap_ms: u64,
+    pub poll_interval_ms: u64,
+    pub streak: u32,
+    pub backoff_ms: u64,
+    pub pacing: PollPacing,
+    pub wait_min_ms: u64,
+    pub wait_max_ms: u64,
+}
+
+impl PollState {
+    /// `Make_Poll`.
+    pub fn new(poll_interval_ms: u64, error_base_ms: u64, error_cap_ms: u64) -> Self {
+        Self {
+            error_base_ms,
+            error_cap_ms,
+            poll_interval_ms,
+            streak: 0,
+            backoff_ms: 0,
+            pacing: PollPacing::Immediate,
+            wait_min_ms: 0,
+            wait_max_ms: 0,
+        }
+    }
+
+    /// `Poll_Step`.
+    pub fn step(&mut self, event: PollEvent) -> PollOutput {
+        let floor = self.poll_interval_ms;
+        match event {
+            PollEvent::Tick { elapsed_ms } => {
+                return PollOutput {
+                    min_ms: self.wait_min_ms,
+                    max_ms: self.wait_max_ms,
+                    pacing: self.pacing,
+                    ready: elapsed_ms >= self.wait_min_ms,
+                };
+            }
+            PollEvent::ActivateOk { n_jobs } => {
+                self.streak = 0;
+                self.backoff_ms = 0;
+                if n_jobs == 0 {
+                    self.pacing = PollPacing::Empty;
+                    self.wait_min_ms = floor;
+                    self.wait_max_ms = floor;
+                } else {
+                    self.pacing = PollPacing::Immediate;
+                    self.wait_min_ms = 0;
+                    self.wait_max_ms = 0;
+                }
+            }
+            PollEvent::ActivateError {
+                class: ActivateErrorClass::Auth,
+            } => {
+                self.pacing = PollPacing::AuthHold;
+                self.wait_min_ms = floor;
+                self.wait_max_ms = floor;
+            }
+            PollEvent::ActivateError {
+                class: ActivateErrorClass::Backpressure,
+            } => {
+                let hold = MIN_BACKPRESSURE_HOLD_MS.max(floor);
+                self.pacing = PollPacing::BackpressureHold;
+                self.wait_min_ms = hold;
+                self.wait_max_ms = hold;
+            }
+            PollEvent::ActivateError {
+                class: ActivateErrorClass::Transient,
+            } => {
+                let next = if self.streak == 0 {
+                    self.error_base_ms
+                } else if self.backoff_ms > self.error_cap_ms / 2 {
+                    self.error_cap_ms
+                } else {
+                    2 * self.backoff_ms
+                };
+                if self.streak < POLL_STREAK_LAST {
+                    self.streak += 1;
+                }
+                self.backoff_ms = next;
+                self.pacing = PollPacing::Error;
+                self.wait_min_ms = (next - next / 2).max(floor);
+                self.wait_max_ms = next.max(floor);
+            }
+        }
+        PollOutput {
+            min_ms: self.wait_min_ms,
+            max_ms: self.wait_max_ms,
+            pacing: self.pacing,
+            ready: self.wait_min_ms == 0,
+        }
+    }
+}
+
+/// `Should_Repoll`: activate again once at least `max(1, capacity / 4)` slots are free.
+#[allow(dead_code)] // replayed by the golden traces; the adapter batches via `SlotState`
+pub(crate) fn should_repoll(capacity: u32, in_flight: u32, stopped: bool) -> bool {
+    !stopped && capacity.saturating_sub(in_flight) >= activation_floor(capacity)
+}
+
 #[cfg(test)]
 #[path = "contract_replay_tests.rs"]
 mod replay_tests;
