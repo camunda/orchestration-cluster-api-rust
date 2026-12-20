@@ -192,11 +192,18 @@ fn classify_poll_error(e: &CamundaError) -> ActivateErrorClass {
     }
 }
 
-/// Whether a failed activation of `class` made the poll loop sleep a real back-off
-/// (`Error` or `AuthHold` pacing), so the next poll may skip the HTTP gate's timed
-/// backoff. A backpressure hold only waits the floor and must keep gate admission.
+/// Whether a failed activation of `class` made the poll loop sleep a real back-off,
+/// so the next poll may skip the HTTP gate's timed backoff (permit admission still
+/// applies). Every class does: transient errors sleep `activate.error-backoff`, auth
+/// rejections the auth hold, and backpressure its own jittered
+/// `activate.backpressure-pacing` delay. Adding the gate's backoff on top would push
+/// the wait past the kernel's pacing range.
 fn slept_error_backoff_after(class: ActivateErrorClass) -> bool {
-    class != ActivateErrorClass::Backpressure
+    match class {
+        ActivateErrorClass::Backpressure
+        | ActivateErrorClass::Transient
+        | ActivateErrorClass::Auth => true,
+    }
 }
 
 /// The poll loop's pacing after a failed activation: the contract kernel's
@@ -1258,9 +1265,9 @@ impl JobWorker {
         // `consecutive_failures` counts every failure (for `max_consecutive_poll_failures`);
         // `error_backoff` tracks only the transient streak (`activate.error-backoff`).
         let mut consecutive_failures: u32 = 0;
-        // Whether the previous activation failed with `Error` or `AuthHold` pacing, i.e.
-        // the loop already slept a real back-off. A backpressure hold only waits the
-        // floor, so the next poll still goes through the HTTP gate's timed backoff.
+        // Whether the previous activation failed, i.e. the loop already slept a real
+        // back-off (error, auth hold or jittered backpressure pacing), so the next poll
+        // skips the HTTP gate's timed backoff (it still takes a permit).
         let mut slept_error_backoff = false;
         let mut error_backoff = PollErrorBackoff::new(
             self.config.poll_backoff_base_ms,
@@ -1294,7 +1301,7 @@ impl JobWorker {
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
 
-            // Only a retry that already slept its `activate.error-backoff` delay skips the
+            // Only a retry that already slept a failure back-off delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
             // honours the shared backpressure gate like every other request.
             let jobs = match self.poll(want, slept_error_backoff).await {
@@ -5421,11 +5428,12 @@ mod tests {
 
         /// The exponent must not clamp before the cap: base 1 ms, cap 2^33 ms reaches
         /// the cap on the 34th failure and stays there.
-        /// Backpressure keeps the HTTP gate's timed backoff on the next poll; only a
-        /// transient or auth failure, which slept a real back-off, bypasses it.
+        /// Every failed activation sleeps a real back-off (backpressure its own jittered
+        /// pacing delay), so the next poll bypasses the HTTP gate's timed backoff; it
+        /// would otherwise stack on top and exceed the kernel's pacing range.
         #[test]
-        fn only_error_and_auth_pacing_bypass_the_gate_backoff() {
-            assert!(!slept_error_backoff_after(ActivateErrorClass::Backpressure));
+        fn every_failed_activation_bypasses_the_gate_backoff() {
+            assert!(slept_error_backoff_after(ActivateErrorClass::Backpressure));
             assert!(slept_error_backoff_after(ActivateErrorClass::Transient));
             assert!(slept_error_backoff_after(ActivateErrorClass::Auth));
         }
