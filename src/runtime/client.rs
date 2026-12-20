@@ -663,6 +663,11 @@ impl CamundaClient {
     {
         use models::ProcessInstanceCreationInstruction as I;
 
+        if let Some(field) = falcon_create_rest_only_field(instruction) {
+            tracing::debug!(field, "falcon create cannot carry this field; using REST");
+            return Ok(None);
+        }
+
         // Extract the fields the command stream understands. The stream create takes a
         // process-definition id OR key + variables (+ awaitCompletion/fetchVariables).
         let (
@@ -1600,6 +1605,52 @@ async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) 
 /// send the frame (link reconnecting/closed) never left the client. A server answer is
 /// classified by its status; a lost or timed-out acknowledgement (or await-completion
 /// result) comes after the frame was sent, so its outcome is unknown.
+/// The first field of a create that the falcon create frame cannot carry, if any.
+///
+/// The frame carries only a definition id or key, variables, `awaitCompletion`,
+/// `fetchVariables` and `requestTimeout`. A request that sets any other field goes over
+/// REST with its payload intact: dropping it would, say, start the latest version instead
+/// of the one asked for, or run called processes a runtime instruction should have stubbed.
+fn falcon_create_rest_only_field(
+    instruction: &models::ProcessInstanceCreationInstruction,
+) -> Option<&'static str> {
+    use models::ProcessInstanceCreationInstruction as I;
+    macro_rules! first_set {
+        ($b:expr) => {
+            [
+                (
+                    "processDefinitionVersion",
+                    $b.process_definition_version.is_some(),
+                ),
+                (
+                    "startInstructions",
+                    $b.start_instructions
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "runtimeInstructions",
+                    $b.runtime_instructions
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                ("tags", $b.tags.as_ref().is_some_and(|v| !v.is_empty())),
+                ("businessId", $b.business_id.is_some()),
+                ("operationReference", $b.operation_reference.is_some()),
+            ]
+            .into_iter()
+            .find(|(_, set)| *set)
+            .map(|(name, _)| name)
+        };
+    }
+    match instruction {
+        I::ProcessInstanceCreationInstructionById(b) => first_set!(b),
+        I::ProcessInstanceCreationInstructionByKey(b) => first_set!(b),
+        // Resolved by version tag, which only REST can do; the caller falls back for it.
+        I::ProcessInstanceCreationInstructionByVersionTag(_) => None,
+    }
+}
+
 fn falcon_create_failure(err: CamundaError) -> retry::NonIdempotentFailure {
     use retry::NonIdempotentFailure as F;
     match err {
@@ -1874,6 +1925,62 @@ mod tests {
     }
 
     use super::*;
+
+    /// A create that sets a field the falcon frame cannot carry goes over REST, so the
+    /// field is not silently dropped; a plain one may use the stream.
+    #[test]
+    fn falcon_create_keeps_fields_it_cannot_carry_on_rest() {
+        use models::ProcessInstanceCreationInstruction as I;
+        let by_id = || {
+            models::ProcessInstanceCreationInstructionById::new(
+                models::ProcessDefinitionId::assume_exists("p"),
+            )
+        };
+        let plain = I::ProcessInstanceCreationInstructionById(Box::new(by_id()));
+        assert_eq!(falcon_create_rest_only_field(&plain), None);
+
+        let mut b = by_id();
+        b.runtime_instructions = Some(vec![Default::default()]);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionById(Box::new(b))),
+            Some("runtimeInstructions")
+        );
+        let mut b = by_id();
+        b.runtime_instructions = Some(vec![]);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionById(Box::new(b))),
+            None
+        );
+        let mut b = by_id();
+        b.process_definition_version = Some(3);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionById(Box::new(b))),
+            Some("processDefinitionVersion")
+        );
+        let mut b = by_id();
+        b.start_instructions = Some(vec![Default::default()]);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionById(Box::new(b))),
+            Some("startInstructions")
+        );
+
+        let mut k = models::ProcessInstanceCreationInstructionByKey::new(
+            models::ProcessDefinitionKey::assume_exists("1"),
+        );
+        k.tags = Some(vec!["t".into()]);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionByKey(Box::new(k))),
+            Some("tags")
+        );
+        let mut k = models::ProcessInstanceCreationInstructionByKey::new(
+            models::ProcessDefinitionKey::assume_exists("1"),
+        );
+        k.operation_reference = Some(7);
+        assert_eq!(
+            falcon_create_rest_only_field(&I::ProcessInstanceCreationInstructionByKey(Box::new(k))),
+            Some("operationReference")
+        );
+    }
 
     /// Falcon create failures: an answer is classified by status; a lost ack is an
     /// unknown outcome; a failure to send the frame never reached the server.

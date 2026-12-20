@@ -38,6 +38,7 @@ from scripts.hooks import hook_17_scalar_allof_wrappers
 from scripts.hooks import hook_19_clearable_date_time
 from scripts.hooks import hook_20_client_default_tls
 from scripts.hooks import hook_21_multi_value_discriminators
+from scripts.hooks import hook_22_defaulted_discriminators
 from scripts.hooks.common import Context, snake_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1736,3 +1737,84 @@ class EveryMappedDiscriminatorHasAVariantTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultedDiscriminatorsTest(unittest.TestCase):
+    """hook_22: a union whose tag is optional on one member decodes a value without it."""
+
+    _ENUM = (
+        "use crate::models;\n"
+        "use serde::{Deserialize, Serialize};\n\n"
+        "#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]\n"
+        '#[serde(tag = "type")]\n'
+        "pub enum Instr {\n"
+        '    #[serde(rename = "TERMINATE")]\n'
+        "    Terminate(Box<models::Term>),\n"
+        '    #[serde(rename = "STUB")]\n'
+        "    Stub(Box<models::Stub>),\n"
+        "}\n"
+        "\n"
+        "impl Default for Instr {\n"
+        "    fn default() -> Self {\n"
+        "        Self::Terminate(Default::default())\n"
+        "    }\n"
+        "}\n"
+    )
+
+    @staticmethod
+    def _schemas(term_required=("afterElementId",), stub_required=("ids", "type")) -> dict:
+        return {
+            "Instr": {
+                "oneOf": [{"$ref": "#/components/schemas/Term"}, {"$ref": "#/components/schemas/Stub"}],
+                "discriminator": {
+                    "propertyName": "type",
+                    "mapping": {"TERMINATE": "#/components/schemas/Term", "STUB": "#/components/schemas/Stub"},
+                },
+            },
+            "Term": {"required": list(term_required), "properties": {"type": {}, "afterElementId": {}}},
+            "Stub": {"required": list(stub_required), "properties": {"type": {}, "ids": {}}},
+            # One member: the generator collapses it to the member's struct.
+            "Single": {
+                "oneOf": [{"$ref": "#/components/schemas/Term"}],
+                "discriminator": {"propertyName": "type", "mapping": {"TERMINATE": "#/components/schemas/Term"}},
+            },
+        }
+
+    def _run(self, enum_text: str, schemas: dict) -> str:
+        models, ctx = _make_models({"instr.rs": enum_text})
+        ctx.schemas = schemas
+        hook_22_defaulted_discriminators.run(ctx)
+        return (models / "instr.rs").read_text(encoding="utf-8")
+
+    def test_finds_the_member_whose_tag_is_optional(self):
+        self.assertEqual(
+            hook_22_defaulted_discriminators.defaulted_unions(self._schemas()), {"Instr": ("type", "TERMINATE")}
+        )
+        # Through allOf too.
+        schemas = self._schemas(term_required=())
+        schemas["Term"]["allOf"] = [{"required": ["type"]}]
+        self.assertEqual(hook_22_defaulted_discriminators.defaulted_unions(schemas), {})
+
+    def test_leaves_a_union_with_several_optional_tags_alone(self):
+        schemas = self._schemas(stub_required=("ids",))
+        self.assertEqual(hook_22_defaulted_discriminators.defaulted_unions(schemas), {})
+
+    def test_supplies_the_default_tag_and_keeps_the_tagged_serialize(self):
+        out = self._run(self._ENUM, self._schemas())
+        self.assertIn("#[derive(Clone, Debug, PartialEq, Serialize)]\n#[serde(tag = \"type\")]\npub enum Instr {", out)
+        self.assertIn("impl<'de> Deserialize<'de> for Instr {", out)
+        self.assertIn('map.insert("type".to_owned(), serde_json::Value::String("TERMINATE".to_owned()));', out)
+        self.assertIn('            #[serde(rename = "STUB")]\n            Stub(Box<models::Stub>),\n', out)
+        self.assertIn("            Tagged::Stub(v) => Self::Stub(v),\n", out)
+        self.assertIn("Self::Terminate(Default::default())", out)
+
+    def test_is_idempotent(self):
+        once = self._run(self._ENUM, self._schemas())
+        self.assertEqual(self._run(once, self._schemas()), once)
+
+    def test_fails_when_the_enum_is_not_in_the_expected_shape(self):
+        with self.assertRaises(RuntimeError):
+            self._run(self._ENUM.replace('tag = "type"', 'tag = "kind"'), self._schemas())
+        with self.assertRaises(RuntimeError):
+            self._run(self._ENUM.replace('"TERMINATE"', '"OTHER"'), self._schemas())
+
