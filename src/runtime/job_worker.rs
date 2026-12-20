@@ -192,18 +192,11 @@ fn classify_poll_error(e: &CamundaError) -> ActivateErrorClass {
     }
 }
 
-/// Whether a failed activation of `class` made the poll loop sleep a real back-off,
-/// so the next poll may skip the HTTP gate's timed backoff (permit admission still
-/// applies). Every class does: transient errors sleep `activate.error-backoff`, auth
-/// rejections the auth hold, and backpressure its own jittered
-/// `activate.backpressure-pacing` delay. Adding the gate's backoff on top would push
-/// the wait past the kernel's pacing range.
+/// Whether a failed activation of `class` made the poll loop sleep a real back-off
+/// (`Error` or `AuthHold` pacing), so the next poll may skip the HTTP gate's timed
+/// backoff. A backpressure hold only waits the floor and must keep gate admission.
 fn slept_error_backoff_after(class: ActivateErrorClass) -> bool {
-    match class {
-        ActivateErrorClass::Backpressure
-        | ActivateErrorClass::Transient
-        | ActivateErrorClass::Auth => true,
-    }
+    class != ActivateErrorClass::Backpressure
 }
 
 /// The poll loop's pacing after a failed activation: the contract kernel's
@@ -324,11 +317,8 @@ pub struct JobWorkerConfig {
     /// `D = min(max_poll_backoff_ms, poll_backoff_base_ms × 2^(n-1))` and `P` is
     /// `poll_interval_ms`, then polls again. Any successful poll, with or without jobs,
     /// resets the streak. Broker backpressure (`429`, or `503` with problem title
-    /// `RESOURCE_EXHAUSTED`) has its own back-off that neither advances nor resets the
-    /// streak: its ceiling `B` starts at `min(500, max_poll_backoff_ms)` and doubles per
-    /// backpressure answer up to `max_poll_backoff_ms`; the next poll waits a jittered
-    /// delay in `[max(ceil(B/2), F), max(B, F)]` with `F = max(poll_interval_ms, 100)`.
-    /// Transient and auth failures keep `B`; any successful poll resets it.
+    /// `RESOURCE_EXHAUSTED`) is not a failure: the next poll waits
+    /// `max(poll_interval_ms, 100)` and the streak is neither advanced nor reset.
     pub max_poll_backoff_ms: u64,
     /// Base of the back-off between polls after a transient poll failure, in
     /// milliseconds (default 2 000). See [`max_poll_backoff_ms`](Self::max_poll_backoff_ms).
@@ -1265,9 +1255,9 @@ impl JobWorker {
         // `consecutive_failures` counts every failure (for `max_consecutive_poll_failures`);
         // `error_backoff` tracks only the transient streak (`activate.error-backoff`).
         let mut consecutive_failures: u32 = 0;
-        // Whether the previous activation failed, i.e. the loop already slept a real
-        // back-off (error, auth hold or jittered backpressure pacing), so the next poll
-        // skips the HTTP gate's timed backoff (it still takes a permit).
+        // Whether the previous activation failed with `Error` or `AuthHold` pacing, i.e.
+        // the loop already slept a real back-off. A backpressure hold only waits the
+        // floor, so the next poll still goes through the HTTP gate's timed backoff.
         let mut slept_error_backoff = false;
         let mut error_backoff = PollErrorBackoff::new(
             self.config.poll_backoff_base_ms,
@@ -1301,7 +1291,7 @@ impl JobWorker {
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
 
-            // Only a retry that already slept a failure back-off delay skips the
+            // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
             // honours the shared backpressure gate like every other request.
             let jobs = match self.poll(want, slept_error_backoff).await {
@@ -1354,7 +1344,7 @@ impl JobWorker {
                     // failure is held apart from the transient streak: it warns on the
                     // first failure of an outage but never moves the transient threshold.
                     let warn = if backpressure {
-                        // Broker backpressure is not a failure: it has its own back-off.
+                        // Broker backpressure is not a failure: the HTTP gate throttles it.
                         false
                     } else if auth {
                         consecutive_failures == 1
@@ -5353,13 +5343,11 @@ mod tests {
             last
         }
 
-        /// Activation backpressure (429, or 503 titled `RESOURCE_EXHAUSTED`) uses its own
-        /// backoff: a ceiling of 500 ms doubling to the error cap, drawn over
-        /// `[ceil(D/2), D]` and floored at `max(poll interval, 100 ms)`. It neither grows
-        /// nor resets the transient streak, transient errors keep its ceiling, and a
-        /// success resets both (`activate.backpressure-pacing`); a plain 503 is transient.
+        /// Activation backpressure (429, or 503 titled `RESOURCE_EXHAUSTED`) waits
+        /// `max(poll interval, 100 ms)` and neither grows nor resets the transient streak
+        /// (`poll:transient-then-backpressure-holds-streak`); a plain 503 stays transient.
         #[test]
-        fn activation_backpressure_uses_an_independent_backoff() {
+        fn activation_backpressure_holds_the_streak_at_the_floor() {
             let random = super::super::super::random::SeededRandom::new(3);
             let re = CamundaError::Api {
                 status: 503,
@@ -5373,41 +5361,20 @@ mod tests {
                 status: 503,
                 body: Some(r#"{"title":"SERVICE_UNAVAILABLE"}"#.into()),
             };
-            let ms = |d: Duration| d.as_millis() as u64;
             assert_eq!(classify_poll_error(&re), ActivateErrorClass::Backpressure);
             assert_eq!(classify_poll_error(&e429), ActivateErrorClass::Backpressure);
             assert_eq!(classify_poll_error(&e503), ActivateErrorClass::Transient);
             let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::ZERO);
-            let d = ms(b.on_error(&re, &random).0);
-            assert!((250..=500).contains(&d), "{d}");
-            let d = ms(b.on_error(&e429, &random).0);
-            assert!((500..=1_000).contains(&d), "{d}");
-            let d = ms(b.on_error(&e503, &random).0);
+            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
+            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(100));
+            let d = b.on_error(&e503, &random).0.as_millis() as u64;
             assert!((1_000..=2_000).contains(&d), "{d}");
-            // The transient error kept the backpressure ceiling (1 000 ms -> 2 000 ms).
-            let d = ms(b.on_error(&re, &random).0);
-            assert!((1_000..=2_000).contains(&d), "{d}");
+            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
             // The streak was held: the next transient error is the second.
-            let d = ms(b.on_error(&e503, &random).0);
+            let d = b.on_error(&e503, &random).0.as_millis() as u64;
             assert!((2_000..=4_000).contains(&d), "{d}");
-            // Doubles to the cap and stays there.
-            for _ in 0..10 {
-                b.on_error(&e429, &random);
-            }
-            let d = ms(b.on_error(&e429, &random).0);
-            assert!((30_000..=60_000).contains(&d), "{d}");
-            // Any success resets both clocks.
-            b.on_success();
-            let d = ms(b.on_error(&e429, &random).0);
-            assert!((250..=500).contains(&d), "{d}");
-            // Floored at the poll interval.
-            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(800));
-            let d = ms(b.on_error(&e429, &random).0);
-            assert!((800..=800).contains(&d), "{d}");
-            // A cap below 500 ms caps the first hold, still floored at 100 ms.
-            let mut b = PollErrorBackoff::new(2_000, 150, Duration::ZERO);
-            let d = ms(b.on_error(&e429, &random).0);
-            assert!((100..=150).contains(&d), "{d}");
+            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(500));
+            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(500));
         }
 
         /// A zero base, cap and poll interval must still yield a non-zero delay, or fast
@@ -5428,12 +5395,11 @@ mod tests {
 
         /// The exponent must not clamp before the cap: base 1 ms, cap 2^33 ms reaches
         /// the cap on the 34th failure and stays there.
-        /// Every failed activation sleeps a real back-off (backpressure its own jittered
-        /// pacing delay), so the next poll bypasses the HTTP gate's timed backoff; it
-        /// would otherwise stack on top and exceed the kernel's pacing range.
+        /// Backpressure keeps the HTTP gate's timed backoff on the next poll; only a
+        /// transient or auth failure, which slept a real back-off, bypasses it.
         #[test]
-        fn every_failed_activation_bypasses_the_gate_backoff() {
-            assert!(slept_error_backoff_after(ActivateErrorClass::Backpressure));
+        fn only_error_and_auth_pacing_bypass_the_gate_backoff() {
+            assert!(!slept_error_backoff_after(ActivateErrorClass::Backpressure));
             assert!(slept_error_backoff_after(ActivateErrorClass::Transient));
             assert!(slept_error_backoff_after(ActivateErrorClass::Auth));
         }
