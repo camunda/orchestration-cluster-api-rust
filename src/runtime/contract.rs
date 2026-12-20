@@ -1167,6 +1167,21 @@ impl CommandSettle {
 /// hold, so a zero poll interval never re-activates at response speed
 /// (decision `activate.backpressure-pacing`).
 pub(crate) const MIN_BACKPRESSURE_HOLD_MS: u64 = 100;
+
+/// `Default_Backpressure_Base_Ms`: the first ceiling of the independent backpressure
+/// backoff, doubling to the error cap (decision `activate.backpressure-pacing`).
+pub(crate) const DEFAULT_BACKPRESSURE_BASE_MS: u64 = 500;
+
+/// `Next_Pressure_Backoff`: `min(500, cap)` on the first rejection, then doubling to `cap`.
+fn next_pressure_backoff(previous: u64, cap: u64) -> u64 {
+    if previous == 0 {
+        DEFAULT_BACKPRESSURE_BASE_MS.min(cap)
+    } else if previous > cap / 2 {
+        cap
+    } else {
+        2 * previous
+    }
+}
 /// `Error_Streak'Last`: the transient streak saturates here.
 const POLL_STREAK_LAST: u32 = 100;
 
@@ -1233,6 +1248,8 @@ pub(crate) struct PollState {
     pub poll_interval_ms: u64,
     pub streak: u32,
     pub backoff_ms: u64,
+    /// `Pressure_Backoff_Ms`: zero until the first backpressure since the last success.
+    pub pressure_backoff_ms: u64,
     pub pacing: PollPacing,
     pub wait_min_ms: u64,
     pub wait_max_ms: u64,
@@ -1247,6 +1264,7 @@ impl PollState {
             poll_interval_ms,
             streak: 0,
             backoff_ms: 0,
+            pressure_backoff_ms: 0,
             pacing: PollPacing::Immediate,
             wait_min_ms: 0,
             wait_max_ms: 0,
@@ -1268,6 +1286,7 @@ impl PollState {
             PollEvent::ActivateOk { n_jobs } => {
                 self.streak = 0;
                 self.backoff_ms = 0;
+                self.pressure_backoff_ms = 0;
                 if n_jobs == 0 {
                     self.pacing = PollPacing::Empty;
                     self.wait_min_ms = floor;
@@ -1288,10 +1307,14 @@ impl PollState {
             PollEvent::ActivateError {
                 class: ActivateErrorClass::Backpressure,
             } => {
-                let hold = MIN_BACKPRESSURE_HOLD_MS.max(floor);
+                // `Pressure_Floor`: never under max(poll interval, 100 ms).
+                let pressure_floor = MIN_BACKPRESSURE_HOLD_MS.max(floor);
+                let next = next_pressure_backoff(self.pressure_backoff_ms, self.error_cap_ms);
+                self.pressure_backoff_ms = next;
                 self.pacing = PollPacing::BackpressureHold;
-                self.wait_min_ms = hold;
-                self.wait_max_ms = hold;
+                // Equal jitter over the upper half `[ceil(D/2), D]` (`Jitter_Min`).
+                self.wait_min_ms = (next - next / 2).max(pressure_floor);
+                self.wait_max_ms = next.max(pressure_floor);
             }
             PollEvent::ActivateError {
                 class: ActivateErrorClass::Transient,
