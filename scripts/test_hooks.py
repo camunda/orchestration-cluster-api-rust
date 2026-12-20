@@ -1735,9 +1735,6 @@ class EveryMappedDiscriminatorHasAVariantTest(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DefaultedDiscriminatorsTest(unittest.TestCase):
     """hook_22: a union whose tag is optional on one member decodes a value without it."""
@@ -1818,3 +1815,6 @@ class DefaultedDiscriminatorsTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._run(self._ENUM.replace('"TERMINATE"', '"OTHER"'), self._schemas())
 
+
+if __name__ == "__main__":
+    unittest.main()
