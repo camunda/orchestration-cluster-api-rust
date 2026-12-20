@@ -18,16 +18,17 @@ other files at that commit also carry unrelated upstream changes that the kernel
 port yet, so they stay at the commit above until they are re-vendored together.
 
 Exception: `traces/poll.json` and `decisions.json` (`spec/decisions.json`, the decision
-registry) are copied verbatim from Ada **v11.0.0-alpha.25**, commit
-`125f390820014c7b681b5f74013007faefdde4cc`
-([orchestration-cluster-api-ada#115](https://github.com/camunda/orchestration-cluster-api-ada/issues/115):
-activation backpressure — 429, or 503 titled `RESOURCE_EXHAUSTED` — is its own class that
-holds the error streak and waits `max(pollIntervalMs, 100 ms)`, decision
-`activate.backpressure-pacing`). The poll machine (`PollState`, `classify_activate_error`,
+registry) are copied verbatim from Ada commit `b70f64e259bdd2dd5c2fc884c48f303d24974410`
+([orchestration-cluster-api-ada#118](https://github.com/camunda/orchestration-cluster-api-ada/pull/118),
+issue [orchestration-cluster-api-ada#117](https://github.com/camunda/orchestration-cluster-api-ada/issues/117)):
+activation backpressure — 429, or 503 titled `RESOURCE_EXHAUSTED` — is its own class with an
+independent backoff (ceiling 500 ms doubling to the error cap, equal jitter, floored at
+`max(pollIntervalMs, 100 ms)`, reset by any successful activation), decision
+`activate.backpressure-pacing`. The poll machine (`PollState`, `classify_activate_error`,
 `should_repoll` in `contract.rs`) ports `Poll_Step` / `Classify_Activate_Error` /
 `Should_Repoll` and drives the job worker's activation pacing. `http_gate.json` and
-`retry.json` changed again at that commit with state the kernel does not port yet, so they
-stay at the commit above.
+`retry.json` changed upstream with state the kernel does not port yet, so they stay at the
+commit above.
 
 `src/runtime/contract.rs` ports `src/camunda_contract.ads` / `.adb` (the authority when
 the traces and the README disagree). `src/runtime/contract_replay_tests.rs` replays every

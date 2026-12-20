@@ -317,8 +317,11 @@ pub struct JobWorkerConfig {
     /// `D = min(max_poll_backoff_ms, poll_backoff_base_ms × 2^(n-1))` and `P` is
     /// `poll_interval_ms`, then polls again. Any successful poll, with or without jobs,
     /// resets the streak. Broker backpressure (`429`, or `503` with problem title
-    /// `RESOURCE_EXHAUSTED`) is not a failure: the next poll waits
-    /// `max(poll_interval_ms, 100)` and the streak is neither advanced nor reset.
+    /// `RESOURCE_EXHAUSTED`) has its own back-off that neither advances nor resets the
+    /// streak: its ceiling `B` starts at `min(500, max_poll_backoff_ms)` and doubles per
+    /// backpressure answer up to `max_poll_backoff_ms`; the next poll waits a jittered
+    /// delay in `[max(ceil(B/2), F), max(B, F)]` with `F = max(poll_interval_ms, 100)`.
+    /// Transient and auth failures keep `B`; any successful poll resets it.
     pub max_poll_backoff_ms: u64,
     /// Base of the back-off between polls after a transient poll failure, in
     /// milliseconds (default 2 000). See [`max_poll_backoff_ms`](Self::max_poll_backoff_ms).
@@ -1344,7 +1347,7 @@ impl JobWorker {
                     // failure is held apart from the transient streak: it warns on the
                     // first failure of an outage but never moves the transient threshold.
                     let warn = if backpressure {
-                        // Broker backpressure is not a failure: the HTTP gate throttles it.
+                        // Broker backpressure is not a failure: it has its own back-off.
                         false
                     } else if auth {
                         consecutive_failures == 1
@@ -5343,11 +5346,13 @@ mod tests {
             last
         }
 
-        /// Activation backpressure (429, or 503 titled `RESOURCE_EXHAUSTED`) waits
-        /// `max(poll interval, 100 ms)` and neither grows nor resets the transient streak
-        /// (`poll:transient-then-backpressure-holds-streak`); a plain 503 stays transient.
+        /// Activation backpressure (429, or 503 titled `RESOURCE_EXHAUSTED`) uses its own
+        /// backoff: a ceiling of 500 ms doubling to the error cap, drawn over
+        /// `[ceil(D/2), D]` and floored at `max(poll interval, 100 ms)`. It neither grows
+        /// nor resets the transient streak, transient errors keep its ceiling, and a
+        /// success resets both (`activate.backpressure-pacing`); a plain 503 is transient.
         #[test]
-        fn activation_backpressure_holds_the_streak_at_the_floor() {
+        fn activation_backpressure_uses_an_independent_backoff() {
             let random = super::super::super::random::SeededRandom::new(3);
             let re = CamundaError::Api {
                 status: 503,
@@ -5361,20 +5366,41 @@ mod tests {
                 status: 503,
                 body: Some(r#"{"title":"SERVICE_UNAVAILABLE"}"#.into()),
             };
+            let ms = |d: Duration| d.as_millis() as u64;
             assert_eq!(classify_poll_error(&re), ActivateErrorClass::Backpressure);
             assert_eq!(classify_poll_error(&e429), ActivateErrorClass::Backpressure);
             assert_eq!(classify_poll_error(&e503), ActivateErrorClass::Transient);
             let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::ZERO);
-            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
-            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(100));
-            let d = b.on_error(&e503, &random).0.as_millis() as u64;
+            let d = ms(b.on_error(&re, &random).0);
+            assert!((250..=500).contains(&d), "{d}");
+            let d = ms(b.on_error(&e429, &random).0);
+            assert!((500..=1_000).contains(&d), "{d}");
+            let d = ms(b.on_error(&e503, &random).0);
             assert!((1_000..=2_000).contains(&d), "{d}");
-            assert_eq!(b.on_error(&re, &random).0, Duration::from_millis(100));
+            // The transient error kept the backpressure ceiling (1 000 ms -> 2 000 ms).
+            let d = ms(b.on_error(&re, &random).0);
+            assert!((1_000..=2_000).contains(&d), "{d}");
             // The streak was held: the next transient error is the second.
-            let d = b.on_error(&e503, &random).0.as_millis() as u64;
+            let d = ms(b.on_error(&e503, &random).0);
             assert!((2_000..=4_000).contains(&d), "{d}");
-            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(500));
-            assert_eq!(b.on_error(&e429, &random).0, Duration::from_millis(500));
+            // Doubles to the cap and stays there.
+            for _ in 0..10 {
+                b.on_error(&e429, &random);
+            }
+            let d = ms(b.on_error(&e429, &random).0);
+            assert!((30_000..=60_000).contains(&d), "{d}");
+            // Any success resets both clocks.
+            b.on_success();
+            let d = ms(b.on_error(&e429, &random).0);
+            assert!((250..=500).contains(&d), "{d}");
+            // Floored at the poll interval.
+            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(800));
+            let d = ms(b.on_error(&e429, &random).0);
+            assert!((800..=800).contains(&d), "{d}");
+            // A cap below 500 ms caps the first hold, still floored at 100 ms.
+            let mut b = PollErrorBackoff::new(2_000, 150, Duration::ZERO);
+            let d = ms(b.on_error(&e429, &random).0);
+            assert!((100..=150).contains(&d), "{d}");
         }
 
         /// A zero base, cap and poll interval must still yield a non-zero delay, or fast
