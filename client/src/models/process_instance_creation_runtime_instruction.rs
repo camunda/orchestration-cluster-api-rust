@@ -11,13 +11,42 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum ProcessInstanceCreationRuntimeInstruction {
     #[serde(rename = "TERMINATE_PROCESS_INSTANCE")]
     TerminateProcessInstance(Box<models::ProcessInstanceCreationTerminateInstruction>),
     #[serde(rename = "STUB_CALL_ACTIVITIES")]
     StubCallActivities(Box<models::ProcessInstanceCreationStubCallActivitiesInstruction>),
+}
+
+// Hook 22: decodes a value without its discriminator as the default member.
+impl<'de> Deserialize<'de> for ProcessInstanceCreationRuntimeInstruction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum Tagged {
+            #[serde(rename = "TERMINATE_PROCESS_INSTANCE")]
+            TerminateProcessInstance(Box<models::ProcessInstanceCreationTerminateInstruction>),
+            #[serde(rename = "STUB_CALL_ACTIVITIES")]
+            StubCallActivities(Box<models::ProcessInstanceCreationStubCallActivitiesInstruction>),
+        }
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Object(map) = &mut value {
+            if map.get("type").is_none_or(serde_json::Value::is_null) {
+                map.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("TERMINATE_PROCESS_INSTANCE".to_owned()),
+                );
+            }
+        }
+        Ok(
+            match Tagged::deserialize(value).map_err(serde::de::Error::custom)? {
+                Tagged::TerminateProcessInstance(v) => Self::TerminateProcessInstance(v),
+                Tagged::StubCallActivities(v) => Self::StubCallActivities(v),
+            },
+        )
+    }
 }
 
 impl Default for ProcessInstanceCreationRuntimeInstruction {
