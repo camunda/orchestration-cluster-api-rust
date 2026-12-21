@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const TRACES: [(&str, &str); 9] = [
+const TRACES: [(&str, &str); 11] = [
     (
         "slots.json",
         include_str!("../../tests/contract/traces/slots.json"),
@@ -46,6 +46,14 @@ const TRACES: [(&str, &str); 9] = [
     (
         "initiation.json",
         include_str!("../../tests/contract/traces/initiation.json"),
+    ),
+    (
+        "poll.json",
+        include_str!("../../tests/contract/traces/poll.json"),
+    ),
+    (
+        "auth.json",
+        include_str!("../../tests/contract/traces/auth.json"),
     ),
 ];
 
@@ -519,6 +527,92 @@ impl Machine for CommandSettle {
     }
 }
 
+fn pacing(p: PollPacing) -> &'static str {
+    match p {
+        PollPacing::Immediate => "immediate",
+        PollPacing::Empty => "empty",
+        PollPacing::Error => "error",
+        PollPacing::AuthHold => "authHold",
+    }
+}
+
+impl Machine for PollState {
+    fn apply(&mut self, e: &Value) -> Value {
+        let event = match s(e, "type") {
+            "shouldRepoll" => {
+                let mut slots = SlotState::new(u32_(e, "capacity"));
+                slots.reserve(u32_(e, "inFlight"));
+                if b(e, "stopped") {
+                    slots.mark_stopped();
+                }
+                return json!({ "shouldRepoll": should_repoll(&slots) });
+            }
+            "activateOk" => PollEvent::ActivateOk {
+                n_jobs: u32_(e, "nJobs"),
+            },
+            "activateError" => {
+                let class = classify_activate_error(i(e, "status") as i32);
+                let expected = match s(e, "class") {
+                    "auth" => ActivateErrorClass::Auth,
+                    "transient" => ActivateErrorClass::Transient,
+                    other => panic!("unknown class {other}"),
+                };
+                assert_eq!(class, expected, "classification of {e}");
+                PollEvent::ActivateError { class }
+            }
+            "tick" => PollEvent::Tick {
+                elapsed_ms: u(e, "elapsedMs"),
+            },
+            t => panic!("unknown poll event {t}"),
+        };
+        let o = self.step(event);
+        json!({ "minMs": o.min_ms, "maxMs": o.max_ms, "pacing": pacing(o.pacing), "ready": o.ready })
+    }
+    fn state(&self) -> Value {
+        json!({
+            "pollIntervalMs": self.poll_interval_ms,
+            "errorBaseMs": self.error_base_ms,
+            "errorCapMs": self.error_cap_ms,
+            "streak": self.streak,
+            "backoffMs": self.backoff_ms,
+            "pacing": pacing(self.pacing),
+            "waitMinMs": self.wait_min_ms,
+            "waitMaxMs": self.wait_max_ms,
+        })
+    }
+}
+
+impl Machine for AuthBackoff {
+    fn apply(&mut self, e: &Value) -> Value {
+        let event = match s(e, "type") {
+            "rejected" => AuthEvent::Rejected,
+            "requestOk" => AuthEvent::RequestOk,
+            "transientError" => AuthEvent::TransientError,
+            "probe" => AuthEvent::Probe,
+            "tick" => AuthEvent::Tick,
+            t => panic!("unknown auth event {t}"),
+        };
+        let o = self.step(event, u(e, "nowMs"));
+        json!({
+            "probeAllowed": o.probe_allowed,
+            "logRejected": o.log_rejected,
+            "logRecovered": o.log_recovered,
+            "logReminder": o.log_reminder,
+            "waitMs": o.wait_ms,
+        })
+    }
+    fn state(&self) -> Value {
+        json!({
+            "isRejected": self.is_rejected,
+            "streak": self.streak,
+            "windowMs": self.window_ms,
+            "windowStartMs": self.window_start_ms,
+            "probeTaken": self.probe_taken,
+            "lastLogMs": self.last_log_ms,
+        })
+    }
+}
+
 fn aimd_from(init: &Value) -> Aimd {
     Aimd::new(
         u32_(init, "minLimit"),
@@ -539,6 +633,16 @@ fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
         "httpGate" => Box::new(HttpGate::new(b(init, "observeOnly"))),
         "handler" => Box::new(Handler),
         "initiation" => Box::new(Initiation::new(init)),
+        "poll" => Box::new(PollState::new(
+            u(init, "pollIntervalMs"),
+            u(init, "errorBaseMs"),
+            u(init, "errorCapMs"),
+        )),
+        "auth" => Box::new(AuthBackoff::new(
+            u(init, "baseMs"),
+            u(init, "capMs"),
+            u(init, "reminderMs"),
+        )),
         "settle" => Box::new(CommandSettle::new(
             match s(init, "transport") {
                 "rest" => SettleTransport::Rest,

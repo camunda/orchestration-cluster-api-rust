@@ -159,6 +159,57 @@ impl CreateProcessInstanceOptions {
     }
 }
 
+/// The adapter around the kernel's client-scoped [`AuthBackoff`](super::contract::AuthBackoff):
+/// a mutex, and the epoch that maps the client's monotonic clock onto the kernel's
+/// wrapping millisecond clock.
+#[derive(Debug)]
+struct AuthBackoffGate {
+    state: std::sync::Mutex<super::contract::AuthBackoff>,
+    epoch: tokio::time::Instant,
+}
+
+impl AuthBackoffGate {
+    fn new(epoch: tokio::time::Instant) -> Self {
+        Self {
+            state: std::sync::Mutex::new(super::contract::AuthBackoff::default()),
+            epoch,
+        }
+    }
+
+    /// `now` on the kernel's wrapping gate clock (`0 ..= GATE_MS_LAST`).
+    fn now_ms(&self, now: tokio::time::Instant) -> u64 {
+        let ms = now.saturating_duration_since(self.epoch).as_millis();
+        (ms % (u128::from(super::contract::GATE_MS_LAST) + 1)) as u64
+    }
+
+    fn step(
+        &self,
+        event: super::contract::AuthEvent,
+        now: tokio::time::Instant,
+    ) -> super::contract::AuthOutput {
+        let now_ms = self.now_ms(now);
+        let out = self.state.lock().unwrap().step(event, now_ms);
+        if out.log_recovered {
+            tracing::info!("credentials accepted again; activation resumed");
+        }
+        out
+    }
+
+    /// `Request_Ok`. Stepping a machine that is not rejected changes nothing, so only a
+    /// rejected one is stepped.
+    fn request_ok(&self, now: tokio::time::Instant) {
+        let now_ms = self.now_ms(now);
+        let mut st = self.state.lock().unwrap();
+        if st.is_rejected() {
+            let out = st.step(super::contract::AuthEvent::RequestOk, now_ms);
+            drop(st);
+            if out.log_recovered {
+                tracing::info!("credentials accepted again; activation resumed");
+            }
+        }
+    }
+}
+
 /// The primary entry point of the SDK.
 ///
 /// A `CamundaClient` is cheap to clone — clones share the same configuration,
@@ -178,6 +229,9 @@ pub struct CamundaClient {
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
     ledger: super::command_ledger::CommandLedger,
+    /// The client-scoped "credentials rejected" state (`activate.auth-backoff`), shared by
+    /// every worker of this client and cleared by any successful request.
+    auth_backoff: Arc<AuthBackoffGate>,
     /// Whether `http` reports followed redirects (the SDK built it with
     /// [`observed_redirect_policy`]). A caller-supplied client may follow redirects
     /// unobserved, so its connect failures are never known to be pre-dispatch.
@@ -252,6 +306,7 @@ impl CamundaClient {
         };
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
+        let auth_backoff = Arc::new(AuthBackoffGate::new(clock.now()));
         let bp = Arc::new(BackpressureManager::new(
             config.backpressure_profile,
             clock.clone(),
@@ -271,8 +326,24 @@ impl CamundaClient {
             clock,
             random: options.random.unwrap_or_else(random::live_random),
             ledger: Default::default(),
+            auth_backoff,
             observes_redirects,
         })
+    }
+
+    /// Apply one event to the client-scoped auth backoff machine
+    /// ([`contract::AuthBackoff`](super::contract::AuthBackoff)) at the clock's current time.
+    pub(crate) fn auth_backoff_step(
+        &self,
+        event: super::contract::AuthEvent,
+    ) -> super::contract::AuthOutput {
+        self.auth_backoff.step(event, self.clock.now())
+    }
+
+    /// `Request_Ok` on the auth backoff: any successful request clears a credentials
+    /// rejection for every worker of this client.
+    fn record_request_ok(&self) {
+        self.auth_backoff.request_ok(self.clock.now());
     }
 
     pub(crate) fn command_ledger(&self) -> &super::command_ledger::CommandLedger {
@@ -344,7 +415,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -370,7 +444,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -392,7 +469,10 @@ impl CamundaClient {
         let _permit = self.bp.acquire_guard().await?;
         let result = op.await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -414,7 +494,10 @@ impl CamundaClient {
         };
         let result = op.await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -647,7 +730,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
