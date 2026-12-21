@@ -236,7 +236,10 @@ impl AdHocSubProcessResult {
             .activate_elements
             .get_or_insert_with(Vec::new)
             .push(models::JobResultActivateElement {
-                element_id: Some(models::ElementId::assume_exists(element_id)),
+                // `.into()` fits the field whether it is optional or, as upstream now
+                // has it, required.
+                #[allow(clippy::useless_conversion)]
+                element_id: models::ElementId::assume_exists(element_id).into(),
                 variables: variables.map(Some),
             });
         self
