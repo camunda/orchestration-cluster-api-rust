@@ -24,7 +24,11 @@ pub struct DeploymentProcessResult {
     #[serde(rename = "resourceName")]
     pub resource_name: String,
     /// The name of the process.
-    #[serde(rename = "processName", deserialize_with = "Option::deserialize")]
+    #[serde(
+        default,
+        rename = "processName",
+        deserialize_with = "Option::deserialize"
+    )]
     pub process_name: Option<String>,
     /// The tenant ID of the deployed process.
     #[serde(rename = "tenantId")]
