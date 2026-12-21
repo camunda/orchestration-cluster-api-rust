@@ -45,6 +45,27 @@ _DEFAULTABLE = [
     ("create_process_instance_result.rs", "processName"),
 ]
 
+# Doc sentences appended to a defaulted field's doc comment, so callers know the
+# default can stand for "the server omitted it" rather than only the spec meaning.
+_DOC_NOTES = {
+    ("create_process_instance_result.rs", "processName"): (
+        "Also empty when an older server (e.g. 8.10.x) omits the field, even if the "
+        "BPMN defines a name, so an empty value does not prove the process is unnamed."
+    ),
+}
+
+
+def _add_doc_note(text: str, attr_start: int, note: str, where: str) -> str:
+    line_start = text.rfind("\n", 0, attr_start) + 1
+    doc_end = line_start - 1  # newline ending the line before the attribute
+    doc_start = text.rfind("\n", 0, doc_end) + 1
+    doc_line = text[doc_start:doc_end]
+    if not doc_line.lstrip().startswith("///"):
+        raise RuntimeError(f"{NAME}: no doc comment above {where}; cannot add version-skew note")
+    if note in doc_line:
+        return text
+    return text[:doc_start] + doc_line.rstrip() + " " + note + text[doc_end:]
+
 
 def _serde_attr(wire_name: str) -> re.Pattern:
     return re.compile(
@@ -72,8 +93,15 @@ def run(ctx: Context) -> None:
                 f"_DEFAULTABLE in {__name__} needs updating."
             )
         args = match.group("args")
+        note = _DOC_NOTES.get((filename, wire_name))
         if re.search(r"\bdefault\b", args):
+            if note:
+                new = _add_doc_note(text, match.start(), note, f"{filename} {wire_name!r}")
+                if new != text:
+                    path.write_text(new)
             continue
         text = text[: match.start()] + f"#[serde(default, {args})]" + text[match.end() :]
+        if note:
+            text = _add_doc_note(text, match.start(), note, f"{filename} {wire_name!r}")
         path.write_text(text)
         ctx.log(NAME, f"made {filename} {wire_name!r} serde(default)")

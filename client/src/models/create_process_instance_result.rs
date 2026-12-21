@@ -37,7 +37,7 @@ pub struct CreateProcessInstanceResult {
     /// Business id as provided on creation.
     #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
     pub business_id: Option<models::BusinessId>,
-    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.
+    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN. Also empty when an older server (e.g. 8.10.x) omits the field, even if the BPMN defines a name, so an empty value does not prove the process is unnamed.
     #[serde(default, rename = "processName")]
     pub process_name: String,
 }
