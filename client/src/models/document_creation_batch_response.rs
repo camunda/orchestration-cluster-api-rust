@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentCreationBatchResponse {
-    /// Documents that were successfully created.
-    #[serde(rename = "failedDocuments")]
+    /// Documents that were successfully created. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "failedDocuments")]
     pub failed_documents: Vec<models::DocumentCreationFailureDetail>,
-    /// Documents that failed creation.
-    #[serde(rename = "createdDocuments")]
+    /// Documents that failed creation. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "createdDocuments")]
     pub created_documents: Vec<models::DocumentReference>,
 }
 

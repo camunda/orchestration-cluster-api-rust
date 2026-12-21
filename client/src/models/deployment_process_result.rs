@@ -23,7 +23,7 @@ pub struct DeploymentProcessResult {
     /// The resource name from which this process was parsed.
     #[serde(rename = "resourceName")]
     pub resource_name: String,
-    /// The name of the process.
+    /// The name of the process. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
         default,
         rename = "processName",

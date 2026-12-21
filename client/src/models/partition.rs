@@ -14,17 +14,17 @@ use serde::{Deserialize, Serialize};
 /// Partition : Provides information on a partition within a broker node.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Partition {
-    /// The unique ID of this partition.
-    #[serde(rename = "partitionId")]
+    /// The unique ID of this partition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "partitionId")]
     pub partition_id: i32,
-    /// Describes the Raft role of the broker for a given partition.
-    #[serde(rename = "role")]
+    /// Describes the Raft role of the broker for a given partition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "role")]
     pub role: Role,
-    /// Describes the current health of the partition.
-    #[serde(rename = "health")]
+    /// Describes the current health of the partition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "health")]
     pub health: Health,
-    /// Describes the current operational state of the partition within the cluster configuration.
-    #[serde(rename = "state")]
+    /// Describes the current operational state of the partition within the cluster configuration. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "state")]
     pub state: State,
 }
 

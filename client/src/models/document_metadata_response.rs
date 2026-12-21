@@ -26,20 +26,22 @@ pub struct DocumentMetadataResponse {
     /// The size of the document in bytes.
     #[serde(rename = "size")]
     pub size: i64,
-    /// The ID of the process definition that created the document.
+    /// The ID of the process definition that created the document. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processDefinitionId",
         deserialize_with = "Option::deserialize"
     )]
     pub process_definition_id: Option<models::ProcessDefinitionId>,
-    /// The key of the process instance that created the document.
+    /// The key of the process instance that created the document. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// Custom properties of the document.
-    #[serde(rename = "customProperties")]
+    /// Custom properties of the document. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "customProperties")]
     pub custom_properties: std::collections::HashMap<String, serde_json::Value>,
 }
 

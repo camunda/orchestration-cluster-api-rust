@@ -17,11 +17,11 @@ pub struct DeploymentConfigurationResponse {
     /// Whether multi-tenancy is enabled.
     #[serde(rename = "isMultiTenancyEnabled")]
     pub is_multi_tenancy_enabled: bool,
-    /// Whether the tenants management API and UI are enabled.
-    #[serde(rename = "isTenantsApiEnabled")]
+    /// Whether the tenants management API and UI are enabled. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isTenantsApiEnabled")]
     pub is_tenants_api_enabled: bool,
-    /// Whether wait-state tracking is enabled.
-    #[serde(rename = "isWaitStatesEnabled")]
+    /// Whether wait-state tracking is enabled. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isWaitStatesEnabled")]
     pub is_wait_states_enabled: bool,
     /// The maximum HTTP request size in bytes.
     #[serde(rename = "maxRequestSize")]

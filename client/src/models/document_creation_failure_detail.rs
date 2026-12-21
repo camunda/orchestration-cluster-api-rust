@@ -13,17 +13,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentCreationFailureDetail {
-    /// The name of the file that failed to upload.
-    #[serde(rename = "fileName")]
+    /// The name of the file that failed to upload. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "fileName")]
     pub file_name: String,
-    /// The HTTP status code of the failure.
-    #[serde(rename = "status")]
+    /// The HTTP status code of the failure. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "status")]
     pub status: i32,
-    /// A short, human-readable summary of the problem type.
-    #[serde(rename = "title")]
+    /// A short, human-readable summary of the problem type. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "title")]
     pub title: String,
-    /// A human-readable explanation specific to this occurrence of the problem.
-    #[serde(rename = "detail")]
+    /// A human-readable explanation specific to this occurrence of the problem. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "detail")]
     pub detail: String,
 }
 

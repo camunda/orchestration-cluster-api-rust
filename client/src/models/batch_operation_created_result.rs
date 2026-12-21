@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 /// BatchOperationCreatedResult : The created batch operation.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BatchOperationCreatedResult {
-    /// Key of the batch operation.
-    #[serde(rename = "batchOperationKey")]
+    /// Key of the batch operation. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "batchOperationKey")]
     pub batch_operation_key: models::BatchOperationKey,
-    #[serde(rename = "batchOperationType")]
+    /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "batchOperationType")]
     pub batch_operation_type: models::BatchOperationTypeEnum,
 }
 

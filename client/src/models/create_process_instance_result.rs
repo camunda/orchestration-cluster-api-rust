@@ -31,13 +31,17 @@ pub struct CreateProcessInstanceResult {
     /// The unique identifier of the created process instance; to be used wherever a request needs a process instance key (e.g. CancelProcessInstanceRequest).
     #[serde(rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
+    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tags")]
     pub tags: Vec<String>,
-    /// Business id as provided on creation.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    /// Business id as provided on creation. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
-    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.
+    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "processName")]
     pub process_name: String,
 }

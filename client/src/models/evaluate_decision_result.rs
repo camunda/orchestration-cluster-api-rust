@@ -25,8 +25,8 @@ pub struct EvaluateDecisionResult {
     /// The version of the decision which was evaluated.
     #[serde(rename = "decisionDefinitionVersion")]
     pub decision_definition_version: i32,
-    /// The unique key identifying this decision evaluation.
-    #[serde(rename = "decisionEvaluationKey")]
+    /// The unique key identifying this decision evaluation. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionEvaluationKey")]
     pub decision_evaluation_key: Box<models::DecisionEvaluationKey>,
     /// Deprecated, please refer to `decisionEvaluationKey`.
     #[serde(rename = "decisionInstanceKey")]

@@ -14,14 +14,14 @@ use serde::{Deserialize, Serialize};
 /// MatchedDecisionRuleItem : A decision rule that matched within this decision evaluation.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MatchedDecisionRuleItem {
-    /// The ID of the matched rule.
-    #[serde(rename = "ruleId")]
+    /// The ID of the matched rule. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "ruleId")]
     pub rule_id: String,
-    /// The index of the matched rule.
-    #[serde(rename = "ruleIndex")]
+    /// The index of the matched rule. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "ruleIndex")]
     pub rule_index: i32,
-    /// The evaluated decision outputs.
-    #[serde(rename = "evaluatedOutputs")]
+    /// The evaluated decision outputs. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "evaluatedOutputs")]
     pub evaluated_outputs: Vec<models::EvaluatedDecisionOutputItem>,
 }
 

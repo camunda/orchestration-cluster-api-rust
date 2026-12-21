@@ -21,11 +21,12 @@ pub struct ClusterVariableResult {
     /// Only provided if the cluster variable scope is TENANT. Null for global scope variables.
     #[serde(rename = "tenantId", deserialize_with = "Option::deserialize")]
     pub tenant_id: Option<String>,
-    /// A generic key-value metadata bag attached to the cluster variable. Values are strings or numbers.
-    #[serde(rename = "metadata")]
+    /// A generic key-value metadata bag attached to the cluster variable. Values are strings or numbers. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "metadata")]
     pub metadata:
         std::collections::HashMap<String, models::CreateClusterVariableRequestMetadataValue>,
-    #[serde(rename = "kind")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "kind")]
     pub kind: models::ClusterVariableKindEnum,
     /// Full value of this cluster variable.
     #[serde(rename = "value")]

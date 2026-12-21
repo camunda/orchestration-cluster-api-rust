@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IncidentSearchQueryResult {
-    #[serde(rename = "page")]
+    /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "page")]
     pub page: Box<models::SearchQueryPageResponse>,
-    /// The matching incidents.
-    #[serde(rename = "items")]
+    /// The matching incidents. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "items")]
     pub items: Vec<models::IncidentResult>,
 }
 

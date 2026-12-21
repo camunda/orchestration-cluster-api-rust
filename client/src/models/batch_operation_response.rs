@@ -30,11 +30,15 @@ pub struct BatchOperationResponse {
     /// The end date of the batch operation. This is `null` while the batch operation is running or suspended. Once the `state` is `COMPLETED`, `PARTIALLY_COMPLETED` or `FAILED`, it is set only after all items have been processed (completed or failed). Until then it stays `null`, so a finished `state` does not guarantee an `endDate`. A canceled batch operation gets its end date when it is canceled.
     #[serde(rename = "endDate", deserialize_with = "Option::deserialize")]
     pub end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// The type of the actor who performed the operation. This is `null` if the batch operation was created before 8.9, or if the actor information is not available.
-    #[serde(rename = "actorType", deserialize_with = "Option::deserialize")]
+    /// The type of the actor who performed the operation. This is `null` if the batch operation was created before 8.9, or if the actor information is not available. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "actorType",
+        deserialize_with = "Option::deserialize"
+    )]
     pub actor_type: Option<models::AuditLogActorTypeEnum>,
-    /// The ID of the actor who performed the operation. Available for batch operations created since 8.9.
-    #[serde(rename = "actorId", deserialize_with = "Option::deserialize")]
+    /// The ID of the actor who performed the operation. Available for batch operations created since 8.9. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "actorId", deserialize_with = "Option::deserialize")]
     pub actor_id: Option<String>,
     /// The total number of items contained in this batch operation.
     #[serde(rename = "operationsTotalCount")]
