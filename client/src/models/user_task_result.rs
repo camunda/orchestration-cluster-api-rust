@@ -78,7 +78,7 @@ pub struct UserTaskResult {
     #[serde(default, rename = "customHeaders")]
     pub custom_headers: std::collections::HashMap<String, String>,
     /// The priority of a user task. The higher the value the higher the priority. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "priority")]
+    #[serde(default = "default_priority", rename = "priority")]
     pub priority: i32,
     /// Whether the user task is suspended because its owning process instance is suspended. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "isSuspended")]
@@ -197,4 +197,8 @@ impl UserTaskResult {
             variables,
         }
     }
+}
+
+fn default_priority() -> i32 {
+    50
 }

@@ -62,7 +62,7 @@ pub struct ActivatedJobResult {
     #[serde(default, rename = "kind")]
     pub kind: models::JobKindEnum,
     /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "listenerEventType")]
+    #[serde(default = "default_listener_event_type", rename = "listenerEventType")]
     pub listener_event_type: models::JobListenerEventTypeEnum,
     /// User task properties, if the job is a user task. This is `null` if the job is not a user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "userTask", deserialize_with = "Option::deserialize")]
@@ -156,4 +156,8 @@ impl ActivatedJobResult {
             job_lease_token,
         }
     }
+}
+
+fn default_listener_event_type() -> models::JobListenerEventTypeEnum {
+    models::JobListenerEventTypeEnum::Unspecified
 }

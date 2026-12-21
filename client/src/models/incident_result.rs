@@ -17,7 +17,7 @@ pub struct IncidentResult {
     #[serde(default, rename = "processDefinitionId")]
     pub process_definition_id: models::ProcessDefinitionId,
     /// The type of the incident error. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "errorType")]
+    #[serde(default = "default_error_type", rename = "errorType")]
     pub error_type: models::IncidentErrorTypeEnum,
     /// Error message which describes the error in more detail. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "errorMessage")]
@@ -107,4 +107,8 @@ impl IncidentResult {
             storage_ordinal,
         }
     }
+}
+
+fn default_error_type() -> models::IncidentErrorTypeEnum {
+    models::IncidentErrorTypeEnum::Unspecified
 }

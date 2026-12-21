@@ -17,7 +17,7 @@ pub struct AuthorizationResult {
     #[serde(default, rename = "ownerId")]
     pub owner_id: String,
     /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "ownerType")]
+    #[serde(default = "default_owner_type", rename = "ownerType")]
     pub owner_type: models::OwnerTypeEnum,
     /// The type of resource that the permissions relate to. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "resourceType")]
@@ -64,4 +64,8 @@ impl AuthorizationResult {
             authorization_key: Box::new(authorization_key),
         }
     }
+}
+
+fn default_owner_type() -> models::OwnerTypeEnum {
+    models::OwnerTypeEnum::Unspecified
 }

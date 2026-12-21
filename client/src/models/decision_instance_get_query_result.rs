@@ -30,7 +30,10 @@ pub struct DecisionInstanceGetQueryResult {
     #[serde(default, rename = "decisionDefinitionName")]
     pub decision_definition_name: String,
     /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "decisionDefinitionType")]
+    #[serde(
+        default = "default_decision_definition_type",
+        rename = "decisionDefinitionType"
+    )]
     pub decision_definition_type: models::DecisionDefinitionTypeEnum,
     /// The version of the decision. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "decisionDefinitionVersion")]
@@ -86,7 +89,7 @@ pub struct DecisionInstanceGetQueryResult {
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "state")]
+    #[serde(default = "default_state", rename = "state")]
     pub state: models::DecisionInstanceStateEnum,
     /// The storage ordinal this decision instance's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
@@ -170,4 +173,12 @@ impl DecisionInstanceGetQueryResult {
             matched_rules,
         }
     }
+}
+
+fn default_decision_definition_type() -> models::DecisionDefinitionTypeEnum {
+    models::DecisionDefinitionTypeEnum::Unspecified
+}
+
+fn default_state() -> models::DecisionInstanceStateEnum {
+    models::DecisionInstanceStateEnum::Unspecified
 }
