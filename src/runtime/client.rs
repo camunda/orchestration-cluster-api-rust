@@ -782,9 +782,9 @@ impl CamundaClient {
             process_instance_key: Box::new(models::ProcessInstanceKey::assume_exists(
                 outcome.process_instance_key,
             )),
-            tags: Vec::new(),
+            tags: Some(Vec::new()),
             business_id: None,
-            process_name: outcome.process_name,
+            process_name: Some(outcome.process_name),
         }))
     }
 
@@ -1058,8 +1058,8 @@ impl CamundaClient {
         let result = self.search_variables(request).await?;
         let mut out = Vec::with_capacity(result.items.len());
         for item in result.items {
-            let parsed: T =
-                serde_json::from_str(&item.value).map_err(CamundaError::Serialization)?;
+            let parsed: T = serde_json::from_str(item.value.as_deref().unwrap_or("null"))
+                .map_err(CamundaError::Serialization)?;
             out.push(parsed);
         }
         Ok(out)

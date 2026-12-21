@@ -23,7 +23,7 @@ async fn get_incident(incident_key: String) -> Result<(), Box<dyn std::error::Er
     let result = client
         .get_incident(GetIncidentParams { incident_key })
         .await?;
-    println!("{}", result.element_id);
+    println!("{:?}", result.element_id);
 
     Ok(())
 }
@@ -94,8 +94,8 @@ async fn search_incidents() -> Result<(), Box<dyn std::error::Error>> {
             incident_search_query: Some(IncidentSearchQuery::default()),
         })
         .await?;
-    for item in result.items {
-        println!("{}", item.element_id);
+    for item in result.items.unwrap_or_default() {
+        println!("{:?}", item.element_id);
     }
 
     Ok(())

@@ -45,7 +45,7 @@ async fn delete_decision_instances_batch_operation() -> Result<(), Box<dyn std::
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -62,7 +62,7 @@ async fn get_decision_instance(
             decision_evaluation_instance_key,
         })
         .await?;
-    println!("{}", result.decision_evaluation_instance_key);
+    println!("{:?}", result.decision_evaluation_instance_key);
 
     Ok(())
 }
@@ -78,7 +78,7 @@ async fn search_decision_instances() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     for item in result.items {
-        println!("{}", item.decision_evaluation_instance_key);
+        println!("{:?}", item.decision_evaluation_instance_key);
     }
 
     Ok(())

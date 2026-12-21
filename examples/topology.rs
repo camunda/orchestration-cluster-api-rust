@@ -12,9 +12,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CamundaClient::from_env()?;
 
     let topology = client.topology().await?;
-    println!("Gateway version: {}", topology.gateway_version);
-    println!("Cluster size:    {}", topology.cluster_size);
-    println!("Brokers:         {}", topology.brokers.len());
+    println!("Gateway version: {:?}", topology.gateway_version);
+    println!("Cluster size:    {:?}", topology.cluster_size);
+    println!(
+        "Brokers:         {}",
+        topology.brokers.map_or(0, |b| b.len())
+    );
 
     Ok(())
 }

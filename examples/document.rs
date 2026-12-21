@@ -25,7 +25,7 @@ async fn create_document() -> Result<(), Box<dyn std::error::Error>> {
             metadata: Some(DocumentMetadata::default()),
         })
         .await?;
-    println!("{}", result.document_id);
+    println!("{:?}", result.document_id);
 
     Ok(())
 }

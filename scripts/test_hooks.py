@@ -533,141 +533,97 @@ class StdlibVersionFloorTest(unittest.TestCase):
 
 
 class VersionSkewToleranceTest(unittest.TestCase):
-    """`hook_08` adds `#[serde(default)]` to fields older servers may omit.
+    """Version-added response properties become optional, driven by the spec extension.
 
-    A miss here is invisible at generation time and only shows up in
-    production, as an activate-jobs response from an older server failing to
-    deserialize and stalling the worker. So the hook must refuse to finish
-    quietly when an entry no longer matches.
+    `scripts/version_added.py` relaxes `required` for every property listed in
+    `x-properties-added-in-version` on a response schema; `hook_08` fails closed if
+    the generated field is not an `Option` with `#[serde(default)]`.
     """
 
-    _PRIMARY = "activated_job_result.rs"
+    @staticmethod
+    def _spec() -> dict:
+        return {
+            "paths": {
+                "/x": {
+                    "post": {
+                        "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Req"}}}},
+                        "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Res"}}}}},
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Res": {
+                        "type": "object",
+                        "required": ["a", "newer", "override"],
+                        "properties": {
+                            "a": {"type": "string"},
+                            "newer": {"$ref": "#/components/schemas/Inner"},
+                            "override": {"type": "string"},
+                        },
+                        "x-properties-added-in-version": [
+                            {"propertyName": "newer", "addedInVersion": "8.11"},
+                            {"propertyName": "override", "addedInVersionOverride": "8.6"},
+                        ],
+                    },
+                    "Inner": {
+                        "type": "object",
+                        "required": ["b"],
+                        "properties": {"b": {"type": "string"}},
+                        "x-properties-added-in-version": [{"propertyName": "b", "addedInVersion": "8.9"}],
+                    },
+                    "Req": {
+                        "type": "object",
+                        "required": ["c"],
+                        "properties": {"c": {"type": "string"}},
+                        "x-properties-added-in-version": [{"propertyName": "c", "addedInVersion": "8.9"}],
+                    },
+                }
+            },
+        }
 
-    def _run_hook(self, model_src: str, omit: str | None = None) -> tuple[Path, Context]:
-        """Write `model_src` as the primary model and every other declared model
-        with its declared fields (except `omit`), then run the hook."""
+    def test_relaxes_every_version_added_response_property(self):
+        from scripts.version_added import relax_version_added
+
+        spec = self._spec()
+        relaxed = relax_version_added(spec)
+        schemas = spec["components"]["schemas"]
+        self.assertEqual(relaxed, ["Inner.b", "Res.newer"])
+        self.assertEqual(schemas["Res"]["required"], ["a", "override"])
+        self.assertNotIn("required", schemas["Inner"])
+        # Request-only schemas are what the SDK sends: untouched.
+        self.assertEqual(schemas["Req"]["required"], ["c"])
+
+    def test_bundled_spec_relaxes_create_process_instance_process_name(self):
+        from scripts.version_added import relax_version_added
+
+        spec = json.loads((_REPO_ROOT / "external-spec/bundled/rest-api.bundle.json").read_text())
+        self.assertIn("CreateProcessInstanceResult.processName", relax_version_added(spec))
+
+    def _run_hook(self, ty: str, args: str = 'default, rename = "newer"') -> Path:
         tmp = Path(tempfile.mkdtemp())
         models = tmp / "src" / "models"
         models.mkdir(parents=True)
-        (models / self._PRIMARY).write_bytes(model_src.encode("utf-8"))
-        others: dict[str, list[str]] = {}
-        for i, (name, wire) in enumerate(hook_08_version_skew_tolerance._DEFAULTABLE):
-            if name != self._PRIMARY:
-                others.setdefault(name, [])
-                if wire != omit:
-                    others[name].append(self._field(i, wire))
-        for name, fields in others.items():
-            (models / name).write_text(self._model(*fields))
-        ctx = Context(client_dir=tmp, spec={}, schemas={})
+        (models / "res.rs").write_text(f"pub struct Res {{\n    #[serde({args})]\n    pub newer: {ty},\n}}\n")
+        (models / "inner.rs").write_text('pub struct Inner {\n    #[serde(default, rename = "b")]\n    pub b: Option<String>,\n}\n')
+        ctx = Context(client_dir=tmp, spec=self._spec(), schemas={})
         hook_08_version_skew_tolerance.run(ctx)
-        return models, ctx
+        return models
 
-    @staticmethod
-    def _model(*fields: str) -> str:
-        return "pub struct ActivatedJobResult {\n" + "\n".join(fields) + "\n}\n"
+    def test_hook_accepts_optional_defaulted_field(self):
+        self._run_hook("Option<Box<models::Inner>>")
 
-    @staticmethod
-    def _field(i: int, wire: str) -> str:
-        return (
-            "    /// Generated field doc.\n"
-            '    #[serde(rename = "%s", deserialize_with = "Option::deserialize")]\n'
-            "    pub f_%d: Option<String>," % (wire, i)
-        )
+    def test_hook_adds_missing_default(self):
+        models = self._run_hook("Option<String>", args='rename = "newer"')
+        self.assertIn('#[serde(default, rename = "newer")]', (models / "res.rs").read_text())
 
-    # Every primary-model wire name the hook claims to defaultable, rendered the
-    # way the generator emits it, so the fixture moves whenever _DEFAULTABLE does.
-    @classmethod
-    def _all_fields(cls) -> list[str]:
-        return [
-            cls._field(i, wire)
-            for i, (name, wire) in enumerate(hook_08_version_skew_tolerance._DEFAULTABLE)
-            if name == cls._PRIMARY
-        ]
-
-    def test_adds_default_to_every_declared_field(self):
-        models, _ = self._run_hook(self._model(*self._all_fields()))
-        for name, wire in hook_08_version_skew_tolerance._DEFAULTABLE:
-            out = (models / name).read_text()
-            self.assertIn(f'#[serde(default, rename = "{wire}"', out)
-
-    def test_is_idempotent(self):
-        models, ctx = self._run_hook(self._model(*self._all_fields()))
-        names = sorted({n for n, _ in hook_08_version_skew_tolerance._DEFAULTABLE})
-        once = {n: (models / n).read_text() for n in names}
-        hook_08_version_skew_tolerance.run(ctx)
-        self.assertEqual(once, {n: (models / n).read_text() for n in names})
-        for (name, wire), note in hook_08_version_skew_tolerance._DOC_NOTES.items():
-            self.assertEqual((models / name).read_text().count(note), 1, wire)
-
-    def test_raises_when_a_declared_field_is_missing(self):
-        """The defect class: an entry upstream renamed must not skip silently."""
-        for name, wire in hook_08_version_skew_tolerance._DEFAULTABLE:
-            with self.subTest(renamed_away=wire):
-                with self.assertRaises(RuntimeError) as caught:
-                    if name == self._PRIMARY:
-                        surviving = [
-                            f for f in self._all_fields() if f'rename = "{wire}"' not in f
-                        ]
-                        self._run_hook(self._model(*surviving))
-                    else:
-                        self._run_hook(self._model(*self._all_fields()), omit=wire)
-                self.assertIn(wire, str(caught.exception))
-
-    def test_raises_when_the_model_file_is_missing(self):
-        tmp = Path(tempfile.mkdtemp())
-        (tmp / "src" / "models").mkdir(parents=True)
-        ctx = Context(client_dir=tmp, spec={}, schemas={})
+    def test_hook_rejects_non_optional_field(self):
         with self.assertRaises(RuntimeError):
-            hook_08_version_skew_tolerance.run(ctx)
+            self._run_hook("String")
 
-    def test_tolerates_reordered_and_retyped_serde_arguments(self):
-        """The domain-type hooks retype these fields; that must not break the match."""
-        src = self._model(
-            '    #[serde(deserialize_with = "Option::deserialize", rename = "jobLeaseToken")]\n'
-            "    pub job_lease_token: Option<models::JobLeaseToken>,",
-            *[f for f in self._all_fields() if 'rename = "jobLeaseToken"' not in f],
-        )
-        models, _ = self._run_hook(src)
-        out = (models / "activated_job_result.rs").read_text()
-        self.assertIn("#[serde(default, deserialize_with", out)
-
-    # The hook runs on unformatted generator output, where a serde attribute is
-    # one line. Anything re-run over committed code sees the cargo-fmt'd form,
-    # which wraps once there are three arguments.
-    _WRAPPED = (
-        "    #[serde(\n"
-        "        {default}rename = \"jobLeaseToken\",\n"
-        '        deserialize_with = "Option::deserialize"\n'
-        "    )]\n"
-        "    pub job_lease_token: Option<models::JobLeaseToken>,"
-    )
-
-    def _wrapped_model(self, *, patched: bool) -> str:
-        field = self._WRAPPED.format(default="default,\n        " if patched else "")
-        return self._model(
-            field, *[f for f in self._all_fields() if 'rename = "jobLeaseToken"' not in f]
-        )
-
-    def _patched_args(self, out: str, wire_name: str) -> str:
-        """The serde arguments of `wire_name` alone, so a sibling field's rewrite
-        cannot stand in for the one under test."""
-        attr = hook_08_version_skew_tolerance._serde_attr(wire_name).search(out)
-        self.assertIsNotNone(attr, f"no serde attribute for {wire_name} in output")
-        return attr.group("args")
-
-    def test_adds_default_to_a_wrapped_serde_attribute(self):
-        models, _ = self._run_hook(self._wrapped_model(patched=False))
-        out = (models / "activated_job_result.rs").read_text()
-        self.assertIn("default", self._patched_args(out, "jobLeaseToken"))
-        self.assertEqual(out.count('rename = "jobLeaseToken"'), 1)
-
-    def test_leaves_an_already_patched_wrapped_attribute_alone(self):
-        patched_attr = self._WRAPPED.format(default="default,\n        ")
-        models, _ = self._run_hook(self._wrapped_model(patched=True))
-        out = (models / "activated_job_result.rs").read_text()
-        # The other fields are unpatched and legitimately change; this one must not.
-        self.assertIn(patched_attr, out)
-        self.assertEqual(out.count("default"), len(self._all_fields()))
+    def test_hook_rejects_missing_field(self):
+        with self.assertRaises(RuntimeError):
+            self._run_hook("Option<String>", args='default, rename = "renamed"')
 
 
 class SemanticFieldTypesTest(unittest.TestCase):

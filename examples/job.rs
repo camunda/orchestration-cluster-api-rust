@@ -275,7 +275,7 @@ async fn update_jobs_batch_operation() -> Result<(), Box<dyn std::error::Error>>
             },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }

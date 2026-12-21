@@ -169,7 +169,7 @@ use camunda_orchestration_sdk::CamundaClient;
 let client = CamundaClient::from_env()?;
 
 let topology = client.topology().await?;
-println!("Gateway version: {}", topology.gateway_version);
+println!("Gateway version: {:?}", topology.gateway_version);
 ```
 
 Programmatic configuration overrides take precedence over the environment:

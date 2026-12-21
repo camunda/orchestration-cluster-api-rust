@@ -102,7 +102,7 @@ async fn cancel_process_instances_batch_operation() -> Result<(), Box<dyn std::e
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -167,7 +167,7 @@ async fn delete_process_instances_batch_operation() -> Result<(), Box<dyn std::e
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -181,9 +181,9 @@ async fn get_process_instance(
 
     let instance = client.get_process_instance(process_instance_key).await?;
 
-    println!("Process:  {}", instance.process_definition_id);
+    println!("Process:  {:?}", instance.process_definition_id);
     println!("State:    {:?}", instance.state);
-    println!("Incident: {}", instance.has_incident);
+    println!("Incident: {:?}", instance.has_incident);
 
     Ok(())
 }
@@ -303,7 +303,7 @@ async fn migrate_process_instances_batch_operation() -> Result<(), Box<dyn std::
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -347,7 +347,7 @@ async fn modify_process_instances_batch_operation() -> Result<(), Box<dyn std::e
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -366,7 +366,7 @@ async fn resolve_incidents_batch_operation() -> Result<(), Box<dyn std::error::E
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -383,7 +383,7 @@ async fn resolve_process_instance_incidents(
             process_instance_key,
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -420,7 +420,7 @@ async fn resume_process_instances_batch_operation() -> Result<(), Box<dyn std::e
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }
@@ -438,8 +438,8 @@ async fn search_process_instance_incidents(
             incident_search_query: Some(IncidentSearchQuery::default()),
         })
         .await?;
-    for item in result.items {
-        println!("{}", item.element_id);
+    for item in result.items.unwrap_or_default() {
+        println!("{:?}", item.element_id);
     }
 
     Ok(())
@@ -456,7 +456,7 @@ async fn search_process_instances() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     for item in result.items {
-        println!("{}", item.process_definition_id);
+        println!("{:?}", item.process_definition_id);
     }
 
     Ok(())
@@ -494,7 +494,7 @@ async fn suspend_process_instances_batch_operation() -> Result<(), Box<dyn std::
                 },
         })
         .await?;
-    println!("{}", result.batch_operation_key);
+    println!("{:?}", result.batch_operation_key);
 
     Ok(())
 }

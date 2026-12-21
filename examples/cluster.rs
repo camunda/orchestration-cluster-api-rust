@@ -25,14 +25,14 @@ async fn get_topology() -> Result<(), Box<dyn std::error::Error>> {
 
     let topology = client.topology().await?;
 
-    println!("Gateway version:    {}", topology.gateway_version);
-    println!("Cluster size:       {}", topology.cluster_size);
-    println!("Partitions:         {}", topology.partitions_count);
-    println!("Replication factor: {}", topology.replication_factor);
+    println!("Gateway version:    {:?}", topology.gateway_version);
+    println!("Cluster size:       {:?}", topology.cluster_size);
+    println!("Partitions:         {:?}", topology.partitions_count);
+    println!("Replication factor: {:?}", topology.replication_factor);
 
-    for broker in topology.brokers {
+    for broker in topology.brokers.unwrap_or_default() {
         println!(
-            "  broker {} at {}:{}",
+            "  broker {:?} at {:?}:{:?}",
             broker.node_id, broker.host, broker.port
         );
     }

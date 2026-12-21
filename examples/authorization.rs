@@ -60,7 +60,7 @@ async fn get_authorization(authorization_key: String) -> Result<(), Box<dyn std:
     let result = client
         .get_authorization(GetAuthorizationParams { authorization_key })
         .await?;
-    println!("{}", result.owner_id);
+    println!("{:?}", result.owner_id);
 
     Ok(())
 }

@@ -64,7 +64,7 @@ async fn get_resource(resource_key: String) -> Result<(), Box<dyn std::error::Er
     let result = client
         .get_resource(GetResourceParams { resource_key })
         .await?;
-    println!("{}", result.resource_id);
+    println!("{:?}", result.resource_id);
 
     Ok(())
 }
@@ -108,7 +108,7 @@ async fn search_resources() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     for item in result.items {
-        println!("{}", item.resource_id);
+        println!("{:?}", item.resource_id);
     }
 
     Ok(())

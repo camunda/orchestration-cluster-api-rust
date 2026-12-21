@@ -21,7 +21,7 @@ async fn get_variable(variable_key: String) -> Result<(), Box<dyn std::error::Er
     let result = client
         .get_variable(GetVariableParams { variable_key })
         .await?;
-    println!("{}", result.name);
+    println!("{:?}", result.name);
 
     Ok(())
 }
@@ -102,7 +102,7 @@ async fn search_variables() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     for variable in results.items {
-        println!("{} = {}", variable.name, variable.value);
+        println!("{:?} = {:?}", variable.name, variable.value);
     }
 
     Ok(())

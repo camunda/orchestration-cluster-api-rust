@@ -22,7 +22,7 @@ fn deserializes_authenticated_user_without_is_anonymous() {
     let user: CamundaUserResult = serde_json::from_value(value)
         .expect("a /authentication/me response without `isAnonymous` must deserialize");
     assert!(
-        !user.is_anonymous,
+        !user.is_anonymous.unwrap_or(false),
         "absent isAnonymous must default to false"
     );
 }
