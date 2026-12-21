@@ -1194,6 +1194,9 @@ impl JobWorker {
             self.config.max_poll_backoff_ms,
         );
         let mut last_backoff_step: u64 = 0;
+        // The kernel's `Poll_Ms` subtype tops out at `POLL_MS_LAST`; a longer configured
+        // interval is still honoured here, so every wait is floored by the requested one.
+        let interval_floor_ms = self.config.poll_interval_ms;
 
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -1259,6 +1262,11 @@ impl JobWorker {
                             .max_consecutive_poll_failures
                             .is_some_and(|max| consecutive_failures >= max);
                     if give_up {
+                        // A rejection still opens the client-scoped auth window, so the
+                        // other workers of this client hold even though this one stops.
+                        if classify_poll_error(&e) == contract::ActivateErrorClass::Auth {
+                            self.client.auth_backoff_step(contract::AuthEvent::Rejected);
+                        }
                         // A poll failure must not abort jobs we already dispatched. Drain
                         // the in-flight handlers (letting them finish and report their
                         // actions) before propagating, exactly as the stop path does —
@@ -1282,7 +1290,9 @@ impl JobWorker {
                     let (delay, warn) = if auth {
                         let a = self.client.auth_backoff_step(contract::AuthEvent::Rejected);
                         (
-                            Duration::from_millis(a.wait_ms.max(out.min_ms).max(1)),
+                            Duration::from_millis(
+                                a.wait_ms.max(out.min_ms).max(interval_floor_ms).max(1),
+                            ),
                             a.log_rejected || consecutive_failures == 1,
                         )
                     } else {
@@ -1294,7 +1304,11 @@ impl JobWorker {
                         let warn = step > last_backoff_step;
                         last_backoff_step = step;
                         (
-                            draw_delay(out.min_ms, out.max_ms, self.client.random().as_ref()),
+                            draw_delay(
+                                out.min_ms.max(interval_floor_ms),
+                                out.max_ms.max(interval_floor_ms),
+                                self.client.random().as_ref(),
+                            ),
                             warn,
                         )
                     };
@@ -1329,7 +1343,9 @@ impl JobWorker {
                 // `activate.empty-pacing`: the poll machine's empty wait (the interval).
                 self.client
                     .clock()
-                    .sleep(Duration::from_millis(pacing.wait_min_ms))
+                    .sleep(Duration::from_millis(
+                        pacing.wait_min_ms.max(interval_floor_ms),
+                    ))
                     .await;
                 continue;
             }

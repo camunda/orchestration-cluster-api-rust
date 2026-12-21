@@ -182,13 +182,18 @@ impl AuthBackoffGate {
         (ms % (u128::from(super::contract::GATE_MS_LAST) + 1)) as u64
     }
 
+    /// The clock is read while the state mutex is held, so timestamps reach the machine
+    /// in transition order (a stale earlier reading would look like a clock wrap).
     fn step(
         &self,
         event: super::contract::AuthEvent,
-        now: tokio::time::Instant,
+        clock: &dyn Clock,
     ) -> super::contract::AuthOutput {
-        let now_ms = self.now_ms(now);
-        let out = self.state.lock().unwrap().step(event, now_ms);
+        let out = {
+            let mut st = self.state.lock().unwrap();
+            let now_ms = self.now_ms(clock.now());
+            st.step(event, now_ms)
+        };
         if out.log_recovered {
             tracing::info!("credentials accepted again; activation resumed");
         }
@@ -197,10 +202,10 @@ impl AuthBackoffGate {
 
     /// `Request_Ok`. Stepping a machine that is not rejected changes nothing, so only a
     /// rejected one is stepped.
-    fn request_ok(&self, now: tokio::time::Instant) {
-        let now_ms = self.now_ms(now);
+    fn request_ok(&self, clock: &dyn Clock) {
         let mut st = self.state.lock().unwrap();
         if st.is_rejected() {
+            let now_ms = self.now_ms(clock.now());
             let out = st.step(super::contract::AuthEvent::RequestOk, now_ms);
             drop(st);
             if out.log_recovered {
@@ -337,13 +342,13 @@ impl CamundaClient {
         &self,
         event: super::contract::AuthEvent,
     ) -> super::contract::AuthOutput {
-        self.auth_backoff.step(event, self.clock.now())
+        self.auth_backoff.step(event, self.clock.as_ref())
     }
 
     /// `Request_Ok` on the auth backoff: any successful request clears a credentials
     /// rejection for every worker of this client.
     fn record_request_ok(&self) {
-        self.auth_backoff.request_ok(self.clock.now());
+        self.auth_backoff.request_ok(self.clock.as_ref());
     }
 
     pub(crate) fn command_ledger(&self) -> &super::command_ledger::CommandLedger {
@@ -885,7 +890,9 @@ impl CamundaClient {
         let params = process_instance_api::GetProcessInstanceParams {
             process_instance_key: process_instance_key.to_string(),
         };
-        Ok(process_instance_api::get_process_instance(&cfg, params).await?)
+        let out = process_instance_api::get_process_instance(&cfg, params).await?;
+        self.record_request_ok();
+        Ok(out)
     }
 
     /// Cancel a running process instance by key.
@@ -1355,6 +1362,9 @@ impl CamundaClient {
                 let (result, redirected) =
                     observe_redirects(job_api::complete_job(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1417,6 +1427,9 @@ impl CamundaClient {
                 };
                 let (result, redirected) = observe_redirects(job_api::fail_job(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1482,6 +1495,9 @@ impl CamundaClient {
                 let (result, redirected) =
                     observe_redirects(job_api::throw_job_error(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1500,7 +1516,9 @@ impl CamundaClient {
     /// miss its probe's deadline and be rejected with a 404.
     pub async fn answer_probe(&self, params: probe_api::AnswerProbeParams) -> Result<()> {
         let cfg = self.configuration().await?;
-        Ok(probe_api::answer_probe(&cfg, params).await?)
+        probe_api::answer_probe(&cfg, params).await?;
+        self.record_request_ok();
+        Ok(())
     }
 
     // --- Job workers --------------------------------------------------------
