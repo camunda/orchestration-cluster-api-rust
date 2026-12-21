@@ -1,105 +1,132 @@
-"""Hook 08 — tolerate server version skew on optional-by-deployment fields.
+"""Hook 08 — tolerate server version skew on version-added fields.
 
 The upstream `main` spec (which this crate is generated from) runs ahead of released
-Camunda servers. Some fields it marks *required* are not yet emitted by released or
-alpha servers, so strict serde deserialization fails with `missing field <x>` and the
-job-worker activate-jobs call errors out.
+Camunda servers. A field the spec marks *required* may be missing from the responses of
+a server released before the field existed, so strict serde deserialization fails with
+`missing field <x>` and the whole call errors out (e.g. `processName` on the
+create-process-instance response of an 8.10.x server).
 
-`ActivatedJobResult.priority` is the concrete case: added on `main` (the API returns 0
-for jobs created before 8.10), but absent from 8.9.x and 8.10.0-alpha* responses. Make
-it `#[serde(default)]` so the SDK deserializes activated jobs from any server version;
-the zero default matches the documented pre-8.10 semantics.
+The spec records when each property appeared: a schema may carry
+`x-properties-added-in-version: [{propertyName, addedInVersion | addedInVersionOverride}]`.
+This hook reads that extension from the bundled spec and makes **every** listed property
+of every response schema (any schema reachable from an operation's responses) optional on
+the wire, with no hand-maintained list:
+
+- a field already typed `Option<T>`, or already `#[serde(default)]`, is left alone;
+- any other field gets `#[serde(default)]`, so a server that omits it yields the type's
+  default (empty string / collection, zero, `false`, the default enum variant, ...). The
+  Rust type stays as generated, so the public API is unchanged.
+
+Properties inherited through `allOf` apply to every schema that inherits them, because
+the generator flattens `allOf` parents into each child struct. A newly defaulted field
+also gets a doc note (Rustdoc and the Markdown model docs) saying the default can stand
+for "the server omitted it".
+
+Request-only schemas are left alone: the SDK builds those itself, and a required field
+there is what tells the variants of an untagged request union apart (defaulting it would
+let `{"processDefinitionId": ...}` decode as the by-version-tag variant).
+
+The hook fails the run if a listed property cannot be found in its generated model, so
+an upstream rename or a generator shape change cannot silently drop the tolerance.
 """
 
 from __future__ import annotations
 
 import re
 
-from .common import Context
+from .common import Context, ref_name, snake_case
 
 NUMBER = 8
 NAME = "version-skew-tolerance"
 
-# (file under src/models, serde `rename` wire name of the field)
-#
-# All entries below sit on the job-activation hot path (`ActivatedJobResult`).
-# Upstream `main` marks them required, but released and alpha servers do not all
-# emit them yet, so without `#[serde(default)]` a single missing field makes the
-# whole activate-jobs response fail to deserialize and silently stalls workers.
-# Adding `default` only affects the absent-key case (absent -> None/zero); fields
-# carrying `deserialize_with = "Option::deserialize"` keep that attribute.
-#
-# Entries key on the wire name alone. Matching the whole attribute line, or the
-# Rust field declaration, couples this hook to the field's Rust type — which the
-# domain-type hooks rewrite — and to the exact serde argument order.
-_DEFAULTABLE = [
-    ("activated_job_result.rs", "priority"),
-    ("activated_job_result.rs", "physicalTenantId"),
-    ("activated_job_result.rs", "businessId"),
-    ("activated_job_result.rs", "jobLeaseToken"),
-    # Added in 8.10.10; earlier servers omit it and never answer an anonymous caller.
-    ("camunda_user_result.rs", "isAnonymous"),
-    # Required on upstream main, but 8.10.x servers (e.g. 8.10.6) omit it from the
-    # create-process-instance response. The empty-string default matches the documented
-    # value for a process without a BPMN name, and keeps the field a plain `String`.
-    ("create_process_instance_result.rs", "processName"),
-    # Version-added on the same response (`tags` 8.8, `businessId` 8.9): servers
-    # before those versions omit them. Absent -> empty tags / None.
-    ("create_process_instance_result.rs", "tags"),
-    ("create_process_instance_result.rs", "businessId"),
-]
-
-# Doc sentences appended to a defaulted field's doc comment, so callers know the
-# default can stand for "the server omitted it" rather than only the spec meaning.
-_DOC_NOTES = {
-    ("create_process_instance_result.rs", "processName"): (
-        "Also empty when an older server (e.g. 8.10.x) omits the field, even if the "
-        "BPMN defines a name, so an empty value does not prove the process is unnamed."
-    ),
-}
+EXTENSION = "x-properties-added-in-version"
 
 
-def _add_doc_note(text: str, attr_start: int, note: str, where: str) -> str:
-    line_start = text.rfind("\n", 0, attr_start) + 1
-    doc_end = line_start - 1  # newline ending the line before the attribute
-    doc_start = text.rfind("\n", 0, doc_end) + 1
-    doc_line = text[doc_start:doc_end]
-    if not doc_line.lstrip().startswith("///"):
-        raise RuntimeError(f"{NAME}: no doc comment above {where}; cannot add version-skew note")
-    if note in doc_line:
-        return text
-    return text[:doc_start] + doc_line.rstrip() + " " + note + text[doc_end:]
+def _own_added(schema: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in schema.get(EXTENSION) or []:
+        if not isinstance(entry, dict) or not entry.get("propertyName"):
+            raise RuntimeError(f"{NAME}: malformed {EXTENSION} entry {entry!r}")
+        version = entry.get("addedInVersion") or entry.get("addedInVersionOverride") or ""
+        out[entry["propertyName"]] = str(version)
+    return out
 
 
-# Markdown model docs (client/docs/<Model>.md) carrying the same caveat, so the
-# reference linked from client/README.md matches the Rustdoc:
-# (rs file, wire name) -> (doc file, rust field name in the property table).
-_MD_DOCS = {
-    ("create_process_instance_result.rs", "processName"): (
-        "CreateProcessInstanceResult.md",
-        "process_name",
-    ),
-}
+def version_added_properties(schemas: dict) -> dict[str, dict[str, str]]:
+    """Schema name -> {wire property name: added-in version}, including properties
+    inherited through `allOf` parents."""
+
+    def effective(name: str, seen: frozenset) -> dict[str, str]:
+        schema = schemas.get(name)
+        if not isinstance(schema, dict) or name in seen:
+            return {}
+        out: dict[str, str] = {}
+        for sub in schema.get("allOf") or []:
+            if isinstance(sub, dict) and sub.get("$ref"):
+                out.update(effective(ref_name(sub["$ref"]), seen | {name}))
+        out.update(_own_added(schema))
+        return out
+
+    result = {}
+    for name in schemas:
+        props = effective(name, frozenset())
+        if props:
+            result[name] = props
+    return result
 
 
-def _add_md_note(docs_dir, doc_file: str, field: str, note: str) -> None:
-    path = docs_dir / doc_file
-    if not path.exists():
-        raise RuntimeError(f"{NAME}: {doc_file} does not exist; cannot add version-skew note")
-    lines = path.read_text().split("\n")
-    row_re = re.compile(r"^\*\*" + re.escape(field) + r"\*\*\s*\|")
-    for i, ln in enumerate(lines):
-        if row_re.match(ln):
-            if note in ln:
-                return
-            cells = ln.split(" | ")
-            if len(cells) < 4:
-                raise RuntimeError(f"{NAME}: unexpected row shape for {field!r} in {doc_file}")
-            cells[2] = cells[2].rstrip() + " " + note
-            lines[i] = " | ".join(cells)
-            path.write_text("\n".join(lines))
-            return
-    raise RuntimeError(f"{NAME}: no {field!r} row in {doc_file}; cannot add version-skew note")
+def response_schemas(spec: dict) -> set[str]:
+    """Every component schema reachable from an operation's (or a shared) response."""
+    schemas = spec.get("components", {}).get("schemas", {})
+    seen: set[str] = set()
+    stack: list = []
+    for path_item in (spec.get("paths") or {}).values():
+        if isinstance(path_item, dict):
+            for op in path_item.values():
+                if isinstance(op, dict):
+                    stack.append(op.get("responses") or {})
+    stack.append(spec.get("components", {}).get("responses") or {})
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+                name = ref_name(ref)
+                if name not in seen:
+                    seen.add(name)
+                    stack.append(schemas.get(name))
+            stack.extend(v for k, v in node.items() if k != "$ref")
+        elif isinstance(node, list):
+            stack.extend(node)
+    return seen
+
+
+def response_version_added_properties(spec: dict) -> dict[str, dict[str, str]]:
+    """`version_added_properties` restricted to response schemas."""
+    schemas = spec.get("components", {}).get("schemas", {})
+    responses = response_schemas(spec)
+    return {n: p for n, p in version_added_properties(schemas).items() if n in responses}
+
+
+def discriminator_names(schemas: dict) -> set[str]:
+    names = set()
+    for schema in schemas.values():
+        if isinstance(schema, dict):
+            disc = schema.get("discriminator")
+            if isinstance(disc, dict) and disc.get("propertyName"):
+                names.add(disc["propertyName"])
+    return names
+
+
+def serde_field(wire_name: str) -> re.Pattern:
+    """A serde attribute renaming `wire_name` (single-line, or wrapped by rustfmt) and
+    the field declaration that follows it. `ty` is the rest of the declaration line,
+    which is enough to tell an `Option<...>` (rustfmt may wrap a long type)."""
+    return re.compile(
+        r"#\[serde\((?P<args>[^)\]]*\brename = \"%s\"[^)\]]*)\)\]"
+        r"\s*pub (?P<field>r#\w+|\w+):\s*(?P<ty>[^\n]*)"
+        % re.escape(wire_name)
+    )
 
 
 def _serde_attr(wire_name: str) -> re.Pattern:
@@ -108,38 +135,91 @@ def _serde_attr(wire_name: str) -> re.Pattern:
     )
 
 
+def is_optional(args: str, ty: str) -> bool:
+    """An absent key deserializes: a `#[serde(default)]` field, or a plain `Option<T>`.
+
+    An `Option<T>` with `deserialize_with = "Option::deserialize"` (the generator's
+    required-but-nullable shape) still fails on an absent key, so it is not optional.
+    """
+    if re.search(r"\bdefault\b", args):
+        return True
+    return ty.strip().startswith("Option<") and "deserialize_with" not in args
+
+
+def doc_note(version: str) -> str:
+    since = f"before {version}" if version else "that predate it"
+    return (
+        f"Servers {since} may omit this field; it then deserializes to its default, "
+        "so the default value does not prove what the server holds."
+    )
+
+
+def _add_doc_note(text: str, attr_start: int, note: str) -> str:
+    line_start = text.rfind("\n", 0, attr_start) + 1
+    indent = text[line_start:attr_start]
+    if line_start > 0:
+        doc_end = line_start - 1  # newline ending the line before the attribute
+        doc_start = text.rfind("\n", 0, doc_end) + 1
+        doc_line = text[doc_start:doc_end]
+        if doc_line.lstrip().startswith("///"):
+            if note in doc_line:
+                return text
+            return text[:doc_start] + doc_line.rstrip() + " " + note + text[doc_end:]
+    return text[:line_start] + f"{indent}/// {note}\n" + text[line_start:]
+
+
+def _add_md_note(path, field: str, note: str) -> None:
+    if not path.exists():
+        return  # the generator emitted no Markdown doc for this model
+    lines = path.read_text().split("\n")
+    row_re = re.compile(r"^\*\*" + re.escape(field) + r"\*\*\s*\|")
+    for i, ln in enumerate(lines):
+        if row_re.match(ln):
+            if note in ln:
+                return
+            cells = ln.split(" | ")
+            if len(cells) < 4:
+                raise RuntimeError(f"{NAME}: unexpected row shape for {field!r} in {path.name}")
+            cells[2] = cells[2].rstrip() + " " + note
+            lines[i] = " | ".join(cells)
+            path.write_text("\n".join(lines))
+            return
+    raise RuntimeError(f"{NAME}: no {field!r} row in {path.name}; cannot add version-skew note")
+
+
 def run(ctx: Context) -> None:
-    for filename, wire_name in _DEFAULTABLE:
+    discriminators = discriminator_names(ctx.schemas)
+    docs_dir = ctx.client_dir / "docs"
+    changed = 0
+    for schema_name, props in sorted(response_version_added_properties(ctx.spec).items()):
+        filename = f"{snake_case(schema_name)}.rs"
         path = ctx.models_dir / filename
         if not path.exists():
             raise RuntimeError(
-                f"{NAME}: {filename} does not exist, so the version-skew default for "
-                f"{wire_name!r} was not applied. The model was renamed or removed "
-                f"upstream — update _DEFAULTABLE in {__name__}."
+                f"{NAME}: {schema_name} lists {EXTENSION} but {filename} does not exist, "
+                f"so its version-added fields were not made optional."
             )
-        text = path.read_text()
-        match = _serde_attr(wire_name).search(text)
-        if match is None:
-            raise RuntimeError(
-                f"{NAME}: no serde field renamed {wire_name!r} in {filename}, so it "
-                f"would deserialize without #[serde(default)] and a server omitting "
-                f"the field would fail the whole response. Either the bundled spec "
-                f"predates the field (run `make bundle`), or upstream renamed it and "
-                f"_DEFAULTABLE in {__name__} needs updating."
-            )
-        args = match.group("args")
-        note = _DOC_NOTES.get((filename, wire_name))
-        md = _MD_DOCS.get((filename, wire_name))
-        if note and md:
-            _add_md_note(ctx.client_dir / "docs", md[0], md[1], note)
-        if re.search(r"\bdefault\b", args):
-            if note:
-                new = _add_doc_note(text, match.start(), note, f"{filename} {wire_name!r}")
-                if new != text:
-                    path.write_text(new)
-            continue
-        text = text[: match.start()] + f"#[serde(default, {args})]" + text[match.end() :]
-        if note:
-            text = _add_doc_note(text, match.start(), note, f"{filename} {wire_name!r}")
-        path.write_text(text)
-        ctx.log(NAME, f"made {filename} {wire_name!r} serde(default)")
+        text = original = path.read_text()
+        for wire_name, version in sorted(props.items()):
+            match = serde_field(wire_name).search(text)
+            if match is None:
+                if wire_name in discriminators and _serde_attr(wire_name).search(text) is None:
+                    continue  # the tag of a tagged union, not a struct field
+                raise RuntimeError(
+                    f"{NAME}: no serde field renamed {wire_name!r} in {filename}, so the "
+                    f"version-added property of {schema_name} was not made optional and a "
+                    f"server omitting it would fail the whole response."
+                )
+            args, ty = match.group("args"), match.group("ty")
+            if is_optional(args, ty):
+                continue
+            note = doc_note(version)
+            attr_end = match.end("args") + 2  # past `)]`
+            text = text[: match.start()] + f"#[serde(default, {args})]" + text[attr_end:]
+            text = _add_doc_note(text, match.start(), note)
+            field = match.group("field")
+            _add_md_note(docs_dir / f"{schema_name}.md", field, note)
+            changed += 1
+        if text != original:
+            path.write_text(text)
+    ctx.log(NAME, f"made {changed} version-added field(s) serde(default)")
