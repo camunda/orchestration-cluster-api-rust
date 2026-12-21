@@ -39,6 +39,10 @@ _DEFAULTABLE = [
     ("activated_job_result.rs", "jobLeaseToken"),
     # Added in 8.10.10; earlier servers omit it and never answer an anonymous caller.
     ("camunda_user_result.rs", "isAnonymous"),
+    # Required on upstream main, but 8.10.x servers (e.g. 8.10.6) omit it from the
+    # create-process-instance response. The empty-string default matches the documented
+    # value for a process without a BPMN name, and keeps the field a plain `String`.
+    ("create_process_instance_result.rs", "processName"),
 ]
 
 
