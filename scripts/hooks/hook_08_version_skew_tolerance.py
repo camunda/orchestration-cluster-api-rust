@@ -71,6 +71,37 @@ def _add_doc_note(text: str, attr_start: int, note: str, where: str) -> str:
     return text[:doc_start] + doc_line.rstrip() + " " + note + text[doc_end:]
 
 
+# Markdown model docs (client/docs/<Model>.md) carrying the same caveat, so the
+# reference linked from client/README.md matches the Rustdoc:
+# (rs file, wire name) -> (doc file, rust field name in the property table).
+_MD_DOCS = {
+    ("create_process_instance_result.rs", "processName"): (
+        "CreateProcessInstanceResult.md",
+        "process_name",
+    ),
+}
+
+
+def _add_md_note(docs_dir, doc_file: str, field: str, note: str) -> None:
+    path = docs_dir / doc_file
+    if not path.exists():
+        raise RuntimeError(f"{NAME}: {doc_file} does not exist; cannot add version-skew note")
+    lines = path.read_text().split("\n")
+    row_re = re.compile(r"^\*\*" + re.escape(field) + r"\*\*\s*\|")
+    for i, ln in enumerate(lines):
+        if row_re.match(ln):
+            if note in ln:
+                return
+            cells = ln.split(" | ")
+            if len(cells) < 4:
+                raise RuntimeError(f"{NAME}: unexpected row shape for {field!r} in {doc_file}")
+            cells[2] = cells[2].rstrip() + " " + note
+            lines[i] = " | ".join(cells)
+            path.write_text("\n".join(lines))
+            return
+    raise RuntimeError(f"{NAME}: no {field!r} row in {doc_file}; cannot add version-skew note")
+
+
 def _serde_attr(wire_name: str) -> re.Pattern:
     return re.compile(
         r"#\[serde\((?P<args>[^)\]]*\brename = \"%s\"[^)\]]*)\)\]" % re.escape(wire_name)
@@ -98,6 +129,9 @@ def run(ctx: Context) -> None:
             )
         args = match.group("args")
         note = _DOC_NOTES.get((filename, wire_name))
+        md = _MD_DOCS.get((filename, wire_name))
+        if note and md:
+            _add_md_note(ctx.client_dir / "docs", md[0], md[1], note)
         if re.search(r"\bdefault\b", args):
             if note:
                 new = _add_doc_note(text, match.start(), note, f"{filename} {wire_name!r}")
