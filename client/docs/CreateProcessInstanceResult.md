@@ -12,7 +12,7 @@ Name | Type | Description | Notes
 **process_instance_key** | **models::ProcessInstanceKey** | The unique identifier of the created process instance; to be used wherever a request needs a process instance key (e.g. CancelProcessInstanceRequest).  | 
 **tags** | **HashSet<String>** | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | 
 **business_id** | Option<**String**> | Business id as provided on creation. | 
-**process_name** | **String** | The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.  | 
+**process_name** | **String** | The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN. Also empty when an older server (e.g. 8.10.x) omits the field, even if the BPMN defines a name, so an empty value does not prove the process is unnamed. | 
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 
