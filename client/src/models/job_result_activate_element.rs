@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobResultActivateElement {
     /// The element ID to activate.
-    #[serde(rename = "elementId", skip_serializing_if = "Option::is_none")]
-    pub element_id: Option<models::ElementId>,
+    #[serde(rename = "elementId")]
+    pub element_id: models::ElementId,
     /// Variables for the element.
     #[serde(
         rename = "variables",
@@ -29,9 +29,9 @@ pub struct JobResultActivateElement {
 
 impl JobResultActivateElement {
     /// Instruction to activate a single BPMN element within an ad‑hoc sub‑process, optionally providing variables scoped to that element.
-    pub fn new() -> JobResultActivateElement {
+    pub fn new(element_id: models::ElementId) -> JobResultActivateElement {
         JobResultActivateElement {
-            element_id: None,
+            element_id,
             variables: None,
         }
     }

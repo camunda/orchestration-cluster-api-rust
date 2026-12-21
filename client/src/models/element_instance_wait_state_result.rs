@@ -41,6 +41,9 @@ pub struct ElementInstanceWaitStateResult {
     /// Wait-state-specific details, resolved by waitStateType.
     #[serde(rename = "details")]
     pub details: Box<models::WaitStateDetails>,
+    /// The date when the element instance entered this wait state. Can be null for wait states that were created before this property was introduced.
+    #[serde(rename = "startDate", deserialize_with = "Option::deserialize")]
+    pub start_date: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl ElementInstanceWaitStateResult {
@@ -54,6 +57,7 @@ impl ElementInstanceWaitStateResult {
         tenant_id: models::TenantId,
         bpmn_process_id: String,
         details: models::WaitStateDetails,
+        start_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     ) -> ElementInstanceWaitStateResult {
         ElementInstanceWaitStateResult {
             root_process_instance_key: if let Some(x) = root_process_instance_key {
@@ -68,6 +72,7 @@ impl ElementInstanceWaitStateResult {
             tenant_id,
             bpmn_process_id,
             details: Box::new(details),
+            start_date,
         }
     }
 }

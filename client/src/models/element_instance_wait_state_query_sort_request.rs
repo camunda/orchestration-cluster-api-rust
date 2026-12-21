@@ -36,6 +36,8 @@ pub enum Field {
     RootProcessInstanceKey,
     #[serde(rename = "elementId")]
     ElementId,
+    #[serde(rename = "startDate")]
+    StartDate,
 }
 
 impl Default for Field {
