@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use camunda_orchestration_api_client::models;
 
-use super::client::CamundaClient;
+use super::client::{Activation as Admission, CamundaClient};
 use super::clock::Clock;
 use super::command_ledger::{Activation, TerminalCommand};
 use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
@@ -1219,15 +1219,6 @@ impl JobWorker {
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
-            // `activate.auth-backoff`: while the client's credentials are held as rejected,
-            // at most one activation probe per window goes out across all of its workers.
-            let probe = self.client.auth_backoff_step(contract::AuthEvent::Probe);
-            if !probe.probe_allowed {
-                Self::reap_finished(&mut tasks);
-                self.sleep_unless_stopped(Duration::from_millis(probe.wait_ms.max(1)))
-                    .await;
-                continue;
-            }
             // The kernel sizes the batch: `min(capacity - inFlight, MAX_ACTIVATE_BATCH)`.
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
@@ -1235,8 +1226,27 @@ impl JobWorker {
             // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
             // honours the shared backpressure gate like every other request.
+            // `activate.auth-backoff`: while the client's credentials are held as rejected,
+            // at most one activation probe per window goes out across all of its workers.
+            // The probe is taken inside `poll`, after the backpressure permit wait, so a
+            // queued activation never dispatches on stale admission. Arm the recovery
+            // notification first so a rejection cleared mid-attempt is never missed.
+            let recovered = self.client.auth_recovered();
+            tokio::pin!(recovered);
+            recovered.as_mut().enable();
             let jobs = match self.poll(want, consecutive_failures > 0).await {
-                Ok(jobs) => {
+                Ok(Admission::AuthHeld { wait_ms }) => {
+                    drop(permits);
+                    Self::reap_finished(&mut tasks);
+                    self.sleep_auth_wait(
+                        Duration::from_millis(wait_ms.max(1)),
+                        Duration::ZERO,
+                        recovered,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(Admission::Ran(jobs)) => {
                     // `activate.backoff-reset`: any successful activation, with or
                     // without jobs, resets the transient streak.
                     pacing.step(contract::PollEvent::ActivateOk {
@@ -1287,7 +1297,9 @@ impl JobWorker {
                     // An auth rejection waits for the client-scoped window (never under the
                     // poll machine's floor); a transient error waits a draw from the poll
                     // machine's jittered range and leaves the auth window as it is.
+                    let mut auth_floor = Duration::ZERO;
                     let (delay, warn) = if auth {
+                        auth_floor = Duration::from_millis(out.min_ms.max(interval_floor_ms));
                         let a = self.client.auth_backoff_step(contract::AuthEvent::Rejected);
                         (
                             Duration::from_millis(
@@ -1330,7 +1342,11 @@ impl JobWorker {
                         );
                     }
                     Self::reap_finished(&mut tasks);
-                    self.sleep_unless_stopped(delay).await;
+                    if auth {
+                        self.sleep_auth_wait(delay, auth_floor, recovered).await;
+                    } else {
+                        self.sleep_unless_stopped(delay).await;
+                    }
                     continue;
                 }
             };
@@ -1383,6 +1399,24 @@ impl JobWorker {
 
     /// Sleep for `delay` through the client's clock, in slices of at most one second, so a
     /// long poll-failure back-off does not hold up `stop()` / `shutdown()`.
+    /// Sleep out a client-scoped auth window, but resume early when the rejection clears
+    /// (another request succeeded). `floor` is the independent poll-interval / back-off
+    /// floor still honoured after an early wake.
+    async fn sleep_auth_wait(
+        &self,
+        delay: Duration,
+        floor: Duration,
+        recovered: Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
+        tokio::select! {
+            _ = self.sleep_unless_stopped(delay) => {}
+            _ = async {
+                recovered.await;
+                self.sleep_unless_stopped(floor.min(delay)).await;
+            } => {}
+        }
+    }
+
     async fn sleep_unless_stopped(&self, delay: Duration) {
         const SLICE: Duration = Duration::from_secs(1);
         let mut remaining = delay;
@@ -1418,14 +1452,19 @@ impl JobWorker {
         &self,
         max_jobs_to_activate: i32,
         after_error_backoff: bool,
-    ) -> Result<Vec<models::ActivatedJobResult>> {
+    ) -> Result<Admission<Vec<models::ActivatedJobResult>>> {
         let request = self.build_activation_request(max_jobs_to_activate);
-        let result = self
+        match self
             .client
             .activate_jobs_once(request, after_error_backoff)
-            .await?;
-        enforce_lease_presence(self.config.with_lease, &result.jobs)?;
-        Ok(result.jobs)
+            .await?
+        {
+            Admission::Ran(result) => {
+                enforce_lease_presence(self.config.with_lease, &result.jobs)?;
+                Ok(Admission::Ran(result.jobs))
+            }
+            Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
+        }
     }
 
     /// Build the activate-jobs request from the worker config. Split out so the request
