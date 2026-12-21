@@ -39,6 +39,10 @@ _DEFAULTABLE = [
     ("activated_job_result.rs", "jobLeaseToken"),
     # Added in 8.10.10; earlier servers omit it and never answer an anonymous caller.
     ("camunda_user_result.rs", "isAnonymous"),
+    # Required from 8.11 (`addedInVersion: 8.11`); earlier servers omit it. Scoped to
+    # these two models: `UserTaskResult` has required `processName` since 8.8.
+    ("create_process_instance_result.rs", "processName"),
+    ("deployment_process_result.rs", "processName"),
 ]
 
 
