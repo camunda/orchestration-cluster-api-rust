@@ -13,50 +13,55 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IncidentResult {
-    /// The process definition ID associated to this incident.
-    #[serde(rename = "processDefinitionId")]
+    /// The process definition ID associated to this incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionId")]
     pub process_definition_id: models::ProcessDefinitionId,
-    /// The type of the incident error.
-    #[serde(rename = "errorType")]
+    /// The type of the incident error. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "errorType")]
     pub error_type: models::IncidentErrorTypeEnum,
-    /// Error message which describes the error in more detail.
-    #[serde(rename = "errorMessage")]
+    /// Error message which describes the error in more detail. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "errorMessage")]
     pub error_message: String,
-    /// The element ID associated to this incident.
-    #[serde(rename = "elementId")]
+    /// The element ID associated to this incident. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "elementId")]
     pub element_id: models::ElementId,
-    /// The creation time of the incident.
-    #[serde(rename = "creationTime")]
+    /// The creation time of the incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "creationTime")]
     pub creation_time: chrono::DateTime<chrono::FixedOffset>,
-    /// The incident state.
-    #[serde(rename = "state")]
+    /// The incident state. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "state")]
     pub state: models::IncidentStateEnum,
-    /// The tenant ID of the incident.
-    #[serde(rename = "tenantId")]
+    /// The tenant ID of the incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The assigned key, which acts as a unique identifier for this incident.
-    #[serde(rename = "incidentKey")]
+    /// The assigned key, which acts as a unique identifier for this incident. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "incidentKey")]
     pub incident_key: Box<models::IncidentKey>,
-    /// The process definition key associated to this incident.
-    #[serde(rename = "processDefinitionKey")]
+    /// The process definition key associated to this incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionKey")]
     pub process_definition_key: Box<models::ProcessDefinitionKey>,
-    /// The process instance key associated to this incident.
-    #[serde(rename = "processInstanceKey")]
+    /// The process instance key associated to this incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The element instance key associated to this incident.
-    #[serde(rename = "elementInstanceKey")]
+    /// The element instance key associated to this incident. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "elementInstanceKey")]
     pub element_instance_key: Box<models::ElementInstanceKey>,
-    /// The job key, if exists, associated with this incident.
-    #[serde(rename = "jobKey", deserialize_with = "Option::deserialize")]
+    /// The job key, if exists, associated with this incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "jobKey", deserialize_with = "Option::deserialize")]
     pub job_key: Option<Box<models::JobKey>>,
-    /// The storage ordinal this incident's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
+    /// The storage ordinal this incident's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "storageOrdinal",
+        deserialize_with = "Option::deserialize"
+    )]
     pub storage_ordinal: Option<i32>,
 }
 

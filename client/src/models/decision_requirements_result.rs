@@ -13,23 +13,23 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRequirementsResult {
-    /// The DMN ID of the decision requirements.
-    #[serde(rename = "decisionRequirementsId")]
+    /// The DMN ID of the decision requirements. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsId")]
     pub decision_requirements_id: String,
-    /// The assigned key, which acts as a unique identifier for this decision requirements.
-    #[serde(rename = "decisionRequirementsKey")]
+    /// The assigned key, which acts as a unique identifier for this decision requirements. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsKey")]
     pub decision_requirements_key: Box<models::DecisionRequirementsKey>,
-    /// The DMN name of the decision requirements.
-    #[serde(rename = "decisionRequirementsName")]
+    /// The DMN name of the decision requirements. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsName")]
     pub decision_requirements_name: String,
-    /// The name of the resource from which this decision requirements was parsed.
-    #[serde(rename = "resourceName")]
+    /// The name of the resource from which this decision requirements was parsed. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceName")]
     pub resource_name: String,
-    /// The tenant ID of the decision requirements.
-    #[serde(rename = "tenantId")]
+    /// The tenant ID of the decision requirements. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The assigned version of the decision requirements.
-    #[serde(rename = "version")]
+    /// The assigned version of the decision requirements. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "version")]
     pub version: i32,
 }
 

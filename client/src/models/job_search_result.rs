@@ -65,17 +65,26 @@ pub struct JobSearchResult {
     /// The process instance key associated with the job.
     #[serde(rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
-    /// The storage ordinal this job's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
+    /// The storage ordinal this job's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "storageOrdinal",
+        deserialize_with = "Option::deserialize"
+    )]
     pub storage_ordinal: Option<i32>,
     /// The amount of retries left to this job.
     #[serde(rename = "retries")]
@@ -91,14 +100,22 @@ pub struct JobSearchResult {
     /// The name of the worker of this job.
     #[serde(rename = "worker")]
     pub worker: String,
-    /// When the job was created. Field is present for jobs created after 8.9.
-    #[serde(rename = "creationTime", deserialize_with = "Option::deserialize")]
+    /// When the job was created. Field is present for jobs created after 8.9. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "creationTime",
+        deserialize_with = "Option::deserialize"
+    )]
     pub creation_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// When the job was last updated. Field is present for jobs created after 8.9.
-    #[serde(rename = "lastUpdateTime", deserialize_with = "Option::deserialize")]
+    /// When the job was last updated. Field is present for jobs created after 8.9. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "lastUpdateTime",
+        deserialize_with = "Option::deserialize"
+    )]
     pub last_update_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; they appear last when sorting by this field and are excluded when filtering by this field. The API returns 0 for such jobs.
-    #[serde(rename = "priority")]
+    /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; they appear last when sorting by this field and are excluded when filtering by this field. The API returns 0 for such jobs. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "priority")]
     pub priority: i32,
 }
 

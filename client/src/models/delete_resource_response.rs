@@ -13,11 +13,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeleteResourceResponse {
-    /// The system-assigned key for this resource, requested to be deleted.
-    #[serde(rename = "resourceKey")]
+    /// The system-assigned key for this resource, requested to be deleted. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceKey")]
     pub resource_key: Box<models::ResourceKey>,
-    /// The batch operation created for asynchronously deleting the historic data.  Populated when `deleteHistory` is `true` and either the resource is a decision requirements definition, or the resource is a process definition that is already fully deleted from the runtime state (its history is purged directly by a batch operation).  For a process definition that still exists in the runtime state, deletion first drains the definition and its history is removed asynchronously as part of that lifecycle, so no batch operation is returned and this field is `null`. It is also `null` for forms and generic resources.
-    #[serde(rename = "batchOperation", deserialize_with = "Option::deserialize")]
+    /// The batch operation created for asynchronously deleting the historic data.  Populated when `deleteHistory` is `true` and either the resource is a decision requirements definition, or the resource is a process definition that is already fully deleted from the runtime state (its history is purged directly by a batch operation).  For a process definition that still exists in the runtime state, deletion first drains the definition and its history is removed asynchronously as part of that lifecycle, so no batch operation is returned and this field is `null`. It is also `null` for forms and generic resources. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "batchOperation",
+        deserialize_with = "Option::deserialize"
+    )]
     pub batch_operation: Option<Box<models::BatchOperationCreatedResult>>,
 }
 

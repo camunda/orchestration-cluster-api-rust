@@ -13,19 +13,24 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentReference {
-    /// Document discriminator. Always set to \"camunda\".
-    #[serde(rename = "camunda.document.type")]
+    /// Document discriminator. Always set to \"camunda\". Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "camunda.document.type")]
     pub camunda_document_type: CamundaDocumentType,
-    /// The ID of the document store.
-    #[serde(rename = "storeId")]
+    /// The ID of the document store. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "storeId")]
     pub store_id: String,
-    /// The ID of the document.
-    #[serde(rename = "documentId")]
+    /// The ID of the document. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "documentId")]
     pub document_id: models::DocumentId,
-    /// The hash of the document.
-    #[serde(rename = "contentHash", deserialize_with = "Option::deserialize")]
+    /// The hash of the document. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "contentHash",
+        deserialize_with = "Option::deserialize"
+    )]
     pub content_hash: Option<String>,
-    #[serde(rename = "metadata")]
+    /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "metadata")]
     pub metadata: Box<models::DocumentMetadataResponse>,
 }
 

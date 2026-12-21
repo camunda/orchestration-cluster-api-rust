@@ -17,14 +17,22 @@ pub struct SearchQueryPageResponse {
     /// Total items matching the criteria.
     #[serde(rename = "totalItems")]
     pub total_items: i64,
-    /// Indicates whether the `totalItems` value has been capped due to system limits. When true, `totalItems` is a lower bound and the actual number of matching items is greater than the reported value.
-    #[serde(rename = "hasMoreTotalItems")]
+    /// Indicates whether the `totalItems` value has been capped due to system limits. When true, `totalItems` is a lower bound and the actual number of matching items is greater than the reported value. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "hasMoreTotalItems")]
     pub has_more_total_items: bool,
-    /// The cursor value for getting the previous page of results. Use this in the `before` field of an ensuing request.
-    #[serde(rename = "startCursor", deserialize_with = "Option::deserialize")]
+    /// The cursor value for getting the previous page of results. Use this in the `before` field of an ensuing request. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "startCursor",
+        deserialize_with = "Option::deserialize"
+    )]
     pub start_cursor: Option<models::StartCursor>,
-    /// The cursor value for getting the next page of results. Use this in the `after` field of an ensuing request.
-    #[serde(rename = "endCursor", deserialize_with = "Option::deserialize")]
+    /// The cursor value for getting the next page of results. Use this in the `after` field of an ensuing request. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "endCursor",
+        deserialize_with = "Option::deserialize"
+    )]
     pub end_cursor: Option<models::EndCursor>,
 }
 

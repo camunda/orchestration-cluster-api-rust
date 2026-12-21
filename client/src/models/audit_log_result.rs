@@ -136,14 +136,16 @@ pub struct AuditLogResult {
     /// Additional description of the entity affected by the operation. For example, for variable operations, this will contain the variable name.
     #[serde(rename = "entityDescription", deserialize_with = "Option::deserialize")]
     pub entity_description: Option<String>,
-    /// The type of the inbound channel that triggered the operation (e.g. MCP).
+    /// The type of the inbound channel that triggered the operation (e.g. MCP). Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "inboundChannelType",
         deserialize_with = "Option::deserialize"
     )]
     pub inbound_channel_type: Option<String>,
-    /// The tool name of the inbound channel (e.g. the MCP tool that triggered the operation).
+    /// The tool name of the inbound channel (e.g. the MCP tool that triggered the operation). Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "inboundChannelToolName",
         deserialize_with = "Option::deserialize"
     )]

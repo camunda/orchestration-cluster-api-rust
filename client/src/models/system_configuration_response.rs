@@ -16,13 +16,17 @@ use serde::{Deserialize, Serialize};
 pub struct SystemConfigurationResponse {
     #[serde(rename = "jobMetrics")]
     pub job_metrics: Box<models::JobMetricsConfigurationResponse>,
-    #[serde(rename = "components")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "components")]
     pub components: Box<models::ComponentsConfigurationResponse>,
-    #[serde(rename = "deployment")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "deployment")]
     pub deployment: Box<models::DeploymentConfigurationResponse>,
-    #[serde(rename = "authentication")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "authentication")]
     pub authentication: Box<models::AuthenticationConfigurationResponse>,
-    #[serde(rename = "cloud")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "cloud")]
     pub cloud: Box<models::CloudConfigurationResponse>,
 }
 

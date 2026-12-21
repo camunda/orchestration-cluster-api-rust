@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserResult {
-    /// The username of the user.
-    #[serde(rename = "username")]
+    /// The username of the user. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "username")]
     pub username: models::Username,
-    /// The name of the user.
-    #[serde(rename = "name", deserialize_with = "Option::deserialize")]
+    /// The name of the user. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "name", deserialize_with = "Option::deserialize")]
     pub name: Option<String>,
-    /// The email of the user.
-    #[serde(rename = "email", deserialize_with = "Option::deserialize")]
+    /// The email of the user. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "email", deserialize_with = "Option::deserialize")]
     pub email: Option<String>,
 }
 

@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageSubscriptionResult {
-    /// The business id inherited from the subscribing process instance when this message subscription was opened. It is `null` when the process instance has no business id, and for message start event subscriptions, which are not tied to a process instance.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    /// The business id inherited from the subscribing process instance when this message subscription was opened. It is `null` when the process instance has no business id, and for message start event subscriptions, which are not tied to a process instance. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
     /// The message subscription key associated with this message subscription.
     #[serde(rename = "messageSubscriptionKey")]
@@ -34,8 +38,9 @@ pub struct MessageSubscriptionResult {
         deserialize_with = "Option::deserialize"
     )]
     pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
@@ -60,28 +65,32 @@ pub struct MessageSubscriptionResult {
     /// The correlation key of the message subscription.
     #[serde(rename = "correlationKey", deserialize_with = "Option::deserialize")]
     pub correlation_key: Option<String>,
-    #[serde(rename = "messageSubscriptionType")]
+    /// Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "messageSubscriptionType")]
     pub message_subscription_type: models::MessageSubscriptionTypeEnum,
-    /// The subset of `zeebe:properties` extension properties whose keys start with the `io.camunda.tool:` prefix, extracted from the BPMN element associated with this subscription. Empty object when no matching properties are defined.
-    #[serde(rename = "toolProperties")]
+    /// The subset of `zeebe:properties` extension properties whose keys start with the `io.camunda.tool:` prefix, extracted from the BPMN element associated with this subscription. Empty object when no matching properties are defined. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "toolProperties")]
     pub tool_properties: std::collections::HashMap<String, String>,
-    /// The name of the process definition associated with this message subscription.
+    /// The name of the process definition associated with this message subscription. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processDefinitionName",
         deserialize_with = "Option::deserialize"
     )]
     pub process_definition_name: Option<String>,
-    /// The version of the process definition associated with this message subscription.
+    /// The version of the process definition associated with this message subscription. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processDefinitionVersion",
         deserialize_with = "Option::deserialize"
     )]
     pub process_definition_version: Option<i32>,
-    /// Tool name extracted from the `io.camunda.tool:name` zeebe:property. Null when the property is absent.
-    #[serde(rename = "toolName", deserialize_with = "Option::deserialize")]
+    /// Tool name extracted from the `io.camunda.tool:name` zeebe:property. Null when the property is absent. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "toolName", deserialize_with = "Option::deserialize")]
     pub tool_name: Option<String>,
-    /// Inbound connector type extracted from the `inbound.type` zeebe:property. Null when the property is absent.
+    /// Inbound connector type extracted from the `inbound.type` zeebe:property. Null when the property is absent. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "inboundConnectorType",
         deserialize_with = "Option::deserialize"
     )]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CamundaUserResult {
-    /// Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty.
+    /// Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "isAnonymous")]
     pub is_anonymous: bool,
     /// The username of the user. `null` when `isAnonymous` is `true`.

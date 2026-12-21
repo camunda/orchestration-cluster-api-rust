@@ -13,28 +13,34 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizationResult {
-    /// The ID of the owner of permissions.
-    #[serde(rename = "ownerId")]
+    /// The ID of the owner of permissions. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "ownerId")]
     pub owner_id: String,
-    #[serde(rename = "ownerType")]
+    /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "ownerType")]
     pub owner_type: models::OwnerTypeEnum,
-    /// The type of resource that the permissions relate to.
-    #[serde(rename = "resourceType")]
+    /// The type of resource that the permissions relate to. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceType")]
     pub resource_type: models::ResourceTypeEnum,
-    /// ID of the resource the permission relates to (mutually exclusive with `resourcePropertyName`).
-    #[serde(rename = "resourceId", deserialize_with = "Option::deserialize")]
-    pub resource_id: Option<String>,
-    /// The name of the resource property the permission relates to (mutually exclusive with `resourceId`).
+    /// ID of the resource the permission relates to (mutually exclusive with `resourcePropertyName`). Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
+        rename = "resourceId",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub resource_id: Option<String>,
+    /// The name of the resource property the permission relates to (mutually exclusive with `resourceId`). Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
         rename = "resourcePropertyName",
         deserialize_with = "Option::deserialize"
     )]
     pub resource_property_name: Option<String>,
-    /// Specifies the types of the permissions.
-    #[serde(rename = "permissionTypes")]
+    /// Specifies the types of the permissions. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "permissionTypes")]
     pub permission_types: Vec<models::PermissionTypeEnum>,
-    /// The key of the authorization.
-    #[serde(rename = "authorizationKey")]
+    /// The key of the authorization. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "authorizationKey")]
     pub authorization_key: Box<models::AuthorizationKey>,
 }
 

@@ -35,8 +35,8 @@ Name | Type | Description | Notes
 **related_entity_key** | Option<**String**> | The key of the related entity. The content depends on the operation type and entity type. For example, for authorization operations, this will contain the ID of the owner (e.g., user or group) the authorization belongs to.  | 
 **related_entity_type** | Option<[**models::AuditLogEntityTypeEnum**](AuditLogEntityTypeEnum.md)> | The type of the related entity. The content depends on the operation type and entity type. For example, for authorization operations, this will contain the type of the owner (e.g., USER or GROUP) the authorization belongs to.  | 
 **entity_description** | Option<**String**> | Additional description of the entity affected by the operation. For example, for variable operations, this will contain the variable name.  | 
-**inbound_channel_type** | Option<**String**> | The type of the inbound channel that triggered the operation (e.g. MCP). | 
-**inbound_channel_tool_name** | Option<**String**> | The tool name of the inbound channel (e.g. the MCP tool that triggered the operation). | 
+**inbound_channel_type** | Option<**String**> | The type of the inbound channel that triggered the operation (e.g. MCP). Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds. | 
+**inbound_channel_tool_name** | Option<**String**> | The tool name of the inbound channel (e.g. the MCP tool that triggered the operation). Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds. | 
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

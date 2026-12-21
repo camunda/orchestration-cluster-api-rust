@@ -13,32 +13,33 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariableSearchResult {
-    /// Name of this variable.
-    #[serde(rename = "name")]
+    /// Name of this variable. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "name")]
     pub name: String,
-    /// Tenant ID of this variable.
-    #[serde(rename = "tenantId")]
+    /// Tenant ID of this variable. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The key for this variable.
-    #[serde(rename = "variableKey")]
+    /// The key for this variable. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "variableKey")]
     pub variable_key: Box<models::VariableKey>,
-    /// The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance (task, subprocess, gateway, event, etc.) where the variable is directly defined.
-    #[serde(rename = "scopeKey")]
+    /// The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance (task, subprocess, gateway, event, etc.) where the variable is directly defined. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "scopeKey")]
     pub scope_key: Box<models::ScopeKey>,
-    /// The key of the process instance of this variable.
-    #[serde(rename = "processInstanceKey")]
+    /// The key of the process instance of this variable. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// Value of this variable. Can be truncated.
-    #[serde(rename = "value")]
+    /// Value of this variable. Can be truncated. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "value")]
     pub value: String,
-    /// Whether the value is truncated or not.
-    #[serde(rename = "isTruncated")]
+    /// Whether the value is truncated or not. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isTruncated")]
     pub is_truncated: bool,
 }
 

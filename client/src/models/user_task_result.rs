@@ -13,94 +13,117 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserTaskResult {
-    /// The name for this user task.
-    #[serde(rename = "name", deserialize_with = "Option::deserialize")]
+    /// The name for this user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "name", deserialize_with = "Option::deserialize")]
     pub name: Option<String>,
-    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty.
-    #[serde(rename = "displayName", deserialize_with = "Option::deserialize")]
-    pub display_name: Option<String>,
-    #[serde(rename = "state")]
-    pub state: models::UserTaskStateEnum,
-    /// The assignee of the user task.
-    #[serde(rename = "assignee", deserialize_with = "Option::deserialize")]
-    pub assignee: Option<String>,
-    /// The element ID of the user task.
-    #[serde(rename = "elementId")]
-    pub element_id: models::ElementId,
-    /// The candidate groups for this user task.
-    #[serde(rename = "candidateGroups")]
-    pub candidate_groups: Vec<String>,
-    /// The candidate users for this user task.
-    #[serde(rename = "candidateUsers")]
-    pub candidate_users: Vec<String>,
-    /// The ID of the process definition.
-    #[serde(rename = "processDefinitionId")]
-    pub process_definition_id: models::ProcessDefinitionId,
-    /// The creation date of a user task.
-    #[serde(rename = "creationDate")]
-    pub creation_date: chrono::DateTime<chrono::FixedOffset>,
-    /// The completion date of a user task.
-    #[serde(rename = "completionDate", deserialize_with = "Option::deserialize")]
-    pub completion_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// The follow date of a user task.
-    #[serde(rename = "followUpDate", deserialize_with = "Option::deserialize")]
-    pub follow_up_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// The due date of a user task.
-    #[serde(rename = "dueDate", deserialize_with = "Option::deserialize")]
-    pub due_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// The unique identifier of the tenant.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
-    /// The external form reference.
+    /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
+        rename = "displayName",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub display_name: Option<String>,
+    /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "state")]
+    pub state: models::UserTaskStateEnum,
+    /// The assignee of the user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "assignee", deserialize_with = "Option::deserialize")]
+    pub assignee: Option<String>,
+    /// The element ID of the user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "elementId")]
+    pub element_id: models::ElementId,
+    /// The candidate groups for this user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "candidateGroups")]
+    pub candidate_groups: Vec<String>,
+    /// The candidate users for this user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "candidateUsers")]
+    pub candidate_users: Vec<String>,
+    /// The ID of the process definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionId")]
+    pub process_definition_id: models::ProcessDefinitionId,
+    /// The creation date of a user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "creationDate")]
+    pub creation_date: chrono::DateTime<chrono::FixedOffset>,
+    /// The completion date of a user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "completionDate",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub completion_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// The follow date of a user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "followUpDate",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub follow_up_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// The due date of a user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "dueDate", deserialize_with = "Option::deserialize")]
+    pub due_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// The unique identifier of the tenant. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
+    pub tenant_id: models::TenantId,
+    /// The external form reference. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
         rename = "externalFormReference",
         deserialize_with = "Option::deserialize"
     )]
     pub external_form_reference: Option<String>,
-    /// The version of the process definition.
-    #[serde(rename = "processDefinitionVersion")]
+    /// The version of the process definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionVersion")]
     pub process_definition_version: i32,
-    /// Custom headers for the user task.
-    #[serde(rename = "customHeaders")]
+    /// Custom headers for the user task. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "customHeaders")]
     pub custom_headers: std::collections::HashMap<String, String>,
-    /// The priority of a user task. The higher the value the higher the priority.
-    #[serde(rename = "priority")]
+    /// The priority of a user task. The higher the value the higher the priority. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "priority")]
     pub priority: i32,
-    /// Whether the user task is suspended because its owning process instance is suspended.
-    #[serde(rename = "isSuspended")]
+    /// Whether the user task is suspended because its owning process instance is suspended. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isSuspended")]
     pub is_suspended: bool,
-    /// The key of the user task.
-    #[serde(rename = "userTaskKey")]
+    /// The key of the user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "userTaskKey")]
     pub user_task_key: Box<models::UserTaskKey>,
-    /// The key of the element instance.
-    #[serde(rename = "elementInstanceKey")]
+    /// The key of the element instance. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "elementInstanceKey")]
     pub element_instance_key: Box<models::ElementInstanceKey>,
-    /// The name of the process definition. This is `null` if the process has no name defined.
-    #[serde(rename = "processName", deserialize_with = "Option::deserialize")]
-    pub process_name: Option<String>,
-    /// The key of the process definition.
-    #[serde(rename = "processDefinitionKey")]
-    pub process_definition_key: Box<models::ProcessDefinitionKey>,
-    /// The key of the process instance.
-    #[serde(rename = "processInstanceKey")]
-    pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The name of the process definition. This is `null` if the process has no name defined. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
+        rename = "processName",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub process_name: Option<String>,
+    /// The key of the process definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionKey")]
+    pub process_definition_key: Box<models::ProcessDefinitionKey>,
+    /// The key of the process instance. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processInstanceKey")]
+    pub process_instance_key: Box<models::ProcessInstanceKey>,
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks created before version 8.10, and for user tasks whose owning process instance has no business ID.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    /// The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks created before version 8.10, and for user tasks whose owning process instance has no business ID. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
-    /// The key of the form.
-    #[serde(rename = "formKey", deserialize_with = "Option::deserialize")]
+    /// The key of the form. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "formKey", deserialize_with = "Option::deserialize")]
     pub form_key: Option<Box<models::FormKey>>,
-    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
+    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tags")]
     pub tags: Vec<String>,
-    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Search user task effective variables (`POST /v2/user-tasks/{userTaskKey}/effective-variables/search`) with `truncateValues=false`, filtered on the `name` of the entry. That endpoint resolves the innermost scope the same way.
-    #[serde(rename = "variables")]
+    /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Search user task effective variables (`POST /v2/user-tasks/{userTaskKey}/effective-variables/search`) with `truncateValues=false`, filtered on the `name` of the entry. That endpoint resolves the innermost scope the same way. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "variables")]
     pub variables: Vec<models::VariableSearchResult>,
 }
 
