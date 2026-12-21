@@ -232,7 +232,8 @@ def is_optional(args: str, ty: str) -> bool:
     An `Option<T>` with `deserialize_with = "Option::deserialize"` (the generator's
     required-but-nullable shape) still fails on an absent key, so it is not optional.
     """
-    if re.search(r"\bdefault\b", args):
+    # Drop quoted values first: `rename = "default"` names a wire key, not a Serde default.
+    if re.search(r"\bdefault\b", re.sub(r'"[^"]*"', '""', args)):
         return True
     return ty.strip().startswith("Option<") and "deserialize_with" not in args
 

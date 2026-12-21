@@ -811,6 +811,18 @@ class VersionSkewToleranceTest(unittest.TestCase):
         self.assertNotIn("fn default_extra", out)
 
 
+class VersionSkewIsOptionalTest(unittest.TestCase):
+    """`is_optional` reads `default` only as a Serde argument, never inside a quoted value."""
+
+    def test_rename_to_default_is_not_a_serde_default(self):
+        hook = hook_08_version_skew_tolerance
+        self.assertFalse(hook.is_optional('rename = "default"', "String"))
+        self.assertTrue(hook.is_optional('rename = "default", default', "String"))
+        self.assertTrue(hook.is_optional('default, rename = "default"', "String"))
+        self.assertFalse(hook.is_optional('rename = "x", deserialize_with = "Option::deserialize"', "Option<String>"))
+        self.assertTrue(hook.is_optional('rename = "default"', "Option<String>"))
+
+
 class GeneratedVersionAddedFieldsTest(unittest.TestCase):
     """Every response-schema property the bundled spec lists in
     `x-properties-added-in-version` is optional on the wire in the committed generated models (an `Option<T>` that
@@ -843,7 +855,8 @@ class VersionSkewKeepsUntaggedVariantSelectionTest(unittest.TestCase):
     that only a later variant accepted before. Serde picks the first variant that decodes, so a
     newly defaultable required field there would silently change which variant is selected."""
 
-    _VARIANT = re.compile(r"^\s{4}\w+\((?:Box<)?models::(\w+)>?\),?$", re.M)
+    # rustfmt may put a long boxed payload on its own line, so allow whitespace inside the parens.
+    _VARIANT = re.compile(r"^ {4}\w+\(\s*(?:Box<)?models::(\w+)>?,?\s*\),?$", re.M)
     _FIELD = re.compile(
         r"((?:[ \t]*///[^\n]*\n)*)[ \t]*#\[serde\(([^\]]*?)\)\]\s*pub \w+: ([^\n]+),", re.S
     )
@@ -857,9 +870,7 @@ class VersionSkewKeepsUntaggedVariantSelectionTest(unittest.TestCase):
             wire = re.search(r'rename = "([^"]+)"', args)
             if not wire:
                 continue
-            optional = (ty.startswith("Option<") and "Option::deserialize" not in args) or bool(
-                re.search(r"\bdefault\b", args)
-            )
+            optional = hook_08_version_skew_tolerance.is_optional(args, ty)
             out[wire.group(1)] = (optional, "may omit this field" in doc)
         return out
 
@@ -877,7 +888,11 @@ class VersionSkewKeepsUntaggedVariantSelectionTest(unittest.TestCase):
                 now = {k for k, (opt, _) in earlier.items() if not opt}
                 before = now | {k for k, (_, hooked) in earlier.items() if hooked}
                 for later in variants[i + 1 :]:
-                    if now <= set(later) and not before <= set(later):
+                    # Keys every payload the later variant accepted before the hook must carry.
+                    later_req = {k for k, (opt, hooked) in later.items() if not opt or hooked}
+                    # A payload with exactly `later_req | now` reaches the later variant before
+                    # the hook but now decodes as the earlier one unless it already had to.
+                    if not before <= later_req | now:
                         offenders.append(path.name)
         self.assertGreater(checked, 50)
         self.assertEqual(offenders, [])
