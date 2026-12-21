@@ -63,12 +63,16 @@ def version_added_properties(schemas: dict) -> dict[str, dict[str, str]]:
         schema = schemas.get(name)
         if not isinstance(schema, dict) or name in seen:
             return {}
+        return collect(schema, seen | {name})
+
+    def collect(schema: dict, seen: frozenset) -> dict[str, str]:
+        # Walks `$ref` parents and inline `allOf` branches at any nesting depth.
         out: dict[str, str] = {}
         for sub in schema.get("allOf") or []:
             if isinstance(sub, dict) and sub.get("$ref"):
-                out.update(effective(ref_name(sub["$ref"]), seen | {name}))
+                out.update(effective(ref_name(sub["$ref"]), seen))
             elif isinstance(sub, dict):
-                out.update(_own_added(sub))  # an inline `allOf` branch
+                out.update(collect(sub, seen))  # an inline `allOf` branch
         out.update(_own_added(schema))
         return out
 

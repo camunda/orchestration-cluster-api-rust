@@ -781,6 +781,30 @@ class VersionSkewToleranceTest(unittest.TestCase):
             {"type": "integer", "default": 7},
         )
 
+    def test_collects_and_resolves_properties_of_nested_inline_allof_branches(self):
+        schemas = {
+            "Batch": {
+                "allOf": [
+                    {
+                        "allOf": [
+                            {
+                                "type": "object",
+                                "properties": {"created": {"type": "integer", "default": 7}},
+                                "x-properties-added-in-version": [
+                                    {"propertyName": "created", "addedInVersion": "8.8"}
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        self.assertEqual(self._HOOK.version_added_properties(schemas), {"Batch": {"created": "8.8"}})
+        self.assertEqual(
+            self._HOOK.property_schema(schemas, "Batch", "created"),
+            {"type": "integer", "default": 7},
+        )
+
     def test_a_plain_field_keeps_the_type_default(self):
         out = self._run_with_extra("String", {"type": "string"})
         self.assertRegex(self._args(out, "extra"), r"^default, ")
