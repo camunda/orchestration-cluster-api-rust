@@ -43,6 +43,10 @@ _DEFAULTABLE = [
     # create-process-instance response. The empty-string default matches the documented
     # value for a process without a BPMN name, and keeps the field a plain `String`.
     ("create_process_instance_result.rs", "processName"),
+    # Version-added on the same response (`tags` 8.8, `businessId` 8.9): servers
+    # before those versions omit them. Absent -> empty tags / None.
+    ("create_process_instance_result.rs", "tags"),
+    ("create_process_instance_result.rs", "businessId"),
 ]
 
 # Doc sentences appended to a defaulted field's doc comment, so callers know the

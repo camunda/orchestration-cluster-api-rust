@@ -569,6 +569,7 @@ class VersionSkewToleranceTest(unittest.TestCase):
     @staticmethod
     def _field(i: int, wire: str) -> str:
         return (
+            "    /// Generated field doc.\n"
             '    #[serde(rename = "%s", deserialize_with = "Option::deserialize")]\n'
             "    pub f_%d: Option<String>," % (wire, i)
         )
@@ -595,6 +596,8 @@ class VersionSkewToleranceTest(unittest.TestCase):
         once = {n: (models / n).read_text() for n in names}
         hook_08_version_skew_tolerance.run(ctx)
         self.assertEqual(once, {n: (models / n).read_text() for n in names})
+        for (name, wire), note in hook_08_version_skew_tolerance._DOC_NOTES.items():
+            self.assertEqual((models / name).read_text().count(note), 1, wire)
 
     def test_raises_when_a_declared_field_is_missing(self):
         """The defect class: an entry upstream renamed must not skip silently."""
