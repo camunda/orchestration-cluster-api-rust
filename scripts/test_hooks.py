@@ -838,6 +838,51 @@ class GeneratedVersionAddedFieldsTest(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+class VersionSkewKeepsUntaggedVariantSelectionTest(unittest.TestCase):
+    """Hook 08's defaults never let an earlier variant of a `#[serde(untagged)]` enum accept JSON
+    that only a later variant accepted before. Serde picks the first variant that decodes, so a
+    newly defaultable required field there would silently change which variant is selected."""
+
+    _VARIANT = re.compile(r"^\s{4}\w+\((?:Box<)?models::(\w+)>?\),?$", re.M)
+    _FIELD = re.compile(
+        r"((?:[ \t]*///[^\n]*\n)*)[ \t]*#\[serde\(([^\]]*?)\)\]\s*pub \w+: ([^\n]+),", re.S
+    )
+
+    def _fields(self, models: Path, name: str):
+        path = models / f"{snake_case(name)}.rs"
+        if not path.exists() or "pub struct" not in path.read_text():
+            return None
+        out = {}
+        for doc, args, ty in self._FIELD.findall(path.read_text()):
+            wire = re.search(r'rename = "([^"]+)"', args)
+            if not wire:
+                continue
+            optional = (ty.startswith("Option<") and "Option::deserialize" not in args) or bool(
+                re.search(r"\bdefault\b", args)
+            )
+            out[wire.group(1)] = (optional, "may omit this field" in doc)
+        return out
+
+    def test_no_untagged_variant_widened_by_a_version_skew_default(self):
+        models = _REPO_ROOT / "client/src/models"
+        checked, offenders = 0, []
+        for path in sorted(models.glob("*.rs")):
+            text = path.read_text()
+            if "#[serde(untagged)]" not in text:
+                continue
+            variants = [self._fields(models, n) for n in self._VARIANT.findall(text)]
+            variants = [v for v in variants if v is not None]
+            for i, earlier in enumerate(variants):
+                checked += 1
+                now = {k for k, (opt, _) in earlier.items() if not opt}
+                before = now | {k for k, (_, hooked) in earlier.items() if hooked}
+                for later in variants[i + 1 :]:
+                    if now <= set(later) and not before <= set(later):
+                        offenders.append(path.name)
+        self.assertGreater(checked, 50)
+        self.assertEqual(offenders, [])
+
+
 class SemanticFieldTypesTest(unittest.TestCase):
     """`hook_02` rewrites a collapsed `String` field back to its semantic newtype,
     in every optionality shape the generator emits — including the nested

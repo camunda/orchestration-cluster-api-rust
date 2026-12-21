@@ -42,3 +42,42 @@ fn deserializes_document_batch_response_without_inline_allof_fields() {
         .expect("inline allOf version-added fields must be defaulted");
     assert!(batch.created_documents.is_empty() && batch.failed_documents.is_empty());
 }
+
+#[test]
+fn a_response_field_unknown_to_this_spec_still_deserializes() {
+    // A newer server may send a field this SDK's spec does not know yet; it must be ignored,
+    // not fail the decode.
+    use camunda_orchestration_sdk::models::CreateProcessInstanceResult;
+    let result: CreateProcessInstanceResult = serde_json::from_value(serde_json::json!({
+        "processDefinitionId": "order",
+        "processDefinitionVersion": 1,
+        "tenantId": "<default>",
+        "variables": {},
+        "processDefinitionKey": "2251799813685249",
+        "processInstanceKey": "2251799813685250",
+        "aFieldFromAFutureServer": {"nested": [1, 2, 3]}
+    }))
+    .expect("an unknown response field must not fail deserialization");
+    assert_eq!(result.process_name, "");
+}
+
+#[test]
+fn untagged_request_union_keeps_its_variant_selection() {
+    use camunda_orchestration_sdk::models::ProcessInstanceCreationInstruction as I;
+    let decode = |v: serde_json::Value| serde_json::from_value::<I>(v).expect("decodes");
+    assert!(matches!(
+        decode(serde_json::json!({"processDefinitionId": "order"})),
+        I::ProcessInstanceCreationInstructionById(_)
+    ));
+    assert!(matches!(
+        decode(serde_json::json!({"processDefinitionKey": "2251799813685249"})),
+        I::ProcessInstanceCreationInstructionByKey(_)
+    ));
+    assert!(matches!(
+        decode(serde_json::json!({
+            "processDefinitionId": "order",
+            "processDefinitionVersionTag": "v1"
+        })),
+        I::ProcessInstanceCreationInstructionByVersionTag(_)
+    ));
+}
