@@ -14,132 +14,155 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionInstanceResult {
     /// The business ID of the owning process instance, inherited when the decision instance was evaluated. This is `null` for decision instances created before version 8.10, for standalone decision evaluations, and for decision instances whose owning process instance has no business ID.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
-    pub business_id: Option<models::BusinessId>,
+    #[serde(
+        rename = "businessId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub business_id: Option<Option<models::BusinessId>>,
     /// The ID of the DMN decision.
-    #[serde(rename = "decisionDefinitionId")]
-    pub decision_definition_id: models::DecisionDefinitionId,
+    #[serde(
+        default,
+        rename = "decisionDefinitionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_definition_id: Option<models::DecisionDefinitionId>,
     /// The key of the decision.
-    #[serde(rename = "decisionDefinitionKey")]
-    pub decision_definition_key: Box<models::DecisionDefinitionKey>,
+    #[serde(
+        default,
+        rename = "decisionDefinitionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_definition_key: Option<Box<models::DecisionDefinitionKey>>,
     /// The name of the DMN decision.
-    #[serde(rename = "decisionDefinitionName")]
-    pub decision_definition_name: String,
-    #[serde(rename = "decisionDefinitionType")]
-    pub decision_definition_type: models::DecisionDefinitionTypeEnum,
+    #[serde(
+        default,
+        rename = "decisionDefinitionName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_definition_name: Option<String>,
+    #[serde(
+        default,
+        rename = "decisionDefinitionType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_definition_type: Option<models::DecisionDefinitionTypeEnum>,
     /// The version of the decision.
-    #[serde(rename = "decisionDefinitionVersion")]
-    pub decision_definition_version: i32,
+    #[serde(
+        default,
+        rename = "decisionDefinitionVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_definition_version: Option<i32>,
     /// System-generated identifier for a decision evaluation instance. It is composed of the parent decision evaluation key and the 1-based index of the evaluated decision within that evaluation, joined by a hyphen (format: `<decisionEvaluationKey>-<index>`).
-    #[serde(rename = "decisionEvaluationInstanceKey")]
-    pub decision_evaluation_instance_key: models::DecisionEvaluationInstanceKey,
+    #[serde(
+        default,
+        rename = "decisionEvaluationInstanceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_evaluation_instance_key: Option<models::DecisionEvaluationInstanceKey>,
     /// The key of the decision evaluation where this instance was created.
-    #[serde(rename = "decisionEvaluationKey")]
-    pub decision_evaluation_key: Box<models::DecisionEvaluationKey>,
+    #[serde(
+        default,
+        rename = "decisionEvaluationKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_evaluation_key: Option<Box<models::DecisionEvaluationKey>>,
     /// The key of the element instance this decision instance is linked to.
     #[serde(
         rename = "elementInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub element_instance_key: Option<Box<models::ElementInstanceKey>>,
+    pub element_instance_key: Option<Option<Box<models::ElementInstanceKey>>>,
     /// The evaluation date of the decision instance.
-    #[serde(rename = "evaluationDate")]
-    pub evaluation_date: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(
+        default,
+        rename = "evaluationDate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evaluation_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The evaluation failure of the decision instance.
-    #[serde(rename = "evaluationFailure", deserialize_with = "Option::deserialize")]
-    pub evaluation_failure: Option<String>,
+    #[serde(
+        rename = "evaluationFailure",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evaluation_failure: Option<Option<String>>,
     /// The key of the process definition.
     #[serde(
         rename = "processDefinitionKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_key: Option<Box<models::ProcessDefinitionKey>>,
+    pub process_definition_key: Option<Option<Box<models::ProcessDefinitionKey>>>,
     /// The key of the process instance.
     #[serde(
         rename = "processInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// The result of the decision instance.
-    #[serde(rename = "result")]
-    pub result: String,
+    #[serde(default, rename = "result", skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
     /// The key of the root decision definition.
-    #[serde(rename = "rootDecisionDefinitionKey")]
-    pub root_decision_definition_key: Box<models::DecisionDefinitionKey>,
+    #[serde(
+        default,
+        rename = "rootDecisionDefinitionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_decision_definition_key: Option<Box<models::DecisionDefinitionKey>>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    #[serde(rename = "state")]
-    pub state: models::DecisionInstanceStateEnum,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
+    pub state: Option<models::DecisionInstanceStateEnum>,
     /// The storage ordinal this decision instance's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
-    pub storage_ordinal: Option<i32>,
+    #[serde(
+        rename = "storageOrdinal",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_ordinal: Option<Option<i32>>,
     /// The tenant ID of the decision instance.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
+    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<models::TenantId>,
 }
 
 impl DecisionInstanceResult {
-    pub fn new(
-        business_id: Option<models::BusinessId>,
-        decision_definition_id: models::DecisionDefinitionId,
-        decision_definition_key: models::DecisionDefinitionKey,
-        decision_definition_name: String,
-        decision_definition_type: models::DecisionDefinitionTypeEnum,
-        decision_definition_version: i32,
-        decision_evaluation_instance_key: models::DecisionEvaluationInstanceKey,
-        decision_evaluation_key: models::DecisionEvaluationKey,
-        element_instance_key: Option<models::ElementInstanceKey>,
-        evaluation_date: chrono::DateTime<chrono::FixedOffset>,
-        evaluation_failure: Option<String>,
-        process_definition_key: Option<models::ProcessDefinitionKey>,
-        process_instance_key: Option<models::ProcessInstanceKey>,
-        result: String,
-        root_decision_definition_key: models::DecisionDefinitionKey,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
-        state: models::DecisionInstanceStateEnum,
-        storage_ordinal: Option<i32>,
-        tenant_id: models::TenantId,
-    ) -> DecisionInstanceResult {
+    pub fn new() -> DecisionInstanceResult {
         DecisionInstanceResult {
-            business_id,
-            decision_definition_id,
-            decision_definition_key: Box::new(decision_definition_key),
-            decision_definition_name,
-            decision_definition_type,
-            decision_definition_version,
-            decision_evaluation_instance_key,
-            decision_evaluation_key: Box::new(decision_evaluation_key),
-            element_instance_key: if let Some(x) = element_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            evaluation_date,
-            evaluation_failure,
-            process_definition_key: if let Some(x) = process_definition_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            process_instance_key: if let Some(x) = process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            result,
-            root_decision_definition_key: Box::new(root_decision_definition_key),
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            state,
-            storage_ordinal,
-            tenant_id,
+            business_id: None,
+            decision_definition_id: None,
+            decision_definition_key: None,
+            decision_definition_name: None,
+            decision_definition_type: None,
+            decision_definition_version: None,
+            decision_evaluation_instance_key: None,
+            decision_evaluation_key: None,
+            element_instance_key: None,
+            evaluation_date: None,
+            evaluation_failure: None,
+            process_definition_key: None,
+            process_instance_key: None,
+            result: None,
+            root_decision_definition_key: None,
+            root_process_instance_key: None,
+            state: None,
+            storage_ordinal: None,
+            tenant_id: None,
         }
     }
 }

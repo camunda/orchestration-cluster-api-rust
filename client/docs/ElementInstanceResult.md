@@ -15,7 +15,7 @@ Name | Type | Description | Notes
 **tenant_id** | **String** | The tenant ID of the incident. | 
 **element_instance_key** | **models::ElementInstanceKey** | The assigned key, which acts as a unique identifier for this element instance. | 
 **process_instance_key** | **models::ProcessInstanceKey** | The process instance key associated to this element instance. | 
-**root_process_instance_key** | Option<**models::ProcessInstanceKey**> | The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.  | 
+**root_process_instance_key** | Option<**models::ProcessInstanceKey**> | The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.  | [optional]
 **process_definition_key** | Option<**models::ProcessDefinitionKey**> | The process definition key associated to this element instance. This field is not present for element instances imported by Operate 8.1.7 or earlier.  | 
 **incident_key** | Option<**models::IncidentKey**> | Incident key associated with this element instance. | 
 

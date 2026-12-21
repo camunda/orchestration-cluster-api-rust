@@ -68,15 +68,27 @@ pub struct JobSearchResult {
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
-    pub business_id: Option<models::BusinessId>,
+    #[serde(
+        rename = "businessId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub business_id: Option<Option<models::BusinessId>>,
     /// The storage ordinal this job's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
-    pub storage_ordinal: Option<i32>,
+    #[serde(
+        rename = "storageOrdinal",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_ordinal: Option<Option<i32>>,
     /// The amount of retries left to this job.
     #[serde(rename = "retries")]
     pub retries: i32,
@@ -92,14 +104,24 @@ pub struct JobSearchResult {
     #[serde(rename = "worker")]
     pub worker: String,
     /// When the job was created. Field is present for jobs created after 8.9.
-    #[serde(rename = "creationTime", deserialize_with = "Option::deserialize")]
-    pub creation_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(
+        rename = "creationTime",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation_time: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     /// When the job was last updated. Field is present for jobs created after 8.9.
-    #[serde(rename = "lastUpdateTime", deserialize_with = "Option::deserialize")]
-    pub last_update_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(
+        rename = "lastUpdateTime",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_update_time: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; they appear last when sorting by this field and are excluded when filtering by this field. The API returns 0 for such jobs.
-    #[serde(rename = "priority")]
-    pub priority: i32,
+    #[serde(default, rename = "priority", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
 }
 
 impl JobSearchResult {
@@ -120,17 +142,11 @@ impl JobSearchResult {
         process_definition_id: Option<models::ProcessDefinitionId>,
         process_definition_key: Option<models::ProcessDefinitionKey>,
         process_instance_key: models::ProcessInstanceKey,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
-        business_id: Option<models::BusinessId>,
-        storage_ordinal: Option<i32>,
         retries: i32,
         state: models::JobStateEnum,
         tenant_id: models::TenantId,
         r#type: String,
         worker: String,
-        creation_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-        last_update_time: Option<chrono::DateTime<chrono::FixedOffset>>,
-        priority: i32,
     ) -> JobSearchResult {
         JobSearchResult {
             custom_headers,
@@ -153,21 +169,17 @@ impl JobSearchResult {
                 None
             },
             process_instance_key: Box::new(process_instance_key),
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            business_id,
-            storage_ordinal,
+            root_process_instance_key: None,
+            business_id: None,
+            storage_ordinal: None,
             retries,
             state,
             tenant_id,
             r#type,
             worker,
-            creation_time,
-            last_update_time,
-            priority,
+            creation_time: None,
+            last_update_time: None,
+            priority: None,
         }
     }
 }

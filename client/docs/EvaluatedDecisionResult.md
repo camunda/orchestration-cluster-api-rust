@@ -13,7 +13,7 @@ Name | Type | Description | Notes
 **matched_rules** | [**Vec<models::MatchedDecisionRuleItem>**](MatchedDecisionRuleItem.md) | The decision rules that matched within this decision evaluation. | 
 **evaluated_inputs** | [**Vec<models::EvaluatedDecisionInputItem>**](EvaluatedDecisionInputItem.md) | The decision inputs that were evaluated within this decision evaluation. | 
 **decision_definition_key** | **models::DecisionDefinitionKey** | The unique key identifying the decision which was evaluate. | 
-**decision_evaluation_instance_key** | **String** | The unique key identifying this decision evaluation instance. | 
+**decision_evaluation_instance_key** | Option<**String**> | The unique key identifying this decision evaluation instance. | [optional]
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

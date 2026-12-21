@@ -8,7 +8,7 @@ Name | Type | Description | Notes
 **decision_definition_key** | **models::DecisionDefinitionKey** | The unique key identifying the decision which was evaluated. | 
 **decision_definition_name** | **String** | The name of the decision which was evaluated. | 
 **decision_definition_version** | **i32** | The version of the decision which was evaluated. | 
-**decision_evaluation_key** | **models::DecisionEvaluationKey** | The unique key identifying this decision evaluation. | 
+**decision_evaluation_key** | Option<**models::DecisionEvaluationKey**> | The unique key identifying this decision evaluation. | [optional]
 **decision_instance_key** | **models::DecisionInstanceKey** | Deprecated, please refer to `decisionEvaluationKey`. | 
 **decision_requirements_id** | **String** | The ID of the decision requirements graph that the decision which was evaluated is part of. | 
 **decision_requirements_key** | **models::DecisionRequirementsKey** | The unique key identifying the decision requirements graph that the decision which was evaluated is part of. | 

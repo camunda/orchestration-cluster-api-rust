@@ -14,92 +14,109 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IncidentResult {
     /// The process definition ID associated to this incident.
-    #[serde(rename = "processDefinitionId")]
-    pub process_definition_id: models::ProcessDefinitionId,
+    #[serde(
+        default,
+        rename = "processDefinitionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_id: Option<models::ProcessDefinitionId>,
     /// The type of the incident error.
-    #[serde(rename = "errorType")]
-    pub error_type: models::IncidentErrorTypeEnum,
+    #[serde(default, rename = "errorType", skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<models::IncidentErrorTypeEnum>,
     /// Error message which describes the error in more detail.
-    #[serde(rename = "errorMessage")]
-    pub error_message: String,
+    #[serde(
+        default,
+        rename = "errorMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_message: Option<String>,
     /// The element ID associated to this incident.
-    #[serde(rename = "elementId")]
-    pub element_id: models::ElementId,
+    #[serde(default, rename = "elementId", skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<models::ElementId>,
     /// The creation time of the incident.
-    #[serde(rename = "creationTime")]
-    pub creation_time: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(
+        default,
+        rename = "creationTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation_time: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The incident state.
-    #[serde(rename = "state")]
-    pub state: models::IncidentStateEnum,
+    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
+    pub state: Option<models::IncidentStateEnum>,
     /// The tenant ID of the incident.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
+    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<models::TenantId>,
     /// The assigned key, which acts as a unique identifier for this incident.
-    #[serde(rename = "incidentKey")]
-    pub incident_key: Box<models::IncidentKey>,
+    #[serde(
+        default,
+        rename = "incidentKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub incident_key: Option<Box<models::IncidentKey>>,
     /// The process definition key associated to this incident.
-    #[serde(rename = "processDefinitionKey")]
-    pub process_definition_key: Box<models::ProcessDefinitionKey>,
+    #[serde(
+        default,
+        rename = "processDefinitionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_key: Option<Box<models::ProcessDefinitionKey>>,
     /// The process instance key associated to this incident.
-    #[serde(rename = "processInstanceKey")]
-    pub process_instance_key: Box<models::ProcessInstanceKey>,
+    #[serde(
+        default,
+        rename = "processInstanceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// The element instance key associated to this incident.
-    #[serde(rename = "elementInstanceKey")]
-    pub element_instance_key: Box<models::ElementInstanceKey>,
+    #[serde(
+        default,
+        rename = "elementInstanceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub element_instance_key: Option<Box<models::ElementInstanceKey>>,
     /// The job key, if exists, associated with this incident.
-    #[serde(rename = "jobKey", deserialize_with = "Option::deserialize")]
-    pub job_key: Option<Box<models::JobKey>>,
+    #[serde(
+        rename = "jobKey",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub job_key: Option<Option<Box<models::JobKey>>>,
     /// The storage ordinal this incident's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
-    pub storage_ordinal: Option<i32>,
+    #[serde(
+        rename = "storageOrdinal",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_ordinal: Option<Option<i32>>,
 }
 
 impl IncidentResult {
-    pub fn new(
-        process_definition_id: models::ProcessDefinitionId,
-        error_type: models::IncidentErrorTypeEnum,
-        error_message: String,
-        element_id: models::ElementId,
-        creation_time: chrono::DateTime<chrono::FixedOffset>,
-        state: models::IncidentStateEnum,
-        tenant_id: models::TenantId,
-        incident_key: models::IncidentKey,
-        process_definition_key: models::ProcessDefinitionKey,
-        process_instance_key: models::ProcessInstanceKey,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
-        element_instance_key: models::ElementInstanceKey,
-        job_key: Option<models::JobKey>,
-        storage_ordinal: Option<i32>,
-    ) -> IncidentResult {
+    pub fn new() -> IncidentResult {
         IncidentResult {
-            process_definition_id,
-            error_type,
-            error_message,
-            element_id,
-            creation_time,
-            state,
-            tenant_id,
-            incident_key: Box::new(incident_key),
-            process_definition_key: Box::new(process_definition_key),
-            process_instance_key: Box::new(process_instance_key),
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            element_instance_key: Box::new(element_instance_key),
-            job_key: if let Some(x) = job_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            storage_ordinal,
+            process_definition_id: None,
+            error_type: None,
+            error_message: None,
+            element_id: None,
+            creation_time: None,
+            state: None,
+            tenant_id: None,
+            incident_key: None,
+            process_definition_key: None,
+            process_instance_key: None,
+            root_process_instance_key: None,
+            element_instance_key: None,
+            job_key: None,
+            storage_ordinal: None,
         }
     }
 }

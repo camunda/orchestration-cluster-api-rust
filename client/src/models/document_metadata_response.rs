@@ -29,18 +29,26 @@ pub struct DocumentMetadataResponse {
     /// The ID of the process definition that created the document.
     #[serde(
         rename = "processDefinitionId",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_id: Option<models::ProcessDefinitionId>,
+    pub process_definition_id: Option<Option<models::ProcessDefinitionId>>,
     /// The key of the process instance that created the document.
     #[serde(
         rename = "processInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// Custom properties of the document.
-    #[serde(rename = "customProperties")]
-    pub custom_properties: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(
+        default,
+        rename = "customProperties",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_properties: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 impl DocumentMetadataResponse {
@@ -50,22 +58,15 @@ impl DocumentMetadataResponse {
         file_name: String,
         expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
         size: i64,
-        process_definition_id: Option<models::ProcessDefinitionId>,
-        process_instance_key: Option<models::ProcessInstanceKey>,
-        custom_properties: std::collections::HashMap<String, serde_json::Value>,
     ) -> DocumentMetadataResponse {
         DocumentMetadataResponse {
             content_type,
             file_name,
             expires_at,
             size,
-            process_definition_id,
-            process_instance_key: if let Some(x) = process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            custom_properties,
+            process_definition_id: None,
+            process_instance_key: None,
+            custom_properties: None,
         }
     }
 }

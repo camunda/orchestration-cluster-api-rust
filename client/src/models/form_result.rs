@@ -14,36 +14,30 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FormResult {
     /// The tenant ID of the form.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
+    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<models::TenantId>,
     /// The user-provided identifier of the form.
-    #[serde(rename = "formId")]
-    pub form_id: models::FormId,
+    #[serde(default, rename = "formId", skip_serializing_if = "Option::is_none")]
+    pub form_id: Option<models::FormId>,
     /// The form schema as a JSON document serialized as a string.
-    #[serde(rename = "schema")]
-    pub schema: String,
+    #[serde(default, rename = "schema", skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     /// The version of the the deployed form.
-    #[serde(rename = "version")]
-    pub version: i64,
+    #[serde(default, rename = "version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
     /// The assigned key, which acts as a unique identifier for this form.
-    #[serde(rename = "formKey")]
-    pub form_key: Box<models::FormKey>,
+    #[serde(default, rename = "formKey", skip_serializing_if = "Option::is_none")]
+    pub form_key: Option<Box<models::FormKey>>,
 }
 
 impl FormResult {
-    pub fn new(
-        tenant_id: models::TenantId,
-        form_id: models::FormId,
-        schema: String,
-        version: i64,
-        form_key: models::FormKey,
-    ) -> FormResult {
+    pub fn new() -> FormResult {
         FormResult {
-            tenant_id,
-            form_id,
-            schema,
-            version,
-            form_key: Box::new(form_key),
+            tenant_id: None,
+            form_id: None,
+            schema: None,
+            version: None,
+            form_key: None,
         }
     }
 }

@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CorrelatedMessageSubscriptionResult {
     /// The business id associated with this correlated message subscription. For a message start event correlation, it is the business id carried by the correlating message that was stamped on the started process instance to enforce its uniqueness. For a catch, boundary, or intermediate event correlation, it is the business id of the subscribing process instance, captured when the subscription was opened. It is `null` when the relevant process instance has no business id.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
-    pub business_id: Option<models::BusinessId>,
+    #[serde(
+        rename = "businessId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub business_id: Option<Option<models::BusinessId>>,
     /// The correlation key of the message.
     #[serde(rename = "correlationKey", deserialize_with = "Option::deserialize")]
     pub correlation_key: Option<String>,
@@ -55,9 +60,11 @@ pub struct CorrelatedMessageSubscriptionResult {
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// The subscription key that received the message.
     #[serde(rename = "subscriptionKey")]
     pub subscription_key: Box<models::MessageSubscriptionKey>,
@@ -68,7 +75,6 @@ pub struct CorrelatedMessageSubscriptionResult {
 
 impl CorrelatedMessageSubscriptionResult {
     pub fn new(
-        business_id: Option<models::BusinessId>,
         correlation_key: Option<String>,
         correlation_time: chrono::DateTime<chrono::FixedOffset>,
         element_id: models::ElementId,
@@ -79,12 +85,11 @@ impl CorrelatedMessageSubscriptionResult {
         process_definition_id: models::ProcessDefinitionId,
         process_definition_key: Option<models::ProcessDefinitionKey>,
         process_instance_key: models::ProcessInstanceKey,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
         subscription_key: models::MessageSubscriptionKey,
         tenant_id: models::TenantId,
     ) -> CorrelatedMessageSubscriptionResult {
         CorrelatedMessageSubscriptionResult {
-            business_id,
+            business_id: None,
             correlation_key,
             correlation_time,
             element_id,
@@ -103,11 +108,7 @@ impl CorrelatedMessageSubscriptionResult {
                 None
             },
             process_instance_key: Box::new(process_instance_key),
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
+            root_process_instance_key: None,
             subscription_key: Box::new(subscription_key),
             tenant_id,
         }

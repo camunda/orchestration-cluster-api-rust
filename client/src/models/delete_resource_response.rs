@@ -14,25 +14,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeleteResourceResponse {
     /// The system-assigned key for this resource, requested to be deleted.
-    #[serde(rename = "resourceKey")]
-    pub resource_key: Box<models::ResourceKey>,
+    #[serde(
+        default,
+        rename = "resourceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_key: Option<Box<models::ResourceKey>>,
     /// The batch operation created for asynchronously deleting the historic data.  Populated when `deleteHistory` is `true` and either the resource is a decision requirements definition, or the resource is a process definition that is already fully deleted from the runtime state (its history is purged directly by a batch operation).  For a process definition that still exists in the runtime state, deletion first drains the definition and its history is removed asynchronously as part of that lifecycle, so no batch operation is returned and this field is `null`. It is also `null` for forms and generic resources.
-    #[serde(rename = "batchOperation", deserialize_with = "Option::deserialize")]
-    pub batch_operation: Option<Box<models::BatchOperationCreatedResult>>,
+    #[serde(
+        rename = "batchOperation",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub batch_operation: Option<Option<Box<models::BatchOperationCreatedResult>>>,
 }
 
 impl DeleteResourceResponse {
-    pub fn new(
-        resource_key: models::ResourceKey,
-        batch_operation: Option<models::BatchOperationCreatedResult>,
-    ) -> DeleteResourceResponse {
+    pub fn new() -> DeleteResourceResponse {
         DeleteResourceResponse {
-            resource_key: Box::new(resource_key),
-            batch_operation: if let Some(x) = batch_operation {
-                Some(Box::new(x))
-            } else {
-                None
-            },
+            resource_key: None,
+            batch_operation: None,
         }
     }
 }

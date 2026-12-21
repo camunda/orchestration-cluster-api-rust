@@ -14,35 +14,42 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentReference {
     /// Document discriminator. Always set to \"camunda\".
-    #[serde(rename = "camunda.document.type")]
-    pub camunda_document_type: CamundaDocumentType,
+    #[serde(
+        default,
+        rename = "camunda.document.type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub camunda_document_type: Option<CamundaDocumentType>,
     /// The ID of the document store.
-    #[serde(rename = "storeId")]
-    pub store_id: String,
+    #[serde(default, rename = "storeId", skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
     /// The ID of the document.
-    #[serde(rename = "documentId")]
-    pub document_id: models::DocumentId,
+    #[serde(
+        default,
+        rename = "documentId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub document_id: Option<models::DocumentId>,
     /// The hash of the document.
-    #[serde(rename = "contentHash", deserialize_with = "Option::deserialize")]
-    pub content_hash: Option<String>,
-    #[serde(rename = "metadata")]
-    pub metadata: Box<models::DocumentMetadataResponse>,
+    #[serde(
+        rename = "contentHash",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content_hash: Option<Option<String>>,
+    #[serde(default, rename = "metadata", skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Box<models::DocumentMetadataResponse>>,
 }
 
 impl DocumentReference {
-    pub fn new(
-        camunda_document_type: CamundaDocumentType,
-        store_id: String,
-        document_id: models::DocumentId,
-        content_hash: Option<String>,
-        metadata: models::DocumentMetadataResponse,
-    ) -> DocumentReference {
+    pub fn new() -> DocumentReference {
         DocumentReference {
-            camunda_document_type,
-            store_id,
-            document_id,
-            content_hash,
-            metadata: Box::new(metadata),
+            camunda_document_type: None,
+            store_id: None,
+            document_id: None,
+            content_hash: None,
+            metadata: None,
         }
     }
 }

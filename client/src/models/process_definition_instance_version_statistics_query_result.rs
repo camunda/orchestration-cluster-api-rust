@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessDefinitionInstanceVersionStatisticsQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The process definition instance version statistics result.
     #[serde(rename = "items")]
     pub items: Vec<models::ProcessDefinitionInstanceVersionStatisticsResult>,
@@ -22,12 +22,8 @@ pub struct ProcessDefinitionInstanceVersionStatisticsQueryResult {
 
 impl ProcessDefinitionInstanceVersionStatisticsQueryResult {
     pub fn new(
-        page: models::SearchQueryPageResponse,
         items: Vec<models::ProcessDefinitionInstanceVersionStatisticsResult>,
     ) -> ProcessDefinitionInstanceVersionStatisticsQueryResult {
-        ProcessDefinitionInstanceVersionStatisticsQueryResult {
-            page: Box::new(page),
-            items,
-        }
+        ProcessDefinitionInstanceVersionStatisticsQueryResult { page: None, items }
     }
 }

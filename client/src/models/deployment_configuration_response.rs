@@ -18,11 +18,19 @@ pub struct DeploymentConfigurationResponse {
     #[serde(rename = "isMultiTenancyEnabled")]
     pub is_multi_tenancy_enabled: bool,
     /// Whether the tenants management API and UI are enabled.
-    #[serde(rename = "isTenantsApiEnabled")]
-    pub is_tenants_api_enabled: bool,
+    #[serde(
+        default,
+        rename = "isTenantsApiEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_tenants_api_enabled: Option<bool>,
     /// Whether wait-state tracking is enabled.
-    #[serde(rename = "isWaitStatesEnabled")]
-    pub is_wait_states_enabled: bool,
+    #[serde(
+        default,
+        rename = "isWaitStatesEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_wait_states_enabled: Option<bool>,
     /// The maximum HTTP request size in bytes.
     #[serde(rename = "maxRequestSize")]
     pub max_request_size: i64,
@@ -32,14 +40,12 @@ impl DeploymentConfigurationResponse {
     /// Configuration for deployment characteristics.
     pub fn new(
         is_multi_tenancy_enabled: bool,
-        is_tenants_api_enabled: bool,
-        is_wait_states_enabled: bool,
         max_request_size: i64,
     ) -> DeploymentConfigurationResponse {
         DeploymentConfigurationResponse {
             is_multi_tenancy_enabled,
-            is_tenants_api_enabled,
-            is_wait_states_enabled,
+            is_tenants_api_enabled: None,
+            is_wait_states_enabled: None,
             max_request_size,
         }
     }

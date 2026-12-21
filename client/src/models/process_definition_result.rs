@@ -38,8 +38,8 @@ pub struct ProcessDefinitionResult {
     #[serde(rename = "hasStartForm")]
     pub has_start_form: bool,
     /// The state of this process definition. `DRAINING` indicates the definition is being deleted but still has active process instances draining before it is removed. `SUSPENDED` indicates no new process instances can be created from this definition; it returns to `ACTIVE` when resumed.
-    #[serde(rename = "state")]
-    pub state: State,
+    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
+    pub state: Option<State>,
 }
 
 impl ProcessDefinitionResult {
@@ -52,7 +52,6 @@ impl ProcessDefinitionResult {
         tenant_id: models::TenantId,
         process_definition_key: models::ProcessDefinitionKey,
         has_start_form: bool,
-        state: State,
     ) -> ProcessDefinitionResult {
         ProcessDefinitionResult {
             name,
@@ -63,7 +62,7 @@ impl ProcessDefinitionResult {
             tenant_id,
             process_definition_key: Box::new(process_definition_key),
             has_start_form,
-            state,
+            state: None,
         }
     }
 }

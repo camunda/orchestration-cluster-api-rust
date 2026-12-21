@@ -15,128 +15,147 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInstanceResult {
     /// Id of a process definition, from the model. Only ids of process definitions that are deployed are useful.
-    #[serde(rename = "processDefinitionId")]
-    pub process_definition_id: models::ProcessDefinitionId,
+    #[serde(
+        default,
+        rename = "processDefinitionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_id: Option<models::ProcessDefinitionId>,
     /// The process definition name.
     #[serde(
         rename = "processDefinitionName",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_name: Option<String>,
+    pub process_definition_name: Option<Option<String>>,
     /// The process definition version.
-    #[serde(rename = "processDefinitionVersion")]
-    pub process_definition_version: i32,
+    #[serde(
+        default,
+        rename = "processDefinitionVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_version: Option<i32>,
     /// The process definition version tag.
     #[serde(
         rename = "processDefinitionVersionTag",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_version_tag: Option<String>,
+    pub process_definition_version_tag: Option<Option<String>>,
     /// The start time of the process instance.
-    #[serde(rename = "startDate")]
-    pub start_date: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(default, rename = "startDate", skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The completion or termination time of the process instance.
-    #[serde(rename = "endDate", deserialize_with = "Option::deserialize")]
-    pub end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "state")]
-    pub state: models::ProcessInstanceStateEnum,
+    #[serde(
+        rename = "endDate",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_date: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
+    pub state: Option<models::ProcessInstanceStateEnum>,
     /// The time this process instance most recently entered the `SUSPENDED` state. This is `null` if the process instance is not currently suspended.
-    #[serde(rename = "suspendedDate", deserialize_with = "Option::deserialize")]
-    pub suspended_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(
+        rename = "suspendedDate",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub suspended_date: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
     /// Whether this process instance has a related incident or not.
-    #[serde(rename = "hasIncident")]
-    pub has_incident: bool,
+    #[serde(
+        default,
+        rename = "hasIncident",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub has_incident: Option<bool>,
     /// The unique identifier of the tenant.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
+    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<models::TenantId>,
     /// The key of this process instance.
-    #[serde(rename = "processInstanceKey")]
-    pub process_instance_key: Box<models::ProcessInstanceKey>,
+    #[serde(
+        default,
+        rename = "processInstanceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The process definition key.
-    #[serde(rename = "processDefinitionKey")]
-    pub process_definition_key: Box<models::ProcessDefinitionKey>,
+    #[serde(
+        default,
+        rename = "processDefinitionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_key: Option<Box<models::ProcessDefinitionKey>>,
     /// The parent process instance key.
     #[serde(
         rename = "parentProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub parent_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub parent_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// The parent element instance key.
     #[serde(
         rename = "parentElementInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub parent_element_instance_key: Option<Box<models::ElementInstanceKey>>,
+    pub parent_element_instance_key: Option<Option<Box<models::ElementInstanceKey>>>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
-    pub tags: Vec<String>,
+    #[serde(default, rename = "tags", skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// The business id associated with this process instance.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
-    pub business_id: Option<models::BusinessId>,
+    #[serde(
+        rename = "businessId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub business_id: Option<Option<models::BusinessId>>,
     /// The storage ordinal this process instance's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
-    pub storage_ordinal: Option<i32>,
+    #[serde(
+        rename = "storageOrdinal",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_ordinal: Option<Option<i32>>,
 }
 
 impl ProcessInstanceResult {
     /// Process instance search response item.
-    pub fn new(
-        process_definition_id: models::ProcessDefinitionId,
-        process_definition_name: Option<String>,
-        process_definition_version: i32,
-        process_definition_version_tag: Option<String>,
-        start_date: chrono::DateTime<chrono::FixedOffset>,
-        end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-        state: models::ProcessInstanceStateEnum,
-        suspended_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-        has_incident: bool,
-        tenant_id: models::TenantId,
-        process_instance_key: models::ProcessInstanceKey,
-        process_definition_key: models::ProcessDefinitionKey,
-        parent_process_instance_key: Option<models::ProcessInstanceKey>,
-        parent_element_instance_key: Option<models::ElementInstanceKey>,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
-        tags: Vec<String>,
-        business_id: Option<models::BusinessId>,
-        storage_ordinal: Option<i32>,
-    ) -> ProcessInstanceResult {
+    pub fn new() -> ProcessInstanceResult {
         ProcessInstanceResult {
-            process_definition_id,
-            process_definition_name,
-            process_definition_version,
-            process_definition_version_tag,
-            start_date,
-            end_date,
-            state,
-            suspended_date,
-            has_incident,
-            tenant_id,
-            process_instance_key: Box::new(process_instance_key),
-            process_definition_key: Box::new(process_definition_key),
-            parent_process_instance_key: if let Some(x) = parent_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            parent_element_instance_key: if let Some(x) = parent_element_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
-            tags,
-            business_id,
-            storage_ordinal,
+            process_definition_id: None,
+            process_definition_name: None,
+            process_definition_version: None,
+            process_definition_version_tag: None,
+            start_date: None,
+            end_date: None,
+            state: None,
+            suspended_date: None,
+            has_incident: None,
+            tenant_id: None,
+            process_instance_key: None,
+            process_definition_key: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            root_process_instance_key: None,
+            tags: None,
+            business_id: None,
+            storage_ordinal: None,
         }
     }
 }

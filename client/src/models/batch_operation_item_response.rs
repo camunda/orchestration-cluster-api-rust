@@ -30,9 +30,11 @@ pub struct BatchOperationItemResponse {
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
     /// State of the item.
     #[serde(rename = "state")]
     pub state: State,
@@ -50,7 +52,6 @@ impl BatchOperationItemResponse {
         batch_operation_key: models::BatchOperationKey,
         item_key: String,
         process_instance_key: Option<models::ProcessInstanceKey>,
-        root_process_instance_key: Option<models::ProcessInstanceKey>,
         state: State,
         processed_date: Option<chrono::DateTime<chrono::FixedOffset>>,
         error_message: Option<String>,
@@ -64,11 +65,7 @@ impl BatchOperationItemResponse {
             } else {
                 None
             },
-            root_process_instance_key: if let Some(x) = root_process_instance_key {
-                Some(Box::new(x))
-            } else {
-                None
-            },
+            root_process_instance_key: None,
             state,
             processed_date,
             error_message,

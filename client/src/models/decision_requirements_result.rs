@@ -14,41 +14,50 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRequirementsResult {
     /// The DMN ID of the decision requirements.
-    #[serde(rename = "decisionRequirementsId")]
-    pub decision_requirements_id: String,
+    #[serde(
+        default,
+        rename = "decisionRequirementsId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_requirements_id: Option<String>,
     /// The assigned key, which acts as a unique identifier for this decision requirements.
-    #[serde(rename = "decisionRequirementsKey")]
-    pub decision_requirements_key: Box<models::DecisionRequirementsKey>,
+    #[serde(
+        default,
+        rename = "decisionRequirementsKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_requirements_key: Option<Box<models::DecisionRequirementsKey>>,
     /// The DMN name of the decision requirements.
-    #[serde(rename = "decisionRequirementsName")]
-    pub decision_requirements_name: String,
+    #[serde(
+        default,
+        rename = "decisionRequirementsName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_requirements_name: Option<String>,
     /// The name of the resource from which this decision requirements was parsed.
-    #[serde(rename = "resourceName")]
-    pub resource_name: String,
+    #[serde(
+        default,
+        rename = "resourceName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_name: Option<String>,
     /// The tenant ID of the decision requirements.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
+    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<models::TenantId>,
     /// The assigned version of the decision requirements.
-    #[serde(rename = "version")]
-    pub version: i32,
+    #[serde(default, rename = "version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
 }
 
 impl DecisionRequirementsResult {
-    pub fn new(
-        decision_requirements_id: String,
-        decision_requirements_key: models::DecisionRequirementsKey,
-        decision_requirements_name: String,
-        resource_name: String,
-        tenant_id: models::TenantId,
-        version: i32,
-    ) -> DecisionRequirementsResult {
+    pub fn new() -> DecisionRequirementsResult {
         DecisionRequirementsResult {
-            decision_requirements_id,
-            decision_requirements_key: Box::new(decision_requirements_key),
-            decision_requirements_name,
-            resource_name,
-            tenant_id,
-            version,
+            decision_requirements_id: None,
+            decision_requirements_key: None,
+            decision_requirements_name: None,
+            resource_name: None,
+            tenant_id: None,
+            version: None,
         }
     }
 }

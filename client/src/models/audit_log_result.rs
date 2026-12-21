@@ -139,15 +139,19 @@ pub struct AuditLogResult {
     /// The type of the inbound channel that triggered the operation (e.g. MCP).
     #[serde(
         rename = "inboundChannelType",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub inbound_channel_type: Option<String>,
+    pub inbound_channel_type: Option<Option<String>>,
     /// The tool name of the inbound channel (e.g. the MCP tool that triggered the operation).
     #[serde(
         rename = "inboundChannelToolName",
-        deserialize_with = "Option::deserialize"
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub inbound_channel_tool_name: Option<String>,
+    pub inbound_channel_tool_name: Option<Option<String>>,
 }
 
 impl AuditLogResult {
@@ -184,8 +188,6 @@ impl AuditLogResult {
         related_entity_key: Option<models::AuditLogEntityKey>,
         related_entity_type: Option<models::AuditLogEntityTypeEnum>,
         entity_description: Option<String>,
-        inbound_channel_type: Option<String>,
-        inbound_channel_tool_name: Option<String>,
     ) -> AuditLogResult {
         AuditLogResult {
             audit_log_key: Box::new(audit_log_key),
@@ -267,8 +269,8 @@ impl AuditLogResult {
             related_entity_key,
             related_entity_type,
             entity_description,
-            inbound_channel_type,
-            inbound_channel_tool_name,
+            inbound_channel_type: None,
+            inbound_channel_tool_name: None,
         }
     }
 }

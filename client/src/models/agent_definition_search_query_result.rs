@@ -13,21 +13,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentDefinitionSearchQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The matching agent definitions.
     #[serde(rename = "items")]
     pub items: Vec<models::AgentDefinitionResult>,
 }
 
 impl AgentDefinitionSearchQueryResult {
-    pub fn new(
-        page: models::SearchQueryPageResponse,
-        items: Vec<models::AgentDefinitionResult>,
-    ) -> AgentDefinitionSearchQueryResult {
-        AgentDefinitionSearchQueryResult {
-            page: Box::new(page),
-            items,
-        }
+    pub fn new(items: Vec<models::AgentDefinitionResult>) -> AgentDefinitionSearchQueryResult {
+        AgentDefinitionSearchQueryResult { page: None, items }
     }
 }

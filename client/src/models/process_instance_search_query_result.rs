@@ -13,21 +13,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInstanceSearchQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The matching process instances.
     #[serde(rename = "items")]
     pub items: Vec<models::ProcessInstanceResult>,
 }
 
 impl ProcessInstanceSearchQueryResult {
-    pub fn new(
-        page: models::SearchQueryPageResponse,
-        items: Vec<models::ProcessInstanceResult>,
-    ) -> ProcessInstanceSearchQueryResult {
-        ProcessInstanceSearchQueryResult {
-            page: Box::new(page),
-            items,
-        }
+    pub fn new(items: Vec<models::ProcessInstanceResult>) -> ProcessInstanceSearchQueryResult {
+        ProcessInstanceSearchQueryResult { page: None, items }
     }
 }

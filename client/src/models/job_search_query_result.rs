@@ -13,21 +13,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobSearchQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The matching jobs.
     #[serde(rename = "items")]
     pub items: Vec<models::JobSearchResult>,
 }
 
 impl JobSearchQueryResult {
-    pub fn new(
-        page: models::SearchQueryPageResponse,
-        items: Vec<models::JobSearchResult>,
-    ) -> JobSearchQueryResult {
-        JobSearchQueryResult {
-            page: Box::new(page),
-            items,
-        }
+    pub fn new(items: Vec<models::JobSearchResult>) -> JobSearchQueryResult {
+        JobSearchQueryResult { page: None, items }
     }
 }

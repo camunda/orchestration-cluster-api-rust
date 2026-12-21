@@ -24,11 +24,21 @@ pub struct EvaluatedDecisionOutputItem {
     #[serde(rename = "outputValue")]
     pub output_value: String,
     /// The ID of the matched rule.
-    #[serde(rename = "ruleId", deserialize_with = "Option::deserialize")]
-    pub rule_id: Option<String>,
+    #[serde(
+        rename = "ruleId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rule_id: Option<Option<String>>,
     /// The index of the matched rule.
-    #[serde(rename = "ruleIndex", deserialize_with = "Option::deserialize")]
-    pub rule_index: Option<i32>,
+    #[serde(
+        rename = "ruleIndex",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rule_index: Option<Option<i32>>,
 }
 
 impl EvaluatedDecisionOutputItem {
@@ -37,15 +47,13 @@ impl EvaluatedDecisionOutputItem {
         output_id: String,
         output_name: String,
         output_value: String,
-        rule_id: Option<String>,
-        rule_index: Option<i32>,
     ) -> EvaluatedDecisionOutputItem {
         EvaluatedDecisionOutputItem {
             output_id,
             output_name,
             output_value,
-            rule_id,
-            rule_index,
+            rule_id: None,
+            rule_index: None,
         }
     }
 }

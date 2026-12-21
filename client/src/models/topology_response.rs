@@ -15,47 +15,64 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TopologyResponse {
     /// A list of brokers that are part of this cluster.
-    #[serde(rename = "brokers")]
-    pub brokers: Vec<models::BrokerInfo>,
+    #[serde(default, rename = "brokers", skip_serializing_if = "Option::is_none")]
+    pub brokers: Option<Vec<models::BrokerInfo>>,
     /// The cluster Id.
-    #[serde(rename = "clusterId", deserialize_with = "Option::deserialize")]
-    pub cluster_id: Option<String>,
+    #[serde(
+        rename = "clusterId",
+        default,
+        with = "::serde_with::rust::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_id: Option<Option<String>>,
     /// The number of brokers in the cluster.
-    #[serde(rename = "clusterSize")]
-    pub cluster_size: i32,
+    #[serde(
+        default,
+        rename = "clusterSize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster_size: Option<i32>,
     /// The number of partitions are spread across the cluster.
-    #[serde(rename = "partitionsCount")]
-    pub partitions_count: i32,
+    #[serde(
+        default,
+        rename = "partitionsCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub partitions_count: Option<i32>,
     /// The configured replication factor for this cluster.
-    #[serde(rename = "replicationFactor")]
-    pub replication_factor: i32,
+    #[serde(
+        default,
+        rename = "replicationFactor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replication_factor: Option<i32>,
     /// The version of the Zeebe Gateway.
-    #[serde(rename = "gatewayVersion")]
-    pub gateway_version: String,
+    #[serde(
+        default,
+        rename = "gatewayVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gateway_version: Option<String>,
     /// ID of the last completed change
-    #[serde(rename = "lastCompletedChangeId")]
-    pub last_completed_change_id: String,
+    #[serde(
+        default,
+        rename = "lastCompletedChangeId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_completed_change_id: Option<String>,
 }
 
 impl TopologyResponse {
     /// The response of a topology request.
-    pub fn new(
-        brokers: Vec<models::BrokerInfo>,
-        cluster_id: Option<String>,
-        cluster_size: i32,
-        partitions_count: i32,
-        replication_factor: i32,
-        gateway_version: String,
-        last_completed_change_id: String,
-    ) -> TopologyResponse {
+    pub fn new() -> TopologyResponse {
         TopologyResponse {
-            brokers,
-            cluster_id,
-            cluster_size,
-            partitions_count,
-            replication_factor,
-            gateway_version,
-            last_completed_change_id,
+            brokers: None,
+            cluster_id: None,
+            cluster_size: None,
+            partitions_count: None,
+            replication_factor: None,
+            gateway_version: None,
+            last_completed_change_id: None,
         }
     }
 }

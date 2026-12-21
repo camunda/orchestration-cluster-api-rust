@@ -15,27 +15,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MatchedDecisionRuleItem {
     /// The ID of the matched rule.
-    #[serde(rename = "ruleId")]
-    pub rule_id: String,
+    #[serde(default, rename = "ruleId", skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     /// The index of the matched rule.
-    #[serde(rename = "ruleIndex")]
-    pub rule_index: i32,
+    #[serde(default, rename = "ruleIndex", skip_serializing_if = "Option::is_none")]
+    pub rule_index: Option<i32>,
     /// The evaluated decision outputs.
-    #[serde(rename = "evaluatedOutputs")]
-    pub evaluated_outputs: Vec<models::EvaluatedDecisionOutputItem>,
+    #[serde(
+        default,
+        rename = "evaluatedOutputs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evaluated_outputs: Option<Vec<models::EvaluatedDecisionOutputItem>>,
 }
 
 impl MatchedDecisionRuleItem {
     /// A decision rule that matched within this decision evaluation.
-    pub fn new(
-        rule_id: String,
-        rule_index: i32,
-        evaluated_outputs: Vec<models::EvaluatedDecisionOutputItem>,
-    ) -> MatchedDecisionRuleItem {
+    pub fn new() -> MatchedDecisionRuleItem {
         MatchedDecisionRuleItem {
-            rule_id,
-            rule_index,
-            evaluated_outputs,
+            rule_id: None,
+            rule_index: None,
+            evaluated_outputs: None,
         }
     }
 }

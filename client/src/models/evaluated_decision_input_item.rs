@@ -15,27 +15,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedDecisionInputItem {
     /// The identifier of the decision input.
-    #[serde(rename = "inputId")]
-    pub input_id: String,
+    #[serde(default, rename = "inputId", skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
     /// The name of the decision input.
-    #[serde(rename = "inputName")]
-    pub input_name: String,
+    #[serde(default, rename = "inputName", skip_serializing_if = "Option::is_none")]
+    pub input_name: Option<String>,
     /// The value of the decision input.
-    #[serde(rename = "inputValue")]
-    pub input_value: String,
+    #[serde(
+        default,
+        rename = "inputValue",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_value: Option<String>,
 }
 
 impl EvaluatedDecisionInputItem {
     /// A decision input that was evaluated within this decision evaluation.
-    pub fn new(
-        input_id: String,
-        input_name: String,
-        input_value: String,
-    ) -> EvaluatedDecisionInputItem {
+    pub fn new() -> EvaluatedDecisionInputItem {
         EvaluatedDecisionInputItem {
-            input_id,
-            input_name,
-            input_value,
+            input_id: None,
+            input_name: None,
+            input_value: None,
         }
     }
 }

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobTimeSeriesStatisticsQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The list of time-bucketed statistics items, ordered ascending by time.
     #[serde(rename = "items")]
     pub items: Vec<models::JobTimeSeriesStatisticsItem>,
@@ -22,12 +22,8 @@ pub struct JobTimeSeriesStatisticsQueryResult {
 
 impl JobTimeSeriesStatisticsQueryResult {
     pub fn new(
-        page: models::SearchQueryPageResponse,
         items: Vec<models::JobTimeSeriesStatisticsItem>,
     ) -> JobTimeSeriesStatisticsQueryResult {
-        JobTimeSeriesStatisticsQueryResult {
-            page: Box::new(page),
-            items,
-        }
+        JobTimeSeriesStatisticsQueryResult { page: None, items }
     }
 }

@@ -26,8 +26,12 @@ pub struct EvaluateDecisionResult {
     #[serde(rename = "decisionDefinitionVersion")]
     pub decision_definition_version: i32,
     /// The unique key identifying this decision evaluation.
-    #[serde(rename = "decisionEvaluationKey")]
-    pub decision_evaluation_key: Box<models::DecisionEvaluationKey>,
+    #[serde(
+        default,
+        rename = "decisionEvaluationKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_evaluation_key: Option<Box<models::DecisionEvaluationKey>>,
     /// Deprecated, please refer to `decisionEvaluationKey`.
     #[serde(rename = "decisionInstanceKey")]
     pub decision_instance_key: Box<models::DecisionInstanceKey>,
@@ -63,7 +67,6 @@ impl EvaluateDecisionResult {
         decision_definition_key: models::DecisionDefinitionKey,
         decision_definition_name: String,
         decision_definition_version: i32,
-        decision_evaluation_key: models::DecisionEvaluationKey,
         decision_instance_key: models::DecisionInstanceKey,
         decision_requirements_id: String,
         decision_requirements_key: models::DecisionRequirementsKey,
@@ -78,7 +81,7 @@ impl EvaluateDecisionResult {
             decision_definition_key: Box::new(decision_definition_key),
             decision_definition_name,
             decision_definition_version,
-            decision_evaluation_key: Box::new(decision_evaluation_key),
+            decision_evaluation_key: None,
             decision_instance_key: Box::new(decision_instance_key),
             decision_requirements_id,
             decision_requirements_key: Box::new(decision_requirements_key),

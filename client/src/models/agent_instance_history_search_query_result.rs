@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentInstanceHistorySearchQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The matching history items.
     #[serde(rename = "items")]
     pub items: Vec<models::AgentInstanceHistoryItemResult>,
@@ -22,12 +22,8 @@ pub struct AgentInstanceHistorySearchQueryResult {
 
 impl AgentInstanceHistorySearchQueryResult {
     pub fn new(
-        page: models::SearchQueryPageResponse,
         items: Vec<models::AgentInstanceHistoryItemResult>,
     ) -> AgentInstanceHistorySearchQueryResult {
-        AgentInstanceHistorySearchQueryResult {
-            page: Box::new(page),
-            items,
-        }
+        AgentInstanceHistorySearchQueryResult { page: None, items }
     }
 }

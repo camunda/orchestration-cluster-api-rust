@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CorrelatedMessageSubscriptionSearchQueryResult {
-    #[serde(rename = "page")]
-    pub page: Box<models::SearchQueryPageResponse>,
+    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
+    pub page: Option<Box<models::SearchQueryPageResponse>>,
     /// The matching correlated message subscriptions.
     #[serde(rename = "items")]
     pub items: Vec<models::CorrelatedMessageSubscriptionResult>,
@@ -22,12 +22,8 @@ pub struct CorrelatedMessageSubscriptionSearchQueryResult {
 
 impl CorrelatedMessageSubscriptionSearchQueryResult {
     pub fn new(
-        page: models::SearchQueryPageResponse,
         items: Vec<models::CorrelatedMessageSubscriptionResult>,
     ) -> CorrelatedMessageSubscriptionSearchQueryResult {
-        CorrelatedMessageSubscriptionSearchQueryResult {
-            page: Box::new(page),
-            items,
-        }
+        CorrelatedMessageSubscriptionSearchQueryResult { page: None, items }
     }
 }

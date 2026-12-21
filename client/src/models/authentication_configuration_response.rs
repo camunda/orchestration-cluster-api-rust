@@ -21,21 +21,21 @@ pub struct AuthenticationConfigurationResponse {
     #[serde(rename = "isLoginDelegated")]
     pub is_login_delegated: bool,
     /// Whether Camunda manages group membership locally, as opposed to delegating it to the identity provider via a groups claim.
-    #[serde(rename = "isCamundaGroupsEnabled")]
-    pub is_camunda_groups_enabled: bool,
+    #[serde(
+        default,
+        rename = "isCamundaGroupsEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_camunda_groups_enabled: Option<bool>,
 }
 
 impl AuthenticationConfigurationResponse {
     /// Configuration for authentication and session management.
-    pub fn new(
-        can_logout: bool,
-        is_login_delegated: bool,
-        is_camunda_groups_enabled: bool,
-    ) -> AuthenticationConfigurationResponse {
+    pub fn new(can_logout: bool, is_login_delegated: bool) -> AuthenticationConfigurationResponse {
         AuthenticationConfigurationResponse {
             can_logout,
             is_login_delegated,
-            is_camunda_groups_enabled,
+            is_camunda_groups_enabled: None,
         }
     }
 }
