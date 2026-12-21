@@ -148,15 +148,16 @@ jobs:
       - name: Detect generation drift
         id: drift
         run: |
-          # Stage new files as intent-to-add so `git diff` sees them. Without this a
+          # Stage new files as intent-to-add so the diff sees them. Without this a
           # regeneration that only adds files reports no drift, and the patch we upload
-          # silently omits every new file.
+          # silently omits every new file. Compare with HEAD, not the index: `git add -A`
+          # also stages deletions, which would hide a generated file regeneration removed.
           git add -A -N
-          if ! git diff --quiet; then
+          if ! git diff --quiet HEAD; then
             echo 'drift=true' >> "$GITHUB_OUTPUT"
             echo '::error::Regeneration from the committed spec produced changes. Run `make generate` and commit, or apply the uploaded generation-drift patch.'
-            git diff --name-only | sed 's/^/CHANGED: /'
-            git diff > _generation-drift.patch || true
+            git diff HEAD --name-status | sed 's/^/CHANGED: /'
+            git diff HEAD > _generation-drift.patch || true
           else
             echo 'drift=false' >> "$GITHUB_OUTPUT"
             echo 'No generation drift.'
