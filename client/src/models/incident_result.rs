@@ -29,7 +29,7 @@ pub struct IncidentResult {
     #[serde(default, rename = "creationTime")]
     pub creation_time: chrono::DateTime<chrono::FixedOffset>,
     /// The incident state. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
-    #[serde(default, rename = "state")]
+    #[serde(default = "default_state", rename = "state")]
     pub state: models::IncidentStateEnum,
     /// The tenant ID of the incident. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "tenantId")]
@@ -111,4 +111,8 @@ impl IncidentResult {
 
 fn default_error_type() -> models::IncidentErrorTypeEnum {
     models::IncidentErrorTypeEnum::Unspecified
+}
+
+fn default_state() -> models::IncidentStateEnum {
+    models::IncidentStateEnum::Unknown
 }
