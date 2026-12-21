@@ -603,16 +603,17 @@ class VersionSkewToleranceTest(unittest.TestCase):
         models, ctx = self._run_hook(self._model(*self._all_fields()))
         names = sorted({n for n, _ in hook_08_version_skew_tolerance._DEFAULTABLE})
         once = {n: (models / n).read_text() for n in names}
-        hook_08_version_skew_tolerance.run(ctx)
-        self.assertEqual(once, {n: (models / n).read_text() for n in names})
-        for (name, wire), note in hook_08_version_skew_tolerance._DOC_NOTES.items():
-            self.assertEqual((models / name).read_text().count(note), 1, wire)
-        # The Markdown docs must carry the note exactly once, in the Description
-        # cell of the field's row, and a second run must leave them unchanged.
+        # Snapshot the Markdown docs after the first run too, so the assertions
+        # below check what a single run produced.
         docs = ctx.client_dir / "docs"
         md_once = {f: (docs / f).read_text() for f, _ in hook_08_version_skew_tolerance._MD_DOCS.values()}
         hook_08_version_skew_tolerance.run(ctx)
+        self.assertEqual(once, {n: (models / n).read_text() for n in names})
         self.assertEqual(md_once, {f: (docs / f).read_text() for f in md_once})
+        for (name, wire), note in hook_08_version_skew_tolerance._DOC_NOTES.items():
+            self.assertEqual((models / name).read_text().count(note), 1, wire)
+        # The Markdown docs must carry the note exactly once, in the Description
+        # cell of the field's row (checked on the first run's output).
         for key, (doc_file, field) in hook_08_version_skew_tolerance._MD_DOCS.items():
             note = hook_08_version_skew_tolerance._DOC_NOTES[key]
             text = md_once[doc_file]
