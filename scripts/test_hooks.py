@@ -558,6 +558,15 @@ class VersionSkewToleranceTest(unittest.TestCase):
                     others[name].append(self._field(i, wire))
         for name, fields in others.items():
             (models / name).write_text(self._model(*fields))
+        # Seed the Markdown model docs the hook annotates, one table row each.
+        docs = tmp / "docs"
+        docs.mkdir()
+        for doc_file, field in hook_08_version_skew_tolerance._MD_DOCS.values():
+            (docs / doc_file).write_text(
+                "Name | Type | Description | Notes\n"
+                "------------ | ------------- | ------------- | -------------\n"
+                f"**{field}** | **String** | Generated doc. | \n"
+            )
         ctx = Context(client_dir=tmp, spec={}, schemas={})
         hook_08_version_skew_tolerance.run(ctx)
         return models, ctx
