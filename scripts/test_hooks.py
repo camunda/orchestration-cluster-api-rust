@@ -607,6 +607,21 @@ class VersionSkewToleranceTest(unittest.TestCase):
         self.assertEqual(once, {n: (models / n).read_text() for n in names})
         for (name, wire), note in hook_08_version_skew_tolerance._DOC_NOTES.items():
             self.assertEqual((models / name).read_text().count(note), 1, wire)
+        # The Markdown docs must carry the note exactly once, in the Description
+        # cell of the field's row, and a second run must leave them unchanged.
+        docs = ctx.client_dir / "docs"
+        md_once = {f: (docs / f).read_text() for f, _ in hook_08_version_skew_tolerance._MD_DOCS.values()}
+        hook_08_version_skew_tolerance.run(ctx)
+        self.assertEqual(md_once, {f: (docs / f).read_text() for f in md_once})
+        for key, (doc_file, field) in hook_08_version_skew_tolerance._MD_DOCS.items():
+            note = hook_08_version_skew_tolerance._DOC_NOTES[key]
+            text = md_once[doc_file]
+            self.assertEqual(text.count(note), 1, doc_file)
+            row = next(ln for ln in text.split("\n") if ln.startswith(f"**{field}**"))
+            cells = row.split(" | ")
+            self.assertEqual(len(cells), 4, row)
+            self.assertIn(note, cells[2])
+            self.assertNotIn(note, cells[0] + cells[1] + cells[3])
 
     def test_raises_when_a_declared_field_is_missing(self):
         """The defect class: an entry upstream renamed must not skip silently."""
