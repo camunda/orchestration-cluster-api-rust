@@ -41,8 +41,12 @@ pub struct ElementInstanceWaitStateResult {
     /// Wait-state-specific details, resolved by waitStateType.
     #[serde(rename = "details")]
     pub details: Box<models::WaitStateDetails>,
-    /// The date when the element instance entered this wait state. Can be null for wait states that were created before this property was introduced.
-    #[serde(rename = "startDate", deserialize_with = "Option::deserialize")]
+    /// The date when the element instance entered this wait state. Can be null for wait states that were created before this property was introduced. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "startDate",
+        deserialize_with = "Option::deserialize"
+    )]
     pub start_date: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
