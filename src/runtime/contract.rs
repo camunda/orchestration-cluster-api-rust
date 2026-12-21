@@ -593,7 +593,6 @@ impl InitiationLimiter {
 // ---------------------------------------------------------------------------------------
 
 /// `Gate_Ms'Last`: the gate clock wraps after this many milliseconds.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) const GATE_MS_LAST: u64 = 1_000_000_000;
 /// `Positive_Slots'Last` / `Slot_Count'Last`.
 #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
@@ -603,7 +602,6 @@ pub(crate) const SLOTS_LAST: u32 = 10_000;
 const GENERATION_LAST: u64 = 1_000_000_000;
 
 /// `Elapsed_Ms`: elapsed time on the wrapping gate clock.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn elapsed_ms(now: u64, since: u64) -> u64 {
     if now >= since {
         now - since
@@ -1156,6 +1154,332 @@ impl CommandSettle {
             }
             _ => ignored,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Poll machine (`poll.json`)
+// ---------------------------------------------------------------------------------------
+
+/// `Default_Poll_Interval_Ms`: empty-poll pacing and the floor of every wait.
+#[allow(dead_code)] // the worker passes its configured interval; kept for parity
+pub(crate) const DEFAULT_POLL_INTERVAL_MS: u64 = 100;
+/// `Default_Poll_Error_Base_Ms` (`activate.error-backoff` base).
+pub(crate) const DEFAULT_POLL_ERROR_BASE_MS: u64 = 2_000;
+/// `Default_Poll_Error_Cap_Ms` (`activate.error-backoff` cap).
+pub(crate) const DEFAULT_POLL_ERROR_CAP_MS: u64 = 60_000;
+/// `Poll_Ms'Last`: the largest wait the poll and auth machines hand out.
+pub(crate) const POLL_MS_LAST: u64 = 600_000;
+/// `Error_Streak'Last`: the saturating streak counter's ceiling.
+const ERROR_STREAK_LAST: u32 = 100;
+
+/// `Activate_Error_Class`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivateErrorClass {
+    Transient,
+    Auth,
+}
+
+/// `Classify_Activate_Error`: 401 / 403 are auth rejections, anything else is transient.
+pub(crate) fn classify_activate_error(status: i32) -> ActivateErrorClass {
+    if status == 401 || status == 403 {
+        ActivateErrorClass::Auth
+    } else {
+        ActivateErrorClass::Transient
+    }
+}
+
+/// `Poll_Event_Kind` with its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollEvent {
+    ActivateOk {
+        n_jobs: u32,
+    },
+    ActivateError {
+        class: ActivateErrorClass,
+    },
+    #[allow(dead_code)] // the adapter sleeps the drawn delay; replayed by the golden traces
+    Tick {
+        elapsed_ms: u64,
+    },
+}
+
+/// `Poll_Pacing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollPacing {
+    Immediate,
+    Empty,
+    Error,
+    AuthHold,
+}
+
+/// `Poll_Output`: the next delay as a range; the adapter draws uniformly in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollOutput {
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub pacing: PollPacing,
+    pub ready: bool,
+}
+
+/// `Poll_State`: one worker's activation pacing (`activate.error-backoff`,
+/// `activate.backoff-reset`, `activate.empty-pacing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollState {
+    pub(crate) error_base_ms: u64,
+    pub(crate) error_cap_ms: u64,
+    pub(crate) poll_interval_ms: u64,
+    pub(crate) streak: u32,
+    pub(crate) backoff_ms: u64,
+    pub(crate) pacing: PollPacing,
+    pub(crate) wait_min_ms: u64,
+    pub(crate) wait_max_ms: u64,
+}
+
+/// `Jitter_Min`: equal jitter, half fixed, half random.
+fn jitter_min(d: u64) -> u64 {
+    d - d / 2
+}
+
+/// `Floored`.
+fn floored(d: u64, floor: u64) -> u64 {
+    d.max(floor)
+}
+
+impl PollState {
+    /// `Make_Poll`. Out-of-range settings are clamped into the Ada subtypes
+    /// (`Positive_Ms`, `Poll_Ms`) so the state predicate `base <= cap` always holds.
+    pub fn new(poll_interval_ms: u64, error_base_ms: u64, error_cap_ms: u64) -> Self {
+        let error_cap_ms = error_cap_ms.clamp(1, MAX_DELAY_MS);
+        let error_base_ms = error_base_ms.clamp(1, error_cap_ms);
+        PollState {
+            error_base_ms,
+            error_cap_ms,
+            poll_interval_ms: poll_interval_ms.min(POLL_MS_LAST),
+            streak: 0,
+            backoff_ms: 0,
+            pacing: PollPacing::Immediate,
+            wait_min_ms: 0,
+            wait_max_ms: 0,
+        }
+    }
+
+    /// `Poll_Step`.
+    pub fn step(&mut self, event: PollEvent) -> PollOutput {
+        let floor = self.poll_interval_ms;
+        match event {
+            PollEvent::Tick { elapsed_ms } => {
+                return PollOutput {
+                    min_ms: self.wait_min_ms,
+                    max_ms: self.wait_max_ms,
+                    pacing: self.pacing,
+                    ready: elapsed_ms >= self.wait_min_ms,
+                };
+            }
+            PollEvent::ActivateOk { n_jobs } => {
+                self.streak = 0;
+                self.backoff_ms = 0;
+                if n_jobs == 0 {
+                    self.pacing = PollPacing::Empty;
+                    self.wait_min_ms = floor;
+                    self.wait_max_ms = floor;
+                } else {
+                    self.pacing = PollPacing::Immediate;
+                    self.wait_min_ms = 0;
+                    self.wait_max_ms = 0;
+                }
+            }
+            PollEvent::ActivateError {
+                class: ActivateErrorClass::Auth,
+            } => {
+                self.pacing = PollPacing::AuthHold;
+                self.wait_min_ms = floor;
+                self.wait_max_ms = floor;
+            }
+            PollEvent::ActivateError {
+                class: ActivateErrorClass::Transient,
+            } => {
+                let next = if self.streak == 0 {
+                    self.error_base_ms
+                } else if self.backoff_ms > self.error_cap_ms / 2 {
+                    self.error_cap_ms
+                } else {
+                    2 * self.backoff_ms
+                };
+                if self.streak < ERROR_STREAK_LAST {
+                    self.streak += 1;
+                }
+                self.backoff_ms = next;
+                self.pacing = PollPacing::Error;
+                self.wait_min_ms = floored(jitter_min(next), floor);
+                self.wait_max_ms = floored(next, floor);
+            }
+        }
+        PollOutput {
+            min_ms: self.wait_min_ms,
+            max_ms: self.wait_max_ms,
+            pacing: self.pacing,
+            ready: self.wait_min_ms == 0,
+        }
+    }
+}
+
+/// `Should_Repoll`: activate again once at least `max(1, capacity / 4)` slots are free.
+#[allow(dead_code)] // the worker waits on `activation_floor` directly; replayed by the traces
+pub(crate) fn should_repoll(s: &SlotState) -> bool {
+    !s.stopped && s.free_slots() >= activation_floor(s.capacity)
+}
+
+// ---------------------------------------------------------------------------------------
+// Client-scoped auth backoff (`auth.json`)
+// ---------------------------------------------------------------------------------------
+
+/// `Default_Auth_Base_Ms` (`activate.auth-backoff` base).
+pub(crate) const DEFAULT_AUTH_BASE_MS: u64 = 2_000;
+/// `Default_Auth_Cap_Ms` (`activate.auth-backoff` cap).
+pub(crate) const DEFAULT_AUTH_CAP_MS: u64 = 60_000;
+
+/// `Auth_Event_Kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthEvent {
+    Rejected,
+    RequestOk,
+    TransientError,
+    Probe,
+    #[allow(dead_code)] // reminder logging is off (`reminderMs = 0`); replayed by the traces
+    Tick,
+}
+
+/// `Auth_Output`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthOutput {
+    pub probe_allowed: bool,
+    pub log_rejected: bool,
+    pub log_recovered: bool,
+    pub log_reminder: bool,
+    /// How long until the window reopens (0 when not rejected).
+    pub wait_ms: u64,
+}
+
+/// `Auth_Backoff_State`: one "credentials rejected" state per client, shared by all of
+/// its workers. At most one activation probe per window; any successful request clears
+/// it; the window doubles from `base_ms` up to `cap_ms`, without jitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthBackoff {
+    pub(crate) base_ms: u64,
+    pub(crate) cap_ms: u64,
+    pub(crate) reminder_ms: u64,
+    pub(crate) is_rejected: bool,
+    pub(crate) streak: u32,
+    pub(crate) window_ms: u64,
+    pub(crate) window_start_ms: u64,
+    pub(crate) probe_taken: bool,
+    pub(crate) last_log_ms: u64,
+}
+
+impl Default for AuthBackoff {
+    fn default() -> Self {
+        Self::new(DEFAULT_AUTH_BASE_MS, DEFAULT_AUTH_CAP_MS, 0)
+    }
+}
+
+impl AuthBackoff {
+    /// `Make_Auth_Backoff`. Out-of-range settings are clamped into the Ada subtypes.
+    pub fn new(base_ms: u64, cap_ms: u64, reminder_ms: u64) -> Self {
+        let cap_ms = cap_ms.clamp(1, MAX_DELAY_MS);
+        AuthBackoff {
+            base_ms: base_ms.clamp(1, cap_ms),
+            cap_ms,
+            reminder_ms: reminder_ms.min(POLL_MS_LAST),
+            is_rejected: false,
+            streak: 0,
+            window_ms: 0,
+            window_start_ms: 0,
+            probe_taken: false,
+            last_log_ms: 0,
+        }
+    }
+
+    /// Whether the credentials are currently held as rejected.
+    pub fn is_rejected(&self) -> bool {
+        self.is_rejected
+    }
+
+    /// `Auth_Step`. `now_ms` is on the wrapping gate clock (`0 ..= GATE_MS_LAST`).
+    pub fn step(&mut self, event: AuthEvent, now_ms: u64) -> AuthOutput {
+        let was = self.is_rejected;
+        let mut out = AuthOutput {
+            probe_allowed: true,
+            log_rejected: false,
+            log_recovered: false,
+            log_reminder: false,
+            wait_ms: 0,
+        };
+        match event {
+            AuthEvent::Rejected => {
+                if !self.is_rejected {
+                    *self = AuthBackoff {
+                        is_rejected: true,
+                        streak: 1,
+                        window_ms: self.base_ms,
+                        window_start_ms: now_ms,
+                        probe_taken: true,
+                        last_log_ms: now_ms,
+                        ..*self
+                    };
+                } else {
+                    self.window_ms = if self.window_ms > self.cap_ms / 2 {
+                        self.cap_ms
+                    } else {
+                        2 * self.window_ms
+                    };
+                    if self.streak < ERROR_STREAK_LAST {
+                        self.streak += 1;
+                    }
+                    self.window_start_ms = now_ms;
+                    self.probe_taken = true;
+                }
+            }
+            AuthEvent::RequestOk => {
+                let last_log_ms = if was { now_ms } else { self.last_log_ms };
+                *self = AuthBackoff {
+                    last_log_ms,
+                    ..AuthBackoff::new(self.base_ms, self.cap_ms, self.reminder_ms)
+                };
+            }
+            AuthEvent::TransientError => {}
+            AuthEvent::Probe => {
+                if self.is_rejected {
+                    if !self.probe_taken
+                        || elapsed_ms(now_ms, self.window_start_ms) >= self.window_ms
+                    {
+                        self.window_start_ms = now_ms;
+                        self.probe_taken = true;
+                    } else {
+                        out.probe_allowed = false;
+                    }
+                }
+            }
+            AuthEvent::Tick => {
+                if self.is_rejected
+                    && self.reminder_ms > 0
+                    && elapsed_ms(now_ms, self.last_log_ms) >= self.reminder_ms
+                {
+                    self.last_log_ms = now_ms;
+                    out.log_reminder = true;
+                }
+            }
+        }
+        if event != AuthEvent::Probe {
+            out.probe_allowed = !self.is_rejected;
+        }
+        out.log_rejected = self.is_rejected && !was;
+        out.log_recovered = was && !self.is_rejected;
+        if self.is_rejected {
+            let e = elapsed_ms(now_ms, self.window_start_ms);
+            out.wait_ms = self.window_ms.saturating_sub(e);
+        }
+        out
     }
 }
 

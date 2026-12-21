@@ -159,6 +159,84 @@ impl CreateProcessInstanceOptions {
     }
 }
 
+/// The adapter around the kernel's client-scoped [`AuthBackoff`](super::contract::AuthBackoff):
+/// a mutex, and the epoch that maps the client's monotonic clock onto the kernel's
+/// wrapping millisecond clock.
+#[derive(Debug)]
+struct AuthBackoffGate {
+    state: std::sync::Mutex<super::contract::AuthBackoff>,
+    epoch: tokio::time::Instant,
+    /// Woken when a rejection clears, so workers sleeping out an auth window resume.
+    recovered: tokio::sync::Notify,
+}
+
+/// The outcome of an activation attempt under the auth admission check.
+#[derive(Debug)]
+pub(crate) enum Activation<T> {
+    /// Admitted and sent.
+    Ran(T),
+    /// The client's credentials are held as rejected and this window's probe is taken:
+    /// nothing was sent. Retry after `wait_ms` (or on recovery).
+    AuthHeld { wait_ms: u64 },
+    /// Sent and rejected with 401/403. The rejection was recorded on the client-scoped
+    /// auth window *before* the backpressure permit was released, so an activation queued
+    /// behind that permit sees the window closed. `auth` is that single step's decision.
+    Rejected {
+        error: CamundaError,
+        auth: super::contract::AuthOutput,
+    },
+}
+
+impl AuthBackoffGate {
+    fn new(epoch: tokio::time::Instant) -> Self {
+        Self {
+            state: std::sync::Mutex::new(super::contract::AuthBackoff::default()),
+            epoch,
+            recovered: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// `now` on the kernel's wrapping gate clock (`0 ..= GATE_MS_LAST`).
+    fn now_ms(&self, now: tokio::time::Instant) -> u64 {
+        let ms = now.saturating_duration_since(self.epoch).as_millis();
+        (ms % (u128::from(super::contract::GATE_MS_LAST) + 1)) as u64
+    }
+
+    /// The clock is read while the state mutex is held, so timestamps reach the machine
+    /// in transition order (a stale earlier reading would look like a clock wrap).
+    fn step(
+        &self,
+        event: super::contract::AuthEvent,
+        clock: &dyn Clock,
+    ) -> super::contract::AuthOutput {
+        let out = {
+            let mut st = self.state.lock().unwrap();
+            let now_ms = self.now_ms(clock.now());
+            st.step(event, now_ms)
+        };
+        if out.log_recovered {
+            tracing::info!("credentials accepted again; activation resumed");
+            self.recovered.notify_waiters();
+        }
+        out
+    }
+
+    /// `Request_Ok`. Stepping a machine that is not rejected changes nothing, so only a
+    /// rejected one is stepped.
+    fn request_ok(&self, clock: &dyn Clock) {
+        let mut st = self.state.lock().unwrap();
+        if st.is_rejected() {
+            let now_ms = self.now_ms(clock.now());
+            let out = st.step(super::contract::AuthEvent::RequestOk, now_ms);
+            drop(st);
+            if out.log_recovered {
+                tracing::info!("credentials accepted again; activation resumed");
+                self.recovered.notify_waiters();
+            }
+        }
+    }
+}
+
 /// The primary entry point of the SDK.
 ///
 /// A `CamundaClient` is cheap to clone — clones share the same configuration,
@@ -178,6 +256,9 @@ pub struct CamundaClient {
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
     ledger: super::command_ledger::CommandLedger,
+    /// The client-scoped "credentials rejected" state (`activate.auth-backoff`), shared by
+    /// every worker of this client and cleared by any successful request.
+    auth_backoff: Arc<AuthBackoffGate>,
     /// Whether `http` reports followed redirects (the SDK built it with
     /// [`observed_redirect_policy`]). A caller-supplied client may follow redirects
     /// unobserved, so its connect failures are never known to be pre-dispatch.
@@ -252,6 +333,7 @@ impl CamundaClient {
         };
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
+        let auth_backoff = Arc::new(AuthBackoffGate::new(clock.now()));
         let bp = Arc::new(BackpressureManager::new(
             config.backpressure_profile,
             clock.clone(),
@@ -271,8 +353,31 @@ impl CamundaClient {
             clock,
             random: options.random.unwrap_or_else(random::live_random),
             ledger: Default::default(),
+            auth_backoff,
             observes_redirects,
         })
+    }
+
+    /// Apply one event to the client-scoped auth backoff machine
+    /// ([`contract::AuthBackoff`](super::contract::AuthBackoff)) at the clock's current time.
+    pub(crate) fn auth_backoff_step(
+        &self,
+        event: super::contract::AuthEvent,
+    ) -> super::contract::AuthOutput {
+        self.auth_backoff.step(event, self.clock.as_ref())
+    }
+
+    /// A future that completes when the client's credentials rejection clears. Create
+    /// (and `enable`) it before observing the auth state so a recovery in between is
+    /// not missed.
+    pub(crate) fn auth_recovered(&self) -> tokio::sync::futures::Notified<'_> {
+        self.auth_backoff.recovered.notified()
+    }
+
+    /// `Request_Ok` on the auth backoff: any successful request clears a credentials
+    /// rejection for every worker of this client.
+    fn record_request_ok(&self) {
+        self.auth_backoff.request_ok(self.clock.as_ref());
     }
 
     pub(crate) fn command_ledger(&self) -> &super::command_ledger::CommandLedger {
@@ -344,7 +449,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -370,7 +478,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -392,7 +503,10 @@ impl CamundaClient {
         let _permit = self.bp.acquire_guard().await?;
         let result = op.await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -403,22 +517,70 @@ impl CamundaClient {
     /// and outcome tracking apply, but the gate's backoff-at-floor sleep does not — the
     /// poll loop has already waited its own `activate.error-backoff` delay.
     /// Without `skip_backoff` it behaves exactly like `guarded_once`.
+    #[cfg(test)]
     async fn guarded_activation<T, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let _permit = if skip_backoff {
+        match self.admitted_activation(skip_backoff, false, op).await? {
+            Activation::Ran(v) => Ok(v),
+            Activation::AuthHeld { .. } | Activation::Rejected { .. } => {
+                unreachable!("auth admission was not requested")
+            }
+        }
+    }
+
+    /// Wait for a backpressure permit, then (when `auth_probe`) take the client-scoped
+    /// `activate.auth-backoff` probe *after* that wait, so an activation queued behind the
+    /// permit never dispatches on admission that went stale while it waited. A denied
+    /// probe releases the permit and returns [`Activation::AuthHeld`] without running `op`.
+    async fn admitted_activation<T, Fut>(
+        &self,
+        skip_backoff: bool,
+        auth_probe: bool,
+        op: Fut,
+    ) -> Result<Activation<T>>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let permit = if skip_backoff {
             self.bp.acquire_guard_without_backoff().await?
         } else {
             self.bp.acquire_guard().await?
         };
+        if auth_probe {
+            let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
+            if !probe.probe_allowed {
+                drop(permit);
+                return Ok(Activation::AuthHeld {
+                    wait_ms: probe.wait_ms,
+                });
+            }
+        }
         let result = op.await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
-        result
+        match result {
+            Ok(v) => Ok(Activation::Ran(v)),
+            Err(error)
+                if auth_probe
+                    && super::job_worker::classify_poll_error(&error)
+                        == super::contract::ActivateErrorClass::Auth =>
+            {
+                // Record the rejection while still holding the permit, so no activation
+                // queued behind it can be admitted on the stale (open) window.
+                let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
+                drop(permit);
+                Ok(Activation::Rejected { error, auth })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Run a job command (complete / fail / throw error) under the job-command retry rule
@@ -647,7 +809,10 @@ impl CamundaClient {
         )
         .await;
         match &result {
-            Ok(_) => self.bp.record_healthy_hint(),
+            Ok(_) => {
+                self.record_request_ok();
+                self.bp.record_healthy_hint();
+            }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
@@ -799,7 +964,9 @@ impl CamundaClient {
         let params = process_instance_api::GetProcessInstanceParams {
             process_instance_key: process_instance_key.to_string(),
         };
-        Ok(process_instance_api::get_process_instance(&cfg, params).await?)
+        let out = process_instance_api::get_process_instance(&cfg, params).await?;
+        self.record_request_ok();
+        Ok(out)
     }
 
     /// Cancel a running process instance by key.
@@ -1192,9 +1359,9 @@ impl CamundaClient {
         &self,
         mut request: models::JobActivationRequest,
         after_error_backoff: bool,
-    ) -> Result<models::JobActivationResult> {
+    ) -> Result<Activation<models::JobActivationResult>> {
         apply_default_job_tenants(&mut request, &self.config);
-        self.guarded_activation(after_error_backoff, async move {
+        self.admitted_activation(after_error_backoff, true, async move {
             // A transport failure fetching the OAuth token never sent an activation, so it
             // must not grow the transient activation streak: report it as an auth failure.
             // Configuration errors (and every other error) pass through unchanged.
@@ -1273,6 +1440,9 @@ impl CamundaClient {
                 let (result, redirected) =
                     observe_redirects(job_api::complete_job(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1335,6 +1505,9 @@ impl CamundaClient {
                 };
                 let (result, redirected) = observe_redirects(job_api::fail_job(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1400,6 +1573,9 @@ impl CamundaClient {
                 let (result, redirected) =
                     observe_redirects(job_api::throw_job_error(&cfg, params)).await;
                 let result = result.map_err(CamundaError::from);
+                if result.is_ok() {
+                    self.record_request_ok();
+                }
                 let pre_dispatch_known = self.observes_redirects && !redirected;
                 settle_pending(pending, &result, pre_dispatch_known);
                 finish_attempt(result, pre_dispatch_known)
@@ -1418,7 +1594,9 @@ impl CamundaClient {
     /// miss its probe's deadline and be rejected with a 404.
     pub async fn answer_probe(&self, params: probe_api::AnswerProbeParams) -> Result<()> {
         let cfg = self.configuration().await?;
-        Ok(probe_api::answer_probe(&cfg, params).await?)
+        probe_api::answer_probe(&cfg, params).await?;
+        self.record_request_ok();
+        Ok(())
     }
 
     // --- Job workers --------------------------------------------------------
@@ -2416,6 +2594,90 @@ mod tests {
     // Capturing it before `guarded_once` meant a request queued behind a capped gate could
     // send a token that expired while it waited. We prove the ordering generically at the
     // `guarded_once` seam: with the only permit held, the op future must not be polled.
+    // An activation queued behind the backpressure permit must take its auth probe after
+    // the wait: a rejection opened meanwhile holds it without dispatching.
+    #[tokio::test]
+    async fn activation_admission_is_checked_after_the_permit_wait() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        let hold = client.bp.acquire_guard_without_backoff().await.unwrap();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation(true, true, async move {
+                ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<u8, CamundaError>(7)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        client.auth_backoff_step(super::super::contract::AuthEvent::Rejected);
+        drop(hold);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::AuthHeld { wait_ms } if wait_ms > 0));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A 401/403 is recorded on the auth window before the permit is released, so an
+    // activation queued behind that permit is held instead of dispatching.
+    #[tokio::test]
+    async fn rejection_is_recorded_before_a_queued_activation_is_admitted() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let c1 = client.clone();
+        let first = tokio::spawn(async move {
+            c1.admitted_activation(true, true, async move {
+                let _ = go_rx.await;
+                Err::<u8, CamundaError>(CamundaError::auth("401"))
+            })
+            .await
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation(true, true, async move {
+                ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<u8, CamundaError>(7)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        go_tx.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        assert!(matches!(first, Activation::Rejected { auth, .. } if auth.wait_ms > 0));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::AuthHeld { wait_ms } if wait_ms > 0));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A success that clears a rejection wakes workers waiting out the auth window.
+    #[tokio::test]
+    async fn auth_recovery_wakes_waiters() {
+        let client = client_with_tenant(None);
+        let recovered = client.auth_recovered();
+        tokio::pin!(recovered);
+        recovered.as_mut().enable();
+        client.auth_backoff_step(super::super::contract::AuthEvent::Rejected);
+        client.record_request_ok();
+        tokio::time::timeout(std::time::Duration::from_secs(1), recovered)
+            .await
+            .expect("recovery must notify auth waiters");
+    }
+
     // The worker poll loop owns its retry delay: the activation path must take a free
     // permit without adding the gate's backoff-at-floor sleep (#346).
     #[tokio::test(flavor = "current_thread")]
