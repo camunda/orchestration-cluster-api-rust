@@ -32,10 +32,14 @@ pub struct CreateProcessInstanceResult {
     #[serde(rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
+    #[serde(default, rename = "tags")]
     pub tags: Vec<String>,
     /// Business id as provided on creation.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
     /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN. Also empty when an older server (e.g. 8.10.x) omits the field, even if the BPMN defines a name, so an empty value does not prove the process is unnamed.
     #[serde(default, rename = "processName")]
