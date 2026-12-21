@@ -749,6 +749,38 @@ class VersionSkewToleranceTest(unittest.TestCase):
         )
         self.assertIn("fn default_extra() -> models::EventEnum {\n    models::EventEnum::Unspecified\n}", out)
 
+    def test_an_omitted_enum_without_unspecified_takes_unknown(self):
+        enum_rs = (
+            "pub enum StateEnum {\n"
+            '    #[serde(rename = "ACTIVE")]\n    Active,\n'
+            '    #[serde(rename = "UNKNOWN")]\n    Unknown,\n}\n'
+        )
+        schemas_enum = {"type": "string", "enum": ["ACTIVE", "UNKNOWN"]}
+        out = self._run_with_extra(
+            "models::StateEnum", {"allOf": [schemas_enum]}, {"state_enum.rs": enum_rs}
+        )
+        self.assertIn("fn default_extra() -> models::StateEnum {\n    models::StateEnum::Unknown\n}", out)
+
+    def test_collects_and_resolves_properties_of_inline_allof_branches(self):
+        schemas = {
+            "Batch": {
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {"created": {"type": "integer", "default": 7}},
+                        "x-properties-added-in-version": [
+                            {"propertyName": "created", "addedInVersionOverride": "8.7"}
+                        ],
+                    }
+                ]
+            }
+        }
+        self.assertEqual(self._HOOK.version_added_properties(schemas), {"Batch": {"created": "8.7"}})
+        self.assertEqual(
+            self._HOOK.property_schema(schemas, "Batch", "created"),
+            {"type": "integer", "default": 7},
+        )
+
     def test_a_plain_field_keeps_the_type_default(self):
         out = self._run_with_extra("String", {"type": "string"})
         self.assertRegex(self._args(out, "extra"), r"^default, ")

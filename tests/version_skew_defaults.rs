@@ -26,3 +26,19 @@ fn deserializes_authenticated_user_without_is_anonymous() {
         "absent isAnonymous must default to false"
     );
 }
+
+#[test]
+fn an_omitted_incident_state_is_unknown_not_active() {
+    use camunda_orchestration_sdk::models::{IncidentResult, IncidentStateEnum};
+    let incident: IncidentResult = serde_json::from_value(serde_json::json!({}))
+        .expect("an incident without version-added fields must deserialize");
+    assert_eq!(incident.state, IncidentStateEnum::Unknown);
+}
+
+#[test]
+fn deserializes_document_batch_response_without_inline_allof_fields() {
+    use camunda_orchestration_sdk::models::DocumentCreationBatchResponse;
+    let batch: DocumentCreationBatchResponse = serde_json::from_value(serde_json::json!({}))
+        .expect("inline allOf version-added fields must be defaulted");
+    assert!(batch.created_documents.is_empty() && batch.failed_documents.is_empty());
+}

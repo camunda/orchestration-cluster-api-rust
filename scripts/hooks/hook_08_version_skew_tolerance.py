@@ -17,10 +17,10 @@ the wire, with no hand-maintained list:
   default (empty string / collection, zero, `false`, ...). Where that default would look
   like real data, the field gets `#[serde(default = "default_<field>")]` instead: the
   spec's own `default` (a user-task priority of 50, not 0), or an enum's `UNSPECIFIED`
-  variant (not its first real value). The Rust type stays as generated, so the public
+  (else `UNKNOWN`) variant (not its first real value). The Rust type stays as generated, so the public
   API is unchanged.
 
-Properties inherited through `allOf` apply to every schema that inherits them, because
+Properties listed on `allOf` parents or inline `allOf` branches apply to every schema that inherits them, because
 the generator flattens `allOf` parents into each child struct. A newly defaulted field
 also gets a doc note (Rustdoc and the Markdown model docs) saying the default can stand
 for "the server omitted it".
@@ -67,6 +67,8 @@ def version_added_properties(schemas: dict) -> dict[str, dict[str, str]]:
         for sub in schema.get("allOf") or []:
             if isinstance(sub, dict) and sub.get("$ref"):
                 out.update(effective(ref_name(sub["$ref"]), seen | {name}))
+            elif isinstance(sub, dict):
+                out.update(_own_added(sub))  # an inline `allOf` branch
         out.update(_own_added(schema))
         return out
 
@@ -131,19 +133,25 @@ def _resolve(schemas: dict, schema, seen: frozenset = frozenset()):
 def property_schema(schemas: dict, schema_name: str, wire_name: str) -> dict:
     """The property schema of `wire_name` in `schema_name`, looked up through `allOf`."""
 
-    def find(name: str, seen: frozenset):
-        schema = schemas.get(name)
-        if not isinstance(schema, dict) or name in seen:
+    def search(schema, seen: frozenset):
+        if not isinstance(schema, dict):
             return None
         prop = (schema.get("properties") or {}).get(wire_name)
         if isinstance(prop, dict):
             return prop
         for sub in schema.get("allOf") or []:
             if isinstance(sub, dict) and sub.get("$ref"):
-                found = find(ref_name(sub["$ref"]), seen | {name})
-                if found is not None:
-                    return found
+                found = find(ref_name(sub["$ref"]), seen)
+            else:
+                found = search(sub, seen)  # an inline `allOf` branch
+            if found is not None:
+                return found
         return None
+
+    def find(name: str, seen: frozenset):
+        if name in seen:
+            return None
+        return search(schemas.get(name), seen | {name})
 
     return find(schema_name, frozenset()) or {}
 
@@ -180,7 +188,7 @@ def _enum_variant(models_dir, ty: str, wire_value: str) -> str | None:
 def default_expr(ctx: Context, schema_name: str, wire_name: str, ty: str) -> str | None:
     """A Rust expression for the value an omitted field should take, when the type's
     `Default` would look like real data: the spec's `default` (e.g. a priority of 50,
-    not 0), or an enum's `UNSPECIFIED` variant (not its first real value). `None` means
+    not 0), or an enum's `UNSPECIFIED` (else `UNKNOWN`) variant (not its first real value). `None` means
     the type's `Default` is the right neutral value."""
     ty = ty.strip().rstrip(",").strip()
     default, enum = _spec_default(ctx.schemas, property_schema(ctx.schemas, schema_name, wire_name))
@@ -191,8 +199,9 @@ def default_expr(ctx: Context, schema_name: str, wire_name: str, ty: str) -> str
     if ty.startswith("models::") and enum:
         if isinstance(default, str) and default in enum:
             return _enum_variant(ctx.models_dir, ty, default)
-        if "UNSPECIFIED" in enum:
-            return _enum_variant(ctx.models_dir, ty, "UNSPECIFIED")
+        for neutral in ("UNSPECIFIED", "UNKNOWN"):
+            if neutral in enum:
+                return _enum_variant(ctx.models_dir, ty, neutral)
     return None
 
 

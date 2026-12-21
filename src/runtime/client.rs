@@ -1050,7 +1050,8 @@ impl CamundaClient {
     /// Search variables and deserialize each variable's JSON `value` into a typed `T`.
     ///
     /// Returns the deserialized values in result order; variables whose `value` is absent
-    /// are skipped.
+    /// are skipped. A server that predates `value` omits it, and it then deserializes to
+    /// an empty string, which is never valid JSON; such variables are skipped too.
     pub async fn search_variables_as<T: serde::de::DeserializeOwned>(
         &self,
         request: models::VariableSearchQuery,
@@ -1058,6 +1059,9 @@ impl CamundaClient {
         let result = self.search_variables(request).await?;
         let mut out = Vec::with_capacity(result.items.len());
         for item in result.items {
+            if item.value.is_empty() {
+                continue;
+            }
             let parsed: T =
                 serde_json::from_str(&item.value).map_err(CamundaError::Serialization)?;
             out.push(parsed);
