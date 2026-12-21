@@ -2802,6 +2802,68 @@ mod tests {
         );
     }
 
+    /// `search_variables_as` skips a variable whose `value` was omitted (an older
+    /// server), but still decodes the JSON texts `""` and `null`, in result order.
+    #[tokio::test]
+    async fn search_variables_as_skips_omitted_values_and_keeps_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut req = Vec::new();
+            let head_end = loop {
+                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break req.len();
+                }
+                req.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap_or(0);
+            while req.len() < head_end + len {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = concat!(
+                r#"{"items":["#,
+                r#"{"name":"missing"},"#,
+                r#"{"name":"empty","value":"\"\""},"#,
+                r#"{"name":"null","value":"null"}"#,
+                r#"]}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE"),
+        )
+        .expect("client builds");
+        let values: Vec<Option<String>> = client
+            .search_variables_as(models::VariableSearchQuery::default())
+            .await
+            .expect("search succeeds");
+        server.await.unwrap();
+        assert_eq!(values, vec![Some(String::new()), None]);
+    }
+
     /// `BEARER` without a token fails at client construction.
     #[test]
     fn bearer_strategy_without_token_fails_client_construction() {

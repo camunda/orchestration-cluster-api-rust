@@ -563,14 +563,24 @@ class VersionSkewToleranceTest(unittest.TestCase):
 
     @staticmethod
     def _spec(schemas: dict) -> dict:
-        """`WidgetResult` (and any `*Result`) is a response; everything else request-only."""
+        """`*Result` schemas are responses; `*Request` schemas are request bodies."""
         ok = {
             n: {"content": {"application/json": {"schema": {"$ref": f"#/components/schemas/{n}"}}}}
             for n in schemas
             if n.endswith("Result")
         }
+        op: dict = {"responses": ok}
+        requests = [n for n in schemas if n.endswith("Request")]
+        if requests:
+            op["requestBody"] = {
+                "content": {
+                    "application/json": {
+                        "schema": {"oneOf": [{"$ref": f"#/components/schemas/{n}"} for n in requests]}
+                    }
+                }
+            }
         return {
-            "paths": {"/widgets": {"post": {"responses": ok}}},
+            "paths": {"/widgets": {"post": op}},
             "components": {"schemas": schemas},
         }
 
@@ -642,8 +652,29 @@ class VersionSkewToleranceTest(unittest.TestCase):
         schemas["WidgetRequest"] = {
             "x-properties-added-in-version": [{"propertyName": "versionTag", "addedInVersion": "8.11"}]
         }
-        tmp_models, _ = self._run(schemas=schemas)  # no widget_request.rs: not even looked up
-        self.assertFalse((tmp_models / "widget_request.rs").exists())
+        spec = self._spec(schemas)
+        # The fixture really is referenced, from the operation's request body.
+        self.assertIn("requestBody", spec["paths"]["/widgets"]["post"])
+        self.assertNotIn("WidgetRequest", self._HOOK.response_schemas(spec))
+        self.assertNotIn("WidgetRequest", self._HOOK.response_version_added_properties(spec))
+        request_rs = (
+            "pub struct WidgetRequest {\n"
+            '    #[serde(rename = "versionTag")]\n'
+            "    pub version_tag: String,\n"
+            "}\n"
+        )
+        tmp = Path(tempfile.mkdtemp())
+        models = tmp / "src" / "models"
+        models.mkdir(parents=True)
+        (models / "widget_result.rs").write_text(self._WIDGET)
+        (models / "base.rs").write_text(
+            'pub struct Base {\n    #[serde(rename = "page")]\n    pub page: Box<models::Page>,\n}\n'
+        )
+        (models / "widget_request.rs").write_text(request_rs)
+        (tmp / "docs").mkdir()
+        self._HOOK.run(Context(client_dir=tmp, spec=spec, schemas=schemas))
+        self.assertEqual((models / "widget_request.rs").read_text(), request_rs)
+        self.assertIn("default", self._args((models / "widget_result.rs").read_text(), "processName"))
 
     def test_defaults_every_listed_required_field(self):
         models, _ = self._run()
