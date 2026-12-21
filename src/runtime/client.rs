@@ -178,6 +178,13 @@ pub(crate) enum Activation<T> {
     /// The client's credentials are held as rejected and this window's probe is taken:
     /// nothing was sent. Retry after `wait_ms` (or on recovery).
     AuthHeld { wait_ms: u64 },
+    /// Sent and rejected with 401/403. The rejection was recorded on the client-scoped
+    /// auth window *before* the backpressure permit was released, so an activation queued
+    /// behind that permit sees the window closed. `auth` is that single step's decision.
+    Rejected {
+        error: CamundaError,
+        auth: super::contract::AuthOutput,
+    },
 }
 
 impl AuthBackoffGate {
@@ -517,7 +524,9 @@ impl CamundaClient {
     {
         match self.admitted_activation(skip_backoff, false, op).await? {
             Activation::Ran(v) => Ok(v),
-            Activation::AuthHeld { .. } => unreachable!("auth admission was not requested"),
+            Activation::AuthHeld { .. } | Activation::Rejected { .. } => {
+                unreachable!("auth admission was not requested")
+            }
         }
     }
 
@@ -548,7 +557,6 @@ impl CamundaClient {
                 });
             }
         }
-        let _permit = permit;
         let result = op.await;
         match &result {
             Ok(_) => {
@@ -558,7 +566,21 @@ impl CamundaClient {
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
             Err(_) => {}
         }
-        result.map(Activation::Ran)
+        match result {
+            Ok(v) => Ok(Activation::Ran(v)),
+            Err(error)
+                if auth_probe
+                    && super::job_worker::classify_poll_error(&error)
+                        == super::contract::ActivateErrorClass::Auth =>
+            {
+                // Record the rejection while still holding the permit, so no activation
+                // queued behind it can be admitted on the stale (open) window.
+                let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
+                drop(permit);
+                Ok(Activation::Rejected { error, auth })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Run a job command (complete / fail / throw error) under the job-command retry rule
@@ -2588,6 +2610,47 @@ mod tests {
         tokio::task::yield_now().await;
         client.auth_backoff_step(super::super::contract::AuthEvent::Rejected);
         drop(hold);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::AuthHeld { wait_ms } if wait_ms > 0));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A 401/403 is recorded on the auth window before the permit is released, so an
+    // activation queued behind that permit is held instead of dispatching.
+    #[tokio::test]
+    async fn rejection_is_recorded_before_a_queued_activation_is_admitted() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let c1 = client.clone();
+        let first = tokio::spawn(async move {
+            c1.admitted_activation(true, true, async move {
+                let _ = go_rx.await;
+                Err::<u8, CamundaError>(CamundaError::auth("401"))
+            })
+            .await
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation(true, true, async move {
+                ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<u8, CamundaError>(7)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        go_tx.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        assert!(matches!(first, Activation::Rejected { auth, .. } if auth.wait_ms > 0));
         let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
             .await
             .unwrap()

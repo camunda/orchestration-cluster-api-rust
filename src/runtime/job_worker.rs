@@ -162,11 +162,17 @@ fn is_fatal_poll_error(e: &CamundaError) -> bool {
 /// Classify a poll error for the kernel (`Classify_Activate_Error`): 401 / 403, or a
 /// failed token fetch (no status, but the credentials were refused), are auth rejections;
 /// everything else is transient.
-fn classify_poll_error(e: &CamundaError) -> contract::ActivateErrorClass {
+pub(crate) fn classify_poll_error(e: &CamundaError) -> contract::ActivateErrorClass {
     match e {
         CamundaError::Auth(_) => contract::ActivateErrorClass::Auth,
         _ => contract::classify_activate_error(e.status().map_or(0, i32::from)),
     }
+}
+
+/// What is left of the poll-interval floor when an auth wait ends early on recovery:
+/// the floor (never beyond the full wait) minus the time already slept in that wait.
+fn floor_after_recovery(floor: Duration, delay: Duration, elapsed: Duration) -> Duration {
+    floor.min(delay).saturating_sub(elapsed)
 }
 
 /// Whether a poll error is an authentication / authorization rejection.
@@ -1234,7 +1240,14 @@ impl JobWorker {
             let recovered = self.client.auth_recovered();
             tokio::pin!(recovered);
             recovered.as_mut().enable();
-            let jobs = match self.poll(want, consecutive_failures > 0).await {
+            // A 401/403 comes back with the auth window already stepped (inside the
+            // permit); carry that decision so the worker never steps `Rejected` twice.
+            let polled = match self.poll(want, consecutive_failures > 0).await {
+                Ok(Admission::Rejected { error, auth }) => Err((error, Some(auth))),
+                Ok(other) => Ok(other),
+                Err(e) => Err((e, None)),
+            };
+            let jobs = match polled {
                 Ok(Admission::AuthHeld { wait_ms }) => {
                     drop(permits);
                     Self::reap_finished(&mut tasks);
@@ -1263,7 +1276,8 @@ impl JobWorker {
                     }
                     jobs
                 }
-                Err(e) => {
+                Ok(Admission::Rejected { .. }) => unreachable!("mapped to Err above"),
+                Err((e, recorded_auth)) => {
                     drop(permits);
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let give_up = is_fatal_poll_error(&e)
@@ -1274,7 +1288,9 @@ impl JobWorker {
                     if give_up {
                         // A rejection still opens the client-scoped auth window, so the
                         // other workers of this client hold even though this one stops.
-                        if classify_poll_error(&e) == contract::ActivateErrorClass::Auth {
+                        if recorded_auth.is_none()
+                            && classify_poll_error(&e) == contract::ActivateErrorClass::Auth
+                        {
                             self.client.auth_backoff_step(contract::AuthEvent::Rejected);
                         }
                         // A poll failure must not abort jobs we already dispatched. Drain
@@ -1300,7 +1316,9 @@ impl JobWorker {
                     let mut auth_floor = Duration::ZERO;
                     let (delay, warn) = if auth {
                         auth_floor = Duration::from_millis(out.min_ms.max(interval_floor_ms));
-                        let a = self.client.auth_backoff_step(contract::AuthEvent::Rejected);
+                        let a = recorded_auth.unwrap_or_else(|| {
+                            self.client.auth_backoff_step(contract::AuthEvent::Rejected)
+                        });
                         (
                             Duration::from_millis(
                                 a.wait_ms.max(out.min_ms).max(interval_floor_ms).max(1),
@@ -1408,11 +1426,14 @@ impl JobWorker {
         floor: Duration,
         recovered: Pin<&mut tokio::sync::futures::Notified<'_>>,
     ) {
+        let started = self.client.clock().now();
         tokio::select! {
             _ = self.sleep_unless_stopped(delay) => {}
             _ = async {
                 recovered.await;
-                self.sleep_unless_stopped(floor.min(delay)).await;
+                // Only the part of the floor not already slept remains after recovery.
+                let elapsed = self.client.clock().now().saturating_duration_since(started);
+                self.sleep_unless_stopped(floor_after_recovery(floor, delay, elapsed)).await;
             } => {}
         }
     }
@@ -1464,6 +1485,7 @@ impl JobWorker {
                 Ok(Admission::Ran(result.jobs))
             }
             Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
+            Admission::Rejected { error, auth } => Ok(Admission::Rejected { error, auth }),
         }
     }
 
@@ -5523,6 +5545,16 @@ mod tests {
                     .as_millis(),
                 2_000
             );
+        }
+
+        // Recovery mid-wait sleeps only the unslept rest of the floor, not the whole floor.
+        #[test]
+        fn recovery_sleeps_only_the_remaining_floor() {
+            let s = Duration::from_secs;
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(20)), s(10));
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(45)), s(0));
+            assert_eq!(super::floor_after_recovery(s(30), s(10), s(4)), s(6));
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(0)), s(30));
         }
 
         /// Auth rejections are held apart from the transient streak; transport, 5xx and
