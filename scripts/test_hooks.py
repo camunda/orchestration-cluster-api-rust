@@ -691,13 +691,68 @@ class VersionSkewToleranceTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._run(schemas=schemas)
 
-    def test_skips_a_stripped_union_discriminator(self):
+    def test_skips_the_tag_of_a_tagged_union_in_the_same_model(self):
+        schemas = self._schemas()
+        schemas["WidgetResult"]["x-properties-added-in-version"].append(
+            {"propertyName": "type", "addedInVersion": "8.9"}
+        )
+        self._run('#[serde(tag = "type")]\n' + self._WIDGET, schemas=schemas)  # does not raise
+
+    def test_an_unrelated_union_discriminator_does_not_hide_a_missing_field(self):
         schemas = self._schemas()
         schemas["WidgetResult"]["x-properties-added-in-version"].append(
             {"propertyName": "type", "addedInVersion": "8.9"}
         )
         schemas["Union"] = {"discriminator": {"propertyName": "type"}}
-        self._run(schemas=schemas)  # does not raise
+        with self.assertRaises(RuntimeError) as caught:
+            self._run(schemas=schemas)
+        self.assertIn("'type'", str(caught.exception))
+
+    def _run_with_extra(self, field_decl: str, prop: dict, extra_files: dict | None = None):
+        schemas = self._schemas()
+        schemas["WidgetResult"]["properties"] = {"extra": prop}
+        schemas["WidgetResult"]["x-properties-added-in-version"].append(
+            {"propertyName": "extra", "addedInVersion": "8.10"}
+        )
+        widget = self._WIDGET[:-2] + '    #[serde(rename = "extra")]\n    pub extra: ' + field_decl + ",\n}\n"
+        tmp = Path(tempfile.mkdtemp())
+        models = tmp / "src" / "models"
+        models.mkdir(parents=True)
+        (models / "widget_result.rs").write_text(widget)
+        (models / "base.rs").write_text(
+            'pub struct Base {\n    #[serde(rename = "page")]\n    pub page: Box<models::Page>,\n}\n'
+        )
+        for name, body in (extra_files or {}).items():
+            (models / name).write_text(body)
+        ctx = Context(client_dir=tmp, spec=self._spec(schemas), schemas=schemas)
+        self._HOOK.run(ctx)
+        out = (models / "widget_result.rs").read_text()
+        self._HOOK.run(ctx)
+        self.assertEqual(out, (models / "widget_result.rs").read_text(), "not idempotent")
+        return out
+
+    def test_an_omitted_field_takes_the_spec_default_not_zero(self):
+        out = self._run_with_extra("i32", {"type": "integer", "default": 50})
+        self.assertIn('default = "default_extra"', self._args(out, "extra"))
+        self.assertIn("fn default_extra() -> i32 {\n    50\n}", out)
+
+    def test_an_omitted_enum_takes_unspecified_not_its_first_value(self):
+        enum_rs = (
+            "pub enum EventEnum {\n"
+            '    #[serde(rename = "ASSIGNING")]\n    Assigning,\n'
+            '    #[serde(rename = "UNSPECIFIED")]\n    Unspecified,\n}\n'
+        )
+        schemas_enum = {"type": "string", "enum": ["ASSIGNING", "UNSPECIFIED"]}
+        self.assertEqual(schemas_enum["enum"][0], "ASSIGNING")
+        out = self._run_with_extra(
+            "models::EventEnum", {"allOf": [schemas_enum]}, {"event_enum.rs": enum_rs}
+        )
+        self.assertIn("fn default_extra() -> models::EventEnum {\n    models::EventEnum::Unspecified\n}", out)
+
+    def test_a_plain_field_keeps_the_type_default(self):
+        out = self._run_with_extra("String", {"type": "string"})
+        self.assertRegex(self._args(out, "extra"), r"^default, ")
+        self.assertNotIn("fn default_extra", out)
 
 
 class GeneratedVersionAddedFieldsTest(unittest.TestCase):
@@ -709,7 +764,6 @@ class GeneratedVersionAddedFieldsTest(unittest.TestCase):
         spec = json.loads((_REPO_ROOT / "external-spec/bundled/rest-api.bundle.json").read_text())
         schemas = spec["components"]["schemas"]
         hook = hook_08_version_skew_tolerance
-        discriminators = hook.discriminator_names(schemas)
         models = _REPO_ROOT / "client/src/models"
         checked, offenders = 0, []
         for name, props in hook.response_version_added_properties(spec).items():
@@ -719,7 +773,7 @@ class GeneratedVersionAddedFieldsTest(unittest.TestCase):
             for wire in props:
                 m = hook.serde_field(wire).search(text)
                 if m is None:
-                    self.assertIn(wire, discriminators, f"{name}.{wire} not generated")
+                    self.assertTrue(hook.is_union_tag(text, wire), f"{name}.{wire} not generated")
                     continue
                 checked += 1
                 if not hook.is_optional(m.group("args"), m.group("ty")):

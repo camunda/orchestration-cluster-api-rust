@@ -14,8 +14,11 @@ the wire, with no hand-maintained list:
 
 - a field already typed `Option<T>`, or already `#[serde(default)]`, is left alone;
 - any other field gets `#[serde(default)]`, so a server that omits it yields the type's
-  default (empty string / collection, zero, `false`, the default enum variant, ...). The
-  Rust type stays as generated, so the public API is unchanged.
+  default (empty string / collection, zero, `false`, ...). Where that default would look
+  like real data, the field gets `#[serde(default = "default_<field>")]` instead: the
+  spec's own `default` (a user-task priority of 50, not 0), or an enum's `UNSPECIFIED`
+  variant (not its first real value). The Rust type stays as generated, so the public
+  API is unchanged.
 
 Properties inherited through `allOf` apply to every schema that inherits them, because
 the generator flattens `allOf` parents into each child struct. A newly defaulted field
@@ -108,14 +111,89 @@ def response_version_added_properties(spec: dict) -> dict[str, dict[str, str]]:
     return {n: p for n, p in version_added_properties(schemas).items() if n in responses}
 
 
-def discriminator_names(schemas: dict) -> set[str]:
-    names = set()
-    for schema in schemas.values():
-        if isinstance(schema, dict):
-            disc = schema.get("discriminator")
-            if isinstance(disc, dict) and disc.get("propertyName"):
-                names.add(disc["propertyName"])
-    return names
+def is_union_tag(text: str, wire_name: str) -> bool:
+    """`wire_name` is the serde tag of the tagged enum generated in this very model file
+    (the discriminator is the enum's tag, not a struct field). A discriminator of some
+    other union in the spec does not count."""
+    return re.search(r'#\[serde\(tag = "%s"\)\]' % re.escape(wire_name), text) is not None
+
+
+def _resolve(schemas: dict, schema, seen: frozenset = frozenset()):
+    while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
+        name = ref_name(schema["$ref"])
+        if name in seen:
+            return {}
+        seen = seen | {name}
+        schema = schemas.get(name)
+    return schema if isinstance(schema, dict) else {}
+
+
+def property_schema(schemas: dict, schema_name: str, wire_name: str) -> dict:
+    """The property schema of `wire_name` in `schema_name`, looked up through `allOf`."""
+
+    def find(name: str, seen: frozenset):
+        schema = schemas.get(name)
+        if not isinstance(schema, dict) or name in seen:
+            return None
+        prop = (schema.get("properties") or {}).get(wire_name)
+        if isinstance(prop, dict):
+            return prop
+        for sub in schema.get("allOf") or []:
+            if isinstance(sub, dict) and sub.get("$ref"):
+                found = find(ref_name(sub["$ref"]), seen | {name})
+                if found is not None:
+                    return found
+        return None
+
+    return find(schema_name, frozenset()) or {}
+
+
+def _spec_default(schemas: dict, prop: dict):
+    """(default value, enum values) of a property, looking through `$ref` / one-entry
+    `allOf` wrappers; the property's own `default` wins over the referenced schema's."""
+    default = prop.get("default")
+    target = prop
+    if not prop.get("$ref") and len(prop.get("allOf") or []) == 1:
+        target = prop["allOf"][0]
+    resolved = _resolve(schemas, target)
+    if default is None:
+        default = resolved.get("default")
+    return default, resolved.get("enum")
+
+
+_SCALARS = {"i32", "i64", "u32", "u64", "f32", "f64", "bool"}
+
+
+def _enum_variant(models_dir, ty: str, wire_value: str) -> str | None:
+    m = re.fullmatch(r"models::(\w+)", ty)
+    if m is None:
+        return None
+    path = models_dir / f"{snake_case(m.group(1))}.rs"
+    if not path.exists():
+        return None
+    v = re.search(
+        r'#\[serde\(rename = "%s"\)\]\s*(\w+),' % re.escape(wire_value), path.read_text()
+    )
+    return f"models::{m.group(1)}::{v.group(1)}" if v else None
+
+
+def default_expr(ctx: Context, schema_name: str, wire_name: str, ty: str) -> str | None:
+    """A Rust expression for the value an omitted field should take, when the type's
+    `Default` would look like real data: the spec's `default` (e.g. a priority of 50,
+    not 0), or an enum's `UNSPECIFIED` variant (not its first real value). `None` means
+    the type's `Default` is the right neutral value."""
+    ty = ty.strip().rstrip(",").strip()
+    default, enum = _spec_default(ctx.schemas, property_schema(ctx.schemas, schema_name, wire_name))
+    if ty in _SCALARS and isinstance(default, (int, float)) and not isinstance(default, bool):
+        return repr(default) if not ty.startswith("f") else repr(float(default))
+    if ty == "bool" and isinstance(default, bool):
+        return "true" if default else "false"
+    if ty.startswith("models::") and enum:
+        if isinstance(default, str) and default in enum:
+            return _enum_variant(ctx.models_dir, ty, default)
+        if "UNSPECIFIED" in enum:
+            return _enum_variant(ctx.models_dir, ty, "UNSPECIFIED")
+    return None
 
 
 def serde_field(wire_name: str) -> re.Pattern:
@@ -188,7 +266,6 @@ def _add_md_note(path, field: str, note: str) -> None:
 
 
 def run(ctx: Context) -> None:
-    discriminators = discriminator_names(ctx.schemas)
     docs_dir = ctx.client_dir / "docs"
     changed = 0
     for schema_name, props in sorted(response_version_added_properties(ctx.spec).items()):
@@ -203,7 +280,7 @@ def run(ctx: Context) -> None:
         for wire_name, version in sorted(props.items()):
             match = serde_field(wire_name).search(text)
             if match is None:
-                if wire_name in discriminators and _serde_attr(wire_name).search(text) is None:
+                if is_union_tag(text, wire_name) and _serde_attr(wire_name).search(text) is None:
                     continue  # the tag of a tagged union, not a struct field
                 raise RuntimeError(
                     f"{NAME}: no serde field renamed {wire_name!r} in {filename}, so the "
@@ -214,10 +291,19 @@ def run(ctx: Context) -> None:
             if is_optional(args, ty):
                 continue
             note = doc_note(version)
-            attr_end = match.end("args") + 2  # past `)]`
-            text = text[: match.start()] + f"#[serde(default, {args})]" + text[attr_end:]
-            text = _add_doc_note(text, match.start(), note)
             field = match.group("field")
+            expr = default_expr(ctx, schema_name, wire_name, ty)
+            if expr is None:
+                default = "default"
+            else:
+                fn_name = f"default_{field.removeprefix('r#')}"
+                default = f'default = "{fn_name}"'
+                ret = ty.strip().rstrip(",").strip()
+                text = text.rstrip("\n") + f"\n\nfn {fn_name}() -> {ret} {{\n    {expr}\n}}\n"
+                match = serde_field(wire_name).search(text)
+            attr_end = match.end("args") + 2  # past `)]`
+            text = text[: match.start()] + f"#[serde({default}, {args})]" + text[attr_end:]
+            text = _add_doc_note(text, match.start(), note)
             _add_md_note(docs_dir / f"{schema_name}.md", field, note)
             changed += 1
         if text != original:
