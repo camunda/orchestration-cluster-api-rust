@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IncidentProcessInstanceStatisticsByDefinitionQueryResult {
-    #[serde(rename = "page")]
+    /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "page")]
     pub page: Box<models::SearchQueryPageResponse>,
     /// Statistics of active process instances with incidents, grouped by process definition for the specified error hash code.
     #[serde(rename = "items")]

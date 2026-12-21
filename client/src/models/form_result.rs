@@ -13,20 +13,20 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FormResult {
-    /// The tenant ID of the form.
-    #[serde(rename = "tenantId")]
+    /// The tenant ID of the form. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The user-provided identifier of the form.
-    #[serde(rename = "formId")]
+    /// The user-provided identifier of the form. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "formId")]
     pub form_id: models::FormId,
-    /// The form schema as a JSON document serialized as a string.
-    #[serde(rename = "schema")]
+    /// The form schema as a JSON document serialized as a string. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "schema")]
     pub schema: String,
-    /// The version of the the deployed form.
-    #[serde(rename = "version")]
+    /// The version of the the deployed form. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "version")]
     pub version: i64,
-    /// The assigned key, which acts as a unique identifier for this form.
-    #[serde(rename = "formKey")]
+    /// The assigned key, which acts as a unique identifier for this form. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "formKey")]
     pub form_key: Box<models::FormKey>,
 }
 

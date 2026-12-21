@@ -31,8 +31,8 @@ pub struct DeploymentMetadataResult {
     /// Deployed form.
     #[serde(rename = "form", deserialize_with = "Option::deserialize")]
     pub form: Option<Box<models::DeploymentFormResult>>,
-    /// Deployed resource.
-    #[serde(rename = "resource", deserialize_with = "Option::deserialize")]
+    /// Deployed resource. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resource", deserialize_with = "Option::deserialize")]
     pub resource: Option<Box<models::DeploymentResourceResult>>,
 }
 

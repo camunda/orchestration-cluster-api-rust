@@ -41,8 +41,8 @@ pub struct EvaluatedDecisionResult {
     /// The unique key identifying the decision which was evaluate.
     #[serde(rename = "decisionDefinitionKey")]
     pub decision_definition_key: Box<models::DecisionDefinitionKey>,
-    /// The unique key identifying this decision evaluation instance.
-    #[serde(rename = "decisionEvaluationInstanceKey")]
+    /// The unique key identifying this decision evaluation instance. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionEvaluationInstanceKey")]
     pub decision_evaluation_instance_key: models::DecisionEvaluationInstanceKey,
 }
 

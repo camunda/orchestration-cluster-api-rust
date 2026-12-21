@@ -43,11 +43,11 @@ pub struct ActivatedJobResult {
     /// The ID of the tenant that owns the job.
     #[serde(rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The ID of the physical tenant that the job-activation request was routed to; the default physical tenant when the request did not specify one.
+    /// The ID of the physical tenant that the job-activation request was routed to; the default physical tenant when the request did not specify one. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "physicalTenantId")]
     pub physical_tenant_id: String,
-    /// The key, a unique identifier for the job.
-    #[serde(rename = "jobKey")]
+    /// The key, a unique identifier for the job. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "jobKey")]
     pub job_key: Box<models::JobKey>,
     /// The job's process instance key.
     #[serde(rename = "processInstanceKey")]
@@ -58,33 +58,36 @@ pub struct ActivatedJobResult {
     /// The element instance key of the task.
     #[serde(rename = "elementInstanceKey")]
     pub element_instance_key: Box<models::ElementInstanceKey>,
-    #[serde(rename = "kind")]
+    /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "kind")]
     pub kind: models::JobKindEnum,
-    #[serde(rename = "listenerEventType")]
+    /// Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default = "default_listener_event_type", rename = "listenerEventType")]
     pub listener_event_type: models::JobListenerEventTypeEnum,
-    /// User task properties, if the job is a user task. This is `null` if the job is not a user task.
-    #[serde(rename = "userTask", deserialize_with = "Option::deserialize")]
+    /// User task properties, if the job is a user task. This is `null` if the job is not a user task. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "userTask", deserialize_with = "Option::deserialize")]
     pub user_task: Option<Box<models::UserTaskProperties>>,
-    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
+    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tags")]
     pub tags: Vec<String>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID.
+    /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
         default,
         rename = "businessId",
         deserialize_with = "Option::deserialize"
     )]
     pub business_id: Option<models::BusinessId>,
-    /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; the API returns 0 for such jobs.
+    /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; the API returns 0 for such jobs. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(default, rename = "priority")]
     pub priority: i32,
-    /// The lease token identifying this activation. This is `null` when the job was activated without a lease.
+    /// The lease token identifying this activation. This is `null` when the job was activated without a lease. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
         default,
         rename = "jobLeaseToken",
@@ -153,4 +156,8 @@ impl ActivatedJobResult {
             job_lease_token,
         }
     }
+}
+
+fn default_listener_event_type() -> models::JobListenerEventTypeEnum {
+    models::JobListenerEventTypeEnum::Unspecified
 }

@@ -14,73 +14,91 @@ use serde::{Deserialize, Serialize};
 /// ProcessInstanceResult : Process instance search response item.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInstanceResult {
-    /// Id of a process definition, from the model. Only ids of process definitions that are deployed are useful.
-    #[serde(rename = "processDefinitionId")]
+    /// Id of a process definition, from the model. Only ids of process definitions that are deployed are useful. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionId")]
     pub process_definition_id: models::ProcessDefinitionId,
-    /// The process definition name.
+    /// The process definition name. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processDefinitionName",
         deserialize_with = "Option::deserialize"
     )]
     pub process_definition_name: Option<String>,
-    /// The process definition version.
-    #[serde(rename = "processDefinitionVersion")]
+    /// The process definition version. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionVersion")]
     pub process_definition_version: i32,
-    /// The process definition version tag.
+    /// The process definition version tag. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "processDefinitionVersionTag",
         deserialize_with = "Option::deserialize"
     )]
     pub process_definition_version_tag: Option<String>,
-    /// The start time of the process instance.
-    #[serde(rename = "startDate")]
+    /// The start time of the process instance. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "startDate")]
     pub start_date: chrono::DateTime<chrono::FixedOffset>,
-    /// The completion or termination time of the process instance.
-    #[serde(rename = "endDate", deserialize_with = "Option::deserialize")]
+    /// The completion or termination time of the process instance. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "endDate", deserialize_with = "Option::deserialize")]
     pub end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "state")]
+    /// Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "state")]
     pub state: models::ProcessInstanceStateEnum,
-    /// The time this process instance most recently entered the `SUSPENDED` state. This is `null` if the process instance is not currently suspended.
-    #[serde(rename = "suspendedDate", deserialize_with = "Option::deserialize")]
-    pub suspended_date: Option<chrono::DateTime<chrono::FixedOffset>>,
-    /// Whether this process instance has a related incident or not.
-    #[serde(rename = "hasIncident")]
-    pub has_incident: bool,
-    /// The unique identifier of the tenant.
-    #[serde(rename = "tenantId")]
-    pub tenant_id: models::TenantId,
-    /// The key of this process instance.
-    #[serde(rename = "processInstanceKey")]
-    pub process_instance_key: Box<models::ProcessInstanceKey>,
-    /// The process definition key.
-    #[serde(rename = "processDefinitionKey")]
-    pub process_definition_key: Box<models::ProcessDefinitionKey>,
-    /// The parent process instance key.
+    /// The time this process instance most recently entered the `SUSPENDED` state. This is `null` if the process instance is not currently suspended. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
+        rename = "suspendedDate",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub suspended_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// Whether this process instance has a related incident or not. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "hasIncident")]
+    pub has_incident: bool,
+    /// The unique identifier of the tenant. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
+    pub tenant_id: models::TenantId,
+    /// The key of this process instance. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processInstanceKey")]
+    pub process_instance_key: Box<models::ProcessInstanceKey>,
+    /// The process definition key. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "processDefinitionKey")]
+    pub process_definition_key: Box<models::ProcessDefinitionKey>,
+    /// The parent process instance key. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
         rename = "parentProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub parent_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// The parent element instance key.
+    /// The parent element instance key. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "parentElementInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub parent_element_instance_key: Option<Box<models::ElementInstanceKey>>,
-    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
+    /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
     #[serde(
+        default,
         rename = "rootProcessInstanceKey",
         deserialize_with = "Option::deserialize"
     )]
     pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
-    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(rename = "tags")]
+    /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tags")]
     pub tags: Vec<String>,
-    /// The business id associated with this process instance.
-    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    /// The business id associated with this process instance. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
+    )]
     pub business_id: Option<models::BusinessId>,
-    /// The storage ordinal this process instance's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11.
-    #[serde(rename = "storageOrdinal", deserialize_with = "Option::deserialize")]
+    /// The storage ordinal this process instance's data belongs to. This is `null` for data exported before storage ordinals were introduced in version 8.11. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "storageOrdinal",
+        deserialize_with = "Option::deserialize"
+    )]
     pub storage_ordinal: Option<i32>,
 }
 

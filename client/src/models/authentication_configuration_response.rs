@@ -20,8 +20,8 @@ pub struct AuthenticationConfigurationResponse {
     /// Whether login is delegated to an external identity provider.
     #[serde(rename = "isLoginDelegated")]
     pub is_login_delegated: bool,
-    /// Whether Camunda manages group membership locally, as opposed to delegating it to the identity provider via a groups claim.
-    #[serde(rename = "isCamundaGroupsEnabled")]
+    /// Whether Camunda manages group membership locally, as opposed to delegating it to the identity provider via a groups claim. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isCamundaGroupsEnabled")]
     pub is_camunda_groups_enabled: bool,
 }
 

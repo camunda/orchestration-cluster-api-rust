@@ -20,11 +20,15 @@ pub struct LicenseResponse {
     /// Will return the license type property of the Camunda license
     #[serde(rename = "licenseType")]
     pub license_type: String,
-    /// Will be false when a license contains a non-commerical=true property
-    #[serde(rename = "isCommercial")]
+    /// Will be false when a license contains a non-commerical=true property Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "isCommercial")]
     pub is_commercial: bool,
-    /// The date when the Camunda license expires
-    #[serde(rename = "expiresAt", deserialize_with = "Option::deserialize")]
+    /// The date when the Camunda license expires Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "expiresAt",
+        deserialize_with = "Option::deserialize"
+    )]
     pub expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 

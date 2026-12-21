@@ -23,11 +23,15 @@ pub struct EvaluatedDecisionOutputItem {
     /// The value of the evaluated decison output item.
     #[serde(rename = "outputValue")]
     pub output_value: String,
-    /// The ID of the matched rule.
-    #[serde(rename = "ruleId", deserialize_with = "Option::deserialize")]
+    /// The ID of the matched rule. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "ruleId", deserialize_with = "Option::deserialize")]
     pub rule_id: Option<String>,
-    /// The index of the matched rule.
-    #[serde(rename = "ruleIndex", deserialize_with = "Option::deserialize")]
+    /// The index of the matched rule. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "ruleIndex",
+        deserialize_with = "Option::deserialize"
+    )]
     pub rule_index: Option<i32>,
 }
 

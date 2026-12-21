@@ -13,23 +13,27 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResourceResult {
-    /// The resource name from which this resource was parsed.
-    #[serde(rename = "resourceName")]
+    /// The resource name from which this resource was parsed. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceName")]
     pub resource_name: String,
-    /// The assigned resource version.
-    #[serde(rename = "version")]
+    /// The assigned resource version. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "version")]
     pub version: i32,
-    /// The version tag of this resource.
-    #[serde(rename = "versionTag", deserialize_with = "Option::deserialize")]
+    /// The version tag of this resource. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(
+        default,
+        rename = "versionTag",
+        deserialize_with = "Option::deserialize"
+    )]
     pub version_tag: Option<String>,
-    /// The resource ID of this resource.
-    #[serde(rename = "resourceId")]
+    /// The resource ID of this resource. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceId")]
     pub resource_id: String,
-    /// The tenant ID of this resource.
-    #[serde(rename = "tenantId")]
+    /// The tenant ID of this resource. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The unique key of this resource.
-    #[serde(rename = "resourceKey")]
+    /// The unique key of this resource. Servers before 8.7 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "resourceKey")]
     pub resource_key: Box<models::ResourceKey>,
 }
 

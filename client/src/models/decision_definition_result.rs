@@ -13,32 +13,32 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionDefinitionResult {
-    /// The DMN ID of the decision definition.
-    #[serde(rename = "decisionDefinitionId")]
+    /// The DMN ID of the decision definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionDefinitionId")]
     pub decision_definition_id: models::DecisionDefinitionId,
-    /// The assigned key, which acts as a unique identifier for this decision definition.
-    #[serde(rename = "decisionDefinitionKey")]
+    /// The assigned key, which acts as a unique identifier for this decision definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionDefinitionKey")]
     pub decision_definition_key: Box<models::DecisionDefinitionKey>,
-    /// the DMN ID of the decision requirements graph that the decision definition is part of.
-    #[serde(rename = "decisionRequirementsId")]
+    /// the DMN ID of the decision requirements graph that the decision definition is part of. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsId")]
     pub decision_requirements_id: String,
-    /// The assigned key of the decision requirements graph that the decision definition is part of.
-    #[serde(rename = "decisionRequirementsKey")]
+    /// The assigned key of the decision requirements graph that the decision definition is part of. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsKey")]
     pub decision_requirements_key: Box<models::DecisionRequirementsKey>,
-    /// The DMN name of the decision requirements that the decision definition is part of.
-    #[serde(rename = "decisionRequirementsName")]
+    /// The DMN name of the decision requirements that the decision definition is part of. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsName")]
     pub decision_requirements_name: String,
-    /// The assigned version of the decision requirements that the decision definition is part of.
-    #[serde(rename = "decisionRequirementsVersion")]
+    /// The assigned version of the decision requirements that the decision definition is part of. Servers before 8.9 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "decisionRequirementsVersion")]
     pub decision_requirements_version: i32,
-    /// The DMN name of the decision definition.
-    #[serde(rename = "name")]
+    /// The DMN name of the decision definition. Servers before 8.8 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "name")]
     pub name: String,
-    /// The tenant ID of the decision definition.
-    #[serde(rename = "tenantId")]
+    /// The tenant ID of the decision definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "tenantId")]
     pub tenant_id: models::TenantId,
-    /// The assigned version of the decision definition.
-    #[serde(rename = "version")]
+    /// The assigned version of the decision definition. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "version")]
     pub version: i32,
 }
 

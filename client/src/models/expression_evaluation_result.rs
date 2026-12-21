@@ -22,8 +22,8 @@ pub struct ExpressionEvaluationResult {
     /// List of warnings generated during expression evaluation
     #[serde(rename = "warnings")]
     pub warnings: Vec<models::ExpressionEvaluationWarningItem>,
-    /// The secret references resolved from trusted sources while evaluating the expression: a `camunda.secrets.<name>` reference used directly in the expression, or a reference carried by a `SECRET_REFERENCE`-kind cluster variable the expression read. References appearing only in request-body variables or plain cluster variables are excluded. Callers use this to know which `camunda.secrets.<name>` occurrences in the result they may safely resolve.
-    #[serde(rename = "referencedSecrets")]
+    /// The secret references resolved from trusted sources while evaluating the expression: a `camunda.secrets.<name>` reference used directly in the expression, or a reference carried by a `SECRET_REFERENCE`-kind cluster variable the expression read. References appearing only in request-body variables or plain cluster variables are excluded. Callers use this to know which `camunda.secrets.<name>` occurrences in the result they may safely resolve. Servers before 8.10 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "referencedSecrets")]
     pub referenced_secrets: Vec<models::ExpressionSecretReferenceItem>,
 }
 

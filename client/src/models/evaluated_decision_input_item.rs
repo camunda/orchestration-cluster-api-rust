@@ -14,14 +14,14 @@ use serde::{Deserialize, Serialize};
 /// EvaluatedDecisionInputItem : A decision input that was evaluated within this decision evaluation.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedDecisionInputItem {
-    /// The identifier of the decision input.
-    #[serde(rename = "inputId")]
+    /// The identifier of the decision input. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "inputId")]
     pub input_id: String,
-    /// The name of the decision input.
-    #[serde(rename = "inputName")]
+    /// The name of the decision input. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "inputName")]
     pub input_name: String,
-    /// The value of the decision input.
-    #[serde(rename = "inputValue")]
+    /// The value of the decision input. Servers before 8.6 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds.
+    #[serde(default, rename = "inputValue")]
     pub input_value: String,
 }
 
