@@ -19,7 +19,7 @@ async fn quick_start() -> Result<(), Box<dyn std::error::Error>> {
     let client = CamundaClient::from_env()?;
 
     let topology = client.topology().await?;
-    println!("Gateway version: {:?}", topology.gateway_version);
+    println!("Gateway version: {}", topology.gateway_version);
     // endregion QuickStart
     Ok(())
 }

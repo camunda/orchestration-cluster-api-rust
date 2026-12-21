@@ -67,8 +67,8 @@ async fn search_element_instance_incidents(
             incident_search_query: Some(IncidentSearchQuery::default()),
         })
         .await?;
-    for item in result.items.unwrap_or_default() {
-        println!("{:?}", item.element_id);
+    for item in result.items {
+        println!("{}", item.element_id);
     }
 
     Ok(())

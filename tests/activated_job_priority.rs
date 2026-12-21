@@ -45,7 +45,7 @@ fn deserializes_job_when_priority_is_absent() {
     let value = job_json_without_priority();
     let job: ActivatedJobResult =
         serde_json::from_value(value).expect("activation job without `priority` must deserialize");
-    assert_eq!(job.priority, None, "absent priority must default to 0");
+    assert_eq!(job.priority, 0, "absent priority must default to 0");
 }
 
 #[test]
@@ -54,11 +54,7 @@ fn deserializes_job_when_priority_is_present() {
     value["priority"] = serde_json::json!(42);
     let job: ActivatedJobResult =
         serde_json::from_value(value).expect("activation job with `priority` must deserialize");
-    assert_eq!(
-        job.priority,
-        Some(42),
-        "present priority must be read through"
-    );
+    assert_eq!(job.priority, 42, "present priority must be read through");
 }
 
 #[test]
@@ -69,8 +65,8 @@ fn deserializes_job_when_lease_and_tenant_fields_absent() {
     let job: ActivatedJobResult = serde_json::from_value(value)
         .expect("activation job without lease/tenant fields must deserialize");
     assert_eq!(
-        job.physical_tenant_id, None,
-        "absent physicalTenantId must be None"
+        job.physical_tenant_id, "",
+        "absent physicalTenantId must default to empty"
     );
     assert!(
         job.business_id.is_none(),

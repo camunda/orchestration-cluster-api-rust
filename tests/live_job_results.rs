@@ -228,7 +228,7 @@ async fn creating_listener_corrects_the_task_and_clears_its_dates() {
     let tasks = user_tasks_until(&client, &key, |tasks| {
         tasks
             .iter()
-            .any(|t| t.state == Some(models::UserTaskStateEnum::Created))
+            .any(|t| t.state == models::UserTaskStateEnum::Created)
     })
     .await;
     handle.stop();
@@ -236,7 +236,6 @@ async fn creating_listener_corrects_the_task_and_clears_its_dates() {
     let before = seen_rx
         .recv()
         .await
-        .flatten()
         .flatten()
         .expect("a creating listener job carries the user task");
     assert!(
@@ -247,11 +246,8 @@ async fn creating_listener_corrects_the_task_and_clears_its_dates() {
     let [task] = tasks.as_slice() else {
         panic!("expected one user task, got {tasks:?}");
     };
-    assert_eq!(
-        task.assignee.as_ref().and_then(|a| a.as_deref()),
-        Some("rust-sdk-corrected-user")
-    );
-    assert_eq!(task.priority, Some(83));
+    assert_eq!(task.assignee.as_deref(), Some("rust-sdk-corrected-user"));
+    assert_eq!(task.priority, 83);
     assert_eq!(task.due_date, None, "dueDate is cleared");
     assert_eq!(task.follow_up_date, None, "followUpDate is cleared");
 }
@@ -280,15 +276,10 @@ async fn completing_listener_denial_keeps_the_task_open() {
     let tasks = user_tasks_until(&client, &key, |tasks| {
         tasks
             .iter()
-            .any(|t| t.state == Some(models::UserTaskStateEnum::Created))
+            .any(|t| t.state == models::UserTaskStateEnum::Created)
     })
     .await;
-    let task_key = tasks[0]
-        .user_task_key
-        .as_ref()
-        .expect("a user task key")
-        .value()
-        .to_string();
+    let task_key = tasks[0].user_task_key.value().to_string();
 
     // The complete command waits for the completing listener; the denial rejects it.
     let completed = client
@@ -317,7 +308,7 @@ async fn completing_listener_denial_keeps_the_task_open() {
     let tasks = user_tasks_until(&client, &key, |tasks| {
         tasks
             .iter()
-            .any(|t| t.state == Some(models::UserTaskStateEnum::Created))
+            .any(|t| t.state == models::UserTaskStateEnum::Created)
     })
     .await;
     assert_eq!(tasks.len(), 1);
@@ -326,10 +317,7 @@ async fn completing_listener_denial_keeps_the_task_open() {
         .get_process_instance(&key)
         .await
         .expect("read the process instance");
-    assert_eq!(
-        instance.state,
-        Some(models::ProcessInstanceStateEnum::Active)
-    );
+    assert_eq!(instance.state, models::ProcessInstanceStateEnum::Active);
 }
 
 #[tokio::test]
@@ -385,15 +373,12 @@ async fn ad_hoc_result_activates_exactly_the_chosen_element() {
         .eventual_until(
             poll(),
             || client.get_process_instance(&key),
-            |instance| instance.state == Some(models::ProcessInstanceStateEnum::Completed),
+            |instance| instance.state == models::ProcessInstanceStateEnum::Completed,
         )
         .await
         .expect("the process instance completes");
     handle.stop();
-    assert_eq!(
-        instance.state,
-        Some(models::ProcessInstanceStateEnum::Completed)
-    );
+    assert_eq!(instance.state, models::ProcessInstanceStateEnum::Completed);
 
     let elements = element_instances_until(&client, &key, |items| {
         items.iter().any(|e| e.element_id.value() == "end")

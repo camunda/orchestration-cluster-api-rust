@@ -15,7 +15,7 @@ Hooks (in order):
   05 silence-lints               blanket-allow lints in generated lib.rs
   06 cleanup-scaffolding         drop generator scaffolding files
   07 sdk-facade                  emit src/runtime/facade_generated.rs (flat full-surface facade)
-  08 version-skew-tolerance      verify version-added response fields are Option + serde(default)
+  08 version-skew-tolerance      tolerate unknown enum variants / added fields from newer servers
   09 crate-metadata              set client/Cargo.toml license (Apache-2.0) + repository/homepage/docs
   10 dedupe-hoisted-enums        drop hoisted dead top-level enums from tagged-union model files
   11 guard-optional-json-body    only attach optional request bodies when `Some`, avoiding an unconditional literal JSON `null`

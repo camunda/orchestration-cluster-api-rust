@@ -158,7 +158,7 @@ async fn get_start_process_form(
             process_definition_key,
         })
         .await?;
-    println!("{:?}", result.form_id);
+    println!("{}", result.form_id);
 
     Ok(())
 }

@@ -14,7 +14,7 @@ async fn get_form_by_key(form_key: String) -> Result<(), Box<dyn std::error::Err
     let result = client
         .get_form_by_key(GetFormByKeyParams { form_key })
         .await?;
-    println!("{:?}", result.form_id);
+    println!("{}", result.form_id);
 
     Ok(())
 }

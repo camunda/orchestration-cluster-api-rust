@@ -47,7 +47,7 @@ async fn get_decision_definition(
             decision_definition_key,
         })
         .await?;
-    println!("{:?}", result.decision_definition_id);
+    println!("{}", result.decision_definition_id);
 
     Ok(())
 }
@@ -81,7 +81,7 @@ async fn search_decision_definitions() -> Result<(), Box<dyn std::error::Error>>
         })
         .await?;
     for item in result.items {
-        println!("{:?}", item.decision_definition_id);
+        println!("{}", item.decision_definition_id);
     }
 
     Ok(())

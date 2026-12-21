@@ -64,7 +64,7 @@ async fn get_user_task(user_task_key: String) -> Result<(), Box<dyn std::error::
     let result = client
         .get_user_task(GetUserTaskParams { user_task_key })
         .await?;
-    println!("{:?}", result.element_id);
+    println!("{}", result.element_id);
 
     Ok(())
 }
@@ -77,7 +77,7 @@ async fn get_user_task_form(user_task_key: String) -> Result<(), Box<dyn std::er
     let result = client
         .get_user_task_form(GetUserTaskFormParams { user_task_key })
         .await?;
-    println!("{:?}", result.form_id);
+    println!("{}", result.form_id);
 
     Ok(())
 }
@@ -142,7 +142,7 @@ async fn search_user_task_effective_variables(
         })
         .await?;
     for item in result.items {
-        println!("{:?}", item.name);
+        println!("{}", item.name);
     }
 
     Ok(())
@@ -165,7 +165,7 @@ async fn search_user_task_variables(
         })
         .await?;
     for item in result.items {
-        println!("{:?}", item.name);
+        println!("{}", item.name);
     }
 
     Ok(())
@@ -182,7 +182,7 @@ async fn search_user_tasks() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     for item in result.items {
-        println!("{:?}", item.element_id);
+        println!("{}", item.element_id);
     }
 
     Ok(())

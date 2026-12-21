@@ -636,11 +636,7 @@ impl Job {
     /// threads it back onto the fenced commands automatically, so a handler rarely needs
     /// to read it directly.
     pub fn lease_token(&self) -> Option<&str> {
-        self.inner
-            .job_lease_token
-            .as_ref()
-            .and_then(|t| t.as_ref())
-            .map(|t| t.value())
+        self.inner.job_lease_token.as_ref().map(|t| t.value())
     }
 
     /// The clock this job's worker resolves cadence through. Handlers that need to wait
@@ -1965,10 +1961,7 @@ fn enforce_lease_presence(with_lease: bool, jobs: &[models::ActivatedJobResult])
         super::present_when::require_lease_presence(
             with_lease,
             job.job_key.value(),
-            job.job_lease_token
-                .as_ref()
-                .and_then(|t| t.as_ref())
-                .map(|t| t.value()),
+            job.job_lease_token.as_ref().map(|t| t.value()),
         )?;
     }
     Ok(())
@@ -4617,7 +4610,7 @@ mod tests {
     /// Build an activated job carrying the given lease token (or none), for exercising the
     /// activation-boundary lease guard.
     fn fake_activated_with_lease(token: Option<&str>) -> models::ActivatedJobResult {
-        let mut job = models::ActivatedJobResult::new(
+        models::ActivatedJobResult::new(
             "test-type".to_string(),
             models::ProcessDefinitionId::assume_exists("proc".to_string()),
             1,
@@ -4628,13 +4621,20 @@ mod tests {
             0,
             HashMap::new(),
             models::TenantId::assume_exists("<default>".to_string()),
+            "physical".to_string(),
             models::JobKey::assume_exists("1".to_string()),
             models::ProcessInstanceKey::assume_exists("2".to_string()),
             models::ProcessDefinitionKey::assume_exists("3".to_string()),
             models::ElementInstanceKey::assume_exists("4".to_string()),
-        );
-        job.job_lease_token = Some(token.map(models::JobLeaseToken::assume_exists));
-        job
+            models::JobKindEnum::BpmnElement,
+            models::JobListenerEventTypeEnum::Assigning,
+            None,
+            Vec::new(),
+            None,
+            None,
+            0,
+            token.map(models::JobLeaseToken::assume_exists),
+        )
     }
 
     #[test]

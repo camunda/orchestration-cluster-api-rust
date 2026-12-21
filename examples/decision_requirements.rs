@@ -21,7 +21,7 @@ async fn get_decision_requirements(
             decision_requirements_key,
         })
         .await?;
-    println!("{:?}", result.decision_requirements_id);
+    println!("{}", result.decision_requirements_id);
 
     Ok(())
 }
@@ -55,7 +55,7 @@ async fn search_decision_requirements() -> Result<(), Box<dyn std::error::Error>
         })
         .await?;
     for item in result.items {
-        println!("{:?}", item.decision_requirements_id);
+        println!("{}", item.decision_requirements_id);
     }
 
     Ok(())
