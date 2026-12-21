@@ -12,6 +12,7 @@ Name | Type | Description | Notes
 **tenant_id** | **String** | The tenant ID of the element instance. | 
 **bpmn_process_id** | **String** | The BPMN process ID of the process definition associated to this element instance. | 
 **details** | [**models::WaitStateDetails**](WaitStateDetails.md) | Wait-state-specific details, resolved by waitStateType. | 
+**start_date** | Option<**chrono::DateTime<chrono::FixedOffset>**> | The date when the element instance entered this wait state. Can be null for wait states that were created before this property was introduced. Servers before 8.11 may omit this field; it then deserializes to its default, so the default value does not prove what the server holds. | 
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 
