@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ElementInstanceWaitStateQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching waiting states.
     #[serde(rename = "items")]
     pub items: Vec<models::ElementInstanceWaitStateResult>,
@@ -22,8 +22,12 @@ pub struct ElementInstanceWaitStateQueryResult {
 
 impl ElementInstanceWaitStateQueryResult {
     pub fn new(
+        page: models::SearchQueryPageResponse,
         items: Vec<models::ElementInstanceWaitStateResult>,
     ) -> ElementInstanceWaitStateQueryResult {
-        ElementInstanceWaitStateQueryResult { page: None, items }
+        ElementInstanceWaitStateQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

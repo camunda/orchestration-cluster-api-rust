@@ -17,22 +17,27 @@ pub struct DocumentCreationFailureDetail {
     #[serde(rename = "fileName")]
     pub file_name: String,
     /// The HTTP status code of the failure.
-    #[serde(default, rename = "status", skip_serializing_if = "Option::is_none")]
-    pub status: Option<i32>,
+    #[serde(rename = "status")]
+    pub status: i32,
     /// A short, human-readable summary of the problem type.
-    #[serde(default, rename = "title", skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    #[serde(rename = "title")]
+    pub title: String,
     /// A human-readable explanation specific to this occurrence of the problem.
     #[serde(rename = "detail")]
     pub detail: String,
 }
 
 impl DocumentCreationFailureDetail {
-    pub fn new(file_name: String, detail: String) -> DocumentCreationFailureDetail {
+    pub fn new(
+        file_name: String,
+        status: i32,
+        title: String,
+        detail: String,
+    ) -> DocumentCreationFailureDetail {
         DocumentCreationFailureDetail {
             file_name,
-            status: None,
-            title: None,
+            status,
+            title,
             detail,
         }
     }

@@ -4,7 +4,7 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
-**page** | Option<[**models::SearchQueryPageResponse**](SearchQueryPageResponse.md)> |  | [optional]
+**page** | [**models::SearchQueryPageResponse**](SearchQueryPageResponse.md) |  | 
 **items** | [**Vec<models::GroupResult>**](GroupResult.md) | The matching groups. | 
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)

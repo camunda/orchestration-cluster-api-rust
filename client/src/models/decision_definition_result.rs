@@ -14,70 +14,56 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionDefinitionResult {
     /// The DMN ID of the decision definition.
-    #[serde(
-        default,
-        rename = "decisionDefinitionId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_definition_id: Option<models::DecisionDefinitionId>,
+    #[serde(rename = "decisionDefinitionId")]
+    pub decision_definition_id: models::DecisionDefinitionId,
     /// The assigned key, which acts as a unique identifier for this decision definition.
-    #[serde(
-        default,
-        rename = "decisionDefinitionKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_definition_key: Option<Box<models::DecisionDefinitionKey>>,
+    #[serde(rename = "decisionDefinitionKey")]
+    pub decision_definition_key: Box<models::DecisionDefinitionKey>,
     /// the DMN ID of the decision requirements graph that the decision definition is part of.
-    #[serde(
-        default,
-        rename = "decisionRequirementsId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_requirements_id: Option<String>,
+    #[serde(rename = "decisionRequirementsId")]
+    pub decision_requirements_id: String,
     /// The assigned key of the decision requirements graph that the decision definition is part of.
-    #[serde(
-        default,
-        rename = "decisionRequirementsKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_requirements_key: Option<Box<models::DecisionRequirementsKey>>,
+    #[serde(rename = "decisionRequirementsKey")]
+    pub decision_requirements_key: Box<models::DecisionRequirementsKey>,
     /// The DMN name of the decision requirements that the decision definition is part of.
-    #[serde(
-        default,
-        rename = "decisionRequirementsName",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_requirements_name: Option<String>,
+    #[serde(rename = "decisionRequirementsName")]
+    pub decision_requirements_name: String,
     /// The assigned version of the decision requirements that the decision definition is part of.
-    #[serde(
-        default,
-        rename = "decisionRequirementsVersion",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_requirements_version: Option<i32>,
+    #[serde(rename = "decisionRequirementsVersion")]
+    pub decision_requirements_version: i32,
     /// The DMN name of the decision definition.
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    #[serde(rename = "name")]
+    pub name: String,
     /// The tenant ID of the decision definition.
-    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<models::TenantId>,
+    #[serde(rename = "tenantId")]
+    pub tenant_id: models::TenantId,
     /// The assigned version of the decision definition.
-    #[serde(default, rename = "version", skip_serializing_if = "Option::is_none")]
-    pub version: Option<i32>,
+    #[serde(rename = "version")]
+    pub version: i32,
 }
 
 impl DecisionDefinitionResult {
-    pub fn new() -> DecisionDefinitionResult {
+    pub fn new(
+        decision_definition_id: models::DecisionDefinitionId,
+        decision_definition_key: models::DecisionDefinitionKey,
+        decision_requirements_id: String,
+        decision_requirements_key: models::DecisionRequirementsKey,
+        decision_requirements_name: String,
+        decision_requirements_version: i32,
+        name: String,
+        tenant_id: models::TenantId,
+        version: i32,
+    ) -> DecisionDefinitionResult {
         DecisionDefinitionResult {
-            decision_definition_id: None,
-            decision_definition_key: None,
-            decision_requirements_id: None,
-            decision_requirements_key: None,
-            decision_requirements_name: None,
-            decision_requirements_version: None,
-            name: None,
-            tenant_id: None,
-            version: None,
+            decision_definition_id,
+            decision_definition_key: Box::new(decision_definition_key),
+            decision_requirements_id,
+            decision_requirements_key: Box::new(decision_requirements_key),
+            decision_requirements_name,
+            decision_requirements_version,
+            name,
+            tenant_id,
+            version,
         }
     }
 }

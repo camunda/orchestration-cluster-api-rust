@@ -18,8 +18,8 @@ pub struct BrokerInfo {
     #[serde(rename = "nodeId")]
     pub node_id: i32,
     /// The unique (within a cluster) broker identifier. When the cluster is not zoned, then it's a string that represents the nodeId (an integer). When the cluster is zoned, instead, it's of the form \"$zoneName_$nodeId\", providing uniqueness even across zones.
-    #[serde(default, rename = "brokerId", skip_serializing_if = "Option::is_none")]
-    pub broker_id: Option<String>,
+    #[serde(rename = "brokerId")]
+    pub broker_id: String,
     /// The hostname for reaching the broker.
     #[serde(rename = "host")]
     pub host: String,
@@ -38,6 +38,7 @@ impl BrokerInfo {
     /// Provides information on a broker node.
     pub fn new(
         node_id: i32,
+        broker_id: String,
         host: String,
         port: i32,
         partitions: Vec<models::Partition>,
@@ -45,7 +46,7 @@ impl BrokerInfo {
     ) -> BrokerInfo {
         BrokerInfo {
             node_id,
-            broker_id: None,
+            broker_id,
             host,
             port,
             partitions,

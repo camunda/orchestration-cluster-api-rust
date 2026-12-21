@@ -14,59 +14,48 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizationResult {
     /// The ID of the owner of permissions.
-    #[serde(default, rename = "ownerId", skip_serializing_if = "Option::is_none")]
-    pub owner_id: Option<String>,
-    #[serde(default, rename = "ownerType", skip_serializing_if = "Option::is_none")]
-    pub owner_type: Option<models::OwnerTypeEnum>,
+    #[serde(rename = "ownerId")]
+    pub owner_id: String,
+    #[serde(rename = "ownerType")]
+    pub owner_type: models::OwnerTypeEnum,
     /// The type of resource that the permissions relate to.
-    #[serde(
-        default,
-        rename = "resourceType",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource_type: Option<models::ResourceTypeEnum>,
+    #[serde(rename = "resourceType")]
+    pub resource_type: models::ResourceTypeEnum,
     /// ID of the resource the permission relates to (mutually exclusive with `resourcePropertyName`).
-    #[serde(
-        rename = "resourceId",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource_id: Option<Option<String>>,
+    #[serde(rename = "resourceId", deserialize_with = "Option::deserialize")]
+    pub resource_id: Option<String>,
     /// The name of the resource property the permission relates to (mutually exclusive with `resourceId`).
     #[serde(
         rename = "resourcePropertyName",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub resource_property_name: Option<Option<String>>,
+    pub resource_property_name: Option<String>,
     /// Specifies the types of the permissions.
-    #[serde(
-        default,
-        rename = "permissionTypes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub permission_types: Option<Vec<models::PermissionTypeEnum>>,
+    #[serde(rename = "permissionTypes")]
+    pub permission_types: Vec<models::PermissionTypeEnum>,
     /// The key of the authorization.
-    #[serde(
-        default,
-        rename = "authorizationKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub authorization_key: Option<Box<models::AuthorizationKey>>,
+    #[serde(rename = "authorizationKey")]
+    pub authorization_key: Box<models::AuthorizationKey>,
 }
 
 impl AuthorizationResult {
-    pub fn new() -> AuthorizationResult {
+    pub fn new(
+        owner_id: String,
+        owner_type: models::OwnerTypeEnum,
+        resource_type: models::ResourceTypeEnum,
+        resource_id: Option<String>,
+        resource_property_name: Option<String>,
+        permission_types: Vec<models::PermissionTypeEnum>,
+        authorization_key: models::AuthorizationKey,
+    ) -> AuthorizationResult {
         AuthorizationResult {
-            owner_id: None,
-            owner_type: None,
-            resource_type: None,
-            resource_id: None,
-            resource_property_name: None,
-            permission_types: None,
-            authorization_key: None,
+            owner_id,
+            owner_type,
+            resource_type,
+            resource_id,
+            resource_property_name,
+            permission_types,
+            authorization_key: Box::new(authorization_key),
         }
     }
 }

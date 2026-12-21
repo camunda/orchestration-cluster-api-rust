@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IncidentProcessInstanceStatisticsByErrorQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// Statistics of active process instances grouped by incident error.
     #[serde(rename = "items")]
     pub items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult>,
@@ -22,8 +22,12 @@ pub struct IncidentProcessInstanceStatisticsByErrorQueryResult {
 
 impl IncidentProcessInstanceStatisticsByErrorQueryResult {
     pub fn new(
+        page: models::SearchQueryPageResponse,
         items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult>,
     ) -> IncidentProcessInstanceStatisticsByErrorQueryResult {
-        IncidentProcessInstanceStatisticsByErrorQueryResult { page: None, items }
+        IncidentProcessInstanceStatisticsByErrorQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

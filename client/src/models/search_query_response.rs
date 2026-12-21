@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchQueryResponse {
-    #[serde(default, rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
 }
 
 impl SearchQueryResponse {
-    pub fn new() -> SearchQueryResponse {
-        SearchQueryResponse { page: None }
+    pub fn new(page: models::SearchQueryPageResponse) -> SearchQueryResponse {
+        SearchQueryResponse {
+            page: Box::new(page),
+        }
     }
 }

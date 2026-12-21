@@ -13,18 +13,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizationSearchResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching authorizations.
-    #[serde(default, rename = "items", skip_serializing_if = "Option::is_none")]
-    pub items: Option<Vec<models::AuthorizationResult>>,
+    #[serde(rename = "items")]
+    pub items: Vec<models::AuthorizationResult>,
 }
 
 impl AuthorizationSearchResult {
-    pub fn new() -> AuthorizationSearchResult {
+    pub fn new(
+        page: models::SearchQueryPageResponse,
+        items: Vec<models::AuthorizationResult>,
+    ) -> AuthorizationSearchResult {
         AuthorizationSearchResult {
-            page: None,
-            items: None,
+            page: Box::new(page),
+            items,
         }
     }
 }

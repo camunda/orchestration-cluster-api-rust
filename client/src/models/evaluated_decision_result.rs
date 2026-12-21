@@ -42,12 +42,8 @@ pub struct EvaluatedDecisionResult {
     #[serde(rename = "decisionDefinitionKey")]
     pub decision_definition_key: Box<models::DecisionDefinitionKey>,
     /// The unique key identifying this decision evaluation instance.
-    #[serde(
-        default,
-        rename = "decisionEvaluationInstanceKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub decision_evaluation_instance_key: Option<models::DecisionEvaluationInstanceKey>,
+    #[serde(rename = "decisionEvaluationInstanceKey")]
+    pub decision_evaluation_instance_key: models::DecisionEvaluationInstanceKey,
 }
 
 impl EvaluatedDecisionResult {
@@ -62,6 +58,7 @@ impl EvaluatedDecisionResult {
         matched_rules: Vec<models::MatchedDecisionRuleItem>,
         evaluated_inputs: Vec<models::EvaluatedDecisionInputItem>,
         decision_definition_key: models::DecisionDefinitionKey,
+        decision_evaluation_instance_key: models::DecisionEvaluationInstanceKey,
     ) -> EvaluatedDecisionResult {
         EvaluatedDecisionResult {
             decision_definition_id,
@@ -73,7 +70,7 @@ impl EvaluatedDecisionResult {
             matched_rules,
             evaluated_inputs,
             decision_definition_key: Box::new(decision_definition_key),
-            decision_evaluation_instance_key: None,
+            decision_evaluation_instance_key,
         }
     }
 }

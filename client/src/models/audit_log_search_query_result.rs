@@ -13,15 +13,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditLogSearchQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching audit logs.
     #[serde(rename = "items")]
     pub items: Vec<models::AuditLogResult>,
 }
 
 impl AuditLogSearchQueryResult {
-    pub fn new(items: Vec<models::AuditLogResult>) -> AuditLogSearchQueryResult {
-        AuditLogSearchQueryResult { page: None, items }
+    pub fn new(
+        page: models::SearchQueryPageResponse,
+        items: Vec<models::AuditLogResult>,
+    ) -> AuditLogSearchQueryResult {
+        AuditLogSearchQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

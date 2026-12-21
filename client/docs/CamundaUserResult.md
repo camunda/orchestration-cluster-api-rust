@@ -4,7 +4,7 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
-**is_anonymous** | Option<**bool**> | Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty. | [optional]
+**is_anonymous** | **bool** | Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty. | 
 **username** | Option<**String**> | The username of the user. `null` when `isAnonymous` is `true`. | 
 **display_name** | Option<**String**> | The display name of the user. | 
 **email** | Option<**String**> | The email of the user. | 

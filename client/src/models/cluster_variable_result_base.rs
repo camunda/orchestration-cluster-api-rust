@@ -23,12 +23,11 @@ pub struct ClusterVariableResultBase {
     #[serde(rename = "tenantId", deserialize_with = "Option::deserialize")]
     pub tenant_id: Option<String>,
     /// A generic key-value metadata bag attached to the cluster variable. Values are strings or numbers.
-    #[serde(default, rename = "metadata", skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<
+    #[serde(rename = "metadata")]
+    pub metadata:
         std::collections::HashMap<String, models::CreateClusterVariableRequestMetadataValue>,
-    >,
-    #[serde(default, rename = "kind", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<models::ClusterVariableKindEnum>,
+    #[serde(rename = "kind")]
+    pub kind: models::ClusterVariableKindEnum,
 }
 
 impl ClusterVariableResultBase {
@@ -37,13 +36,18 @@ impl ClusterVariableResultBase {
         name: models::ClusterVariableName,
         scope: models::ClusterVariableScopeEnum,
         tenant_id: Option<String>,
+        metadata: std::collections::HashMap<
+            String,
+            models::CreateClusterVariableRequestMetadataValue,
+        >,
+        kind: models::ClusterVariableKindEnum,
     ) -> ClusterVariableResultBase {
         ClusterVariableResultBase {
             name,
             scope,
             tenant_id,
-            metadata: None,
-            kind: None,
+            metadata,
+            kind,
         }
     }
 }

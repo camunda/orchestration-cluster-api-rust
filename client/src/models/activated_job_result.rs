@@ -44,12 +44,8 @@ pub struct ActivatedJobResult {
     #[serde(rename = "tenantId")]
     pub tenant_id: models::TenantId,
     /// The ID of the physical tenant that the job-activation request was routed to; the default physical tenant when the request did not specify one.
-    #[serde(
-        default,
-        rename = "physicalTenantId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub physical_tenant_id: Option<String>,
+    #[serde(default, rename = "physicalTenantId")]
+    pub physical_tenant_id: String,
     /// The key, a unique identifier for the job.
     #[serde(rename = "jobKey")]
     pub job_key: Box<models::JobKey>,
@@ -62,52 +58,39 @@ pub struct ActivatedJobResult {
     /// The element instance key of the task.
     #[serde(rename = "elementInstanceKey")]
     pub element_instance_key: Box<models::ElementInstanceKey>,
-    #[serde(default, rename = "kind", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<models::JobKindEnum>,
-    #[serde(
-        default,
-        rename = "listenerEventType",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub listener_event_type: Option<models::JobListenerEventTypeEnum>,
+    #[serde(rename = "kind")]
+    pub kind: models::JobKindEnum,
+    #[serde(rename = "listenerEventType")]
+    pub listener_event_type: models::JobListenerEventTypeEnum,
     /// User task properties, if the job is a user task. This is `null` if the job is not a user task.
-    #[serde(
-        rename = "userTask",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub user_task: Option<Option<Box<models::UserTaskProperties>>>,
+    #[serde(rename = "userTask", deserialize_with = "Option::deserialize")]
+    pub user_task: Option<Box<models::UserTaskProperties>>,
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(default, rename = "tags", skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    #[serde(rename = "tags")]
+    pub tags: Vec<String>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The business ID of the owning process instance, inherited when the job was created. This is `null` for jobs created before version 8.10 and for jobs whose owning process instance has no business ID.
     #[serde(
-        rename = "businessId",
         default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        rename = "businessId",
+        deserialize_with = "Option::deserialize"
     )]
-    pub business_id: Option<Option<models::BusinessId>>,
+    pub business_id: Option<models::BusinessId>,
     /// The priority of the job. Higher values indicate higher priority. Jobs created before 8.10 have no stored priority; the API returns 0 for such jobs.
-    #[serde(default, rename = "priority", skip_serializing_if = "Option::is_none")]
-    pub priority: Option<i32>,
+    #[serde(default, rename = "priority")]
+    pub priority: i32,
     /// The lease token identifying this activation. This is `null` when the job was activated without a lease.
     #[serde(
-        rename = "jobLeaseToken",
         default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        rename = "jobLeaseToken",
+        deserialize_with = "Option::deserialize"
     )]
-    pub job_lease_token: Option<Option<models::JobLeaseToken>>,
+    pub job_lease_token: Option<models::JobLeaseToken>,
 }
 
 impl ActivatedJobResult {
@@ -122,10 +105,19 @@ impl ActivatedJobResult {
         deadline: i64,
         variables: std::collections::HashMap<String, serde_json::Value>,
         tenant_id: models::TenantId,
+        physical_tenant_id: String,
         job_key: models::JobKey,
         process_instance_key: models::ProcessInstanceKey,
         process_definition_key: models::ProcessDefinitionKey,
         element_instance_key: models::ElementInstanceKey,
+        kind: models::JobKindEnum,
+        listener_event_type: models::JobListenerEventTypeEnum,
+        user_task: Option<models::UserTaskProperties>,
+        tags: Vec<String>,
+        root_process_instance_key: Option<models::ProcessInstanceKey>,
+        business_id: Option<models::BusinessId>,
+        priority: i32,
+        job_lease_token: Option<models::JobLeaseToken>,
     ) -> ActivatedJobResult {
         ActivatedJobResult {
             r#type,
@@ -138,19 +130,27 @@ impl ActivatedJobResult {
             deadline,
             variables,
             tenant_id,
-            physical_tenant_id: None,
+            physical_tenant_id,
             job_key: Box::new(job_key),
             process_instance_key: Box::new(process_instance_key),
             process_definition_key: Box::new(process_definition_key),
             element_instance_key: Box::new(element_instance_key),
-            kind: None,
-            listener_event_type: None,
-            user_task: None,
-            tags: None,
-            root_process_instance_key: None,
-            business_id: None,
-            priority: None,
-            job_lease_token: None,
+            kind,
+            listener_event_type,
+            user_task: if let Some(x) = user_task {
+                Some(Box::new(x))
+            } else {
+                None
+            },
+            tags,
+            root_process_instance_key: if let Some(x) = root_process_instance_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
+            business_id,
+            priority,
+            job_lease_token,
         }
     }
 }

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlobalTaskListenerSearchQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching global listeners.
     #[serde(rename = "items")]
     pub items: Vec<models::GlobalTaskListenerResult>,
@@ -22,8 +22,12 @@ pub struct GlobalTaskListenerSearchQueryResult {
 
 impl GlobalTaskListenerSearchQueryResult {
     pub fn new(
+        page: models::SearchQueryPageResponse,
         items: Vec<models::GlobalTaskListenerResult>,
     ) -> GlobalTaskListenerSearchQueryResult {
-        GlobalTaskListenerSearchQueryResult { page: None, items }
+        GlobalTaskListenerSearchQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

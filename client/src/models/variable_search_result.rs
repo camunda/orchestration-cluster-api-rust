@@ -14,51 +14,58 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariableSearchResult {
     /// Name of this variable.
-    #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    #[serde(rename = "name")]
+    pub name: String,
     /// Tenant ID of this variable.
-    #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<models::TenantId>,
+    #[serde(rename = "tenantId")]
+    pub tenant_id: models::TenantId,
     /// The key for this variable.
-    #[serde(rename = "variableKey", skip_serializing_if = "Option::is_none")]
-    pub variable_key: Option<Box<models::VariableKey>>,
+    #[serde(rename = "variableKey")]
+    pub variable_key: Box<models::VariableKey>,
     /// The key of the scope where this variable is directly defined. For process-level variables, this is the process instance key. For local variables, this is the key of the specific element instance (task, subprocess, gateway, event, etc.) where the variable is directly defined.
-    #[serde(rename = "scopeKey", skip_serializing_if = "Option::is_none")]
-    pub scope_key: Option<Box<models::ScopeKey>>,
+    #[serde(rename = "scopeKey")]
+    pub scope_key: Box<models::ScopeKey>,
     /// The key of the process instance of this variable.
-    #[serde(rename = "processInstanceKey", skip_serializing_if = "Option::is_none")]
-    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    #[serde(rename = "processInstanceKey")]
+    pub process_instance_key: Box<models::ProcessInstanceKey>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// Value of this variable. Can be truncated.
-    #[serde(default, rename = "value", skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
+    #[serde(rename = "value")]
+    pub value: String,
     /// Whether the value is truncated or not.
-    #[serde(
-        default,
-        rename = "isTruncated",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_truncated: Option<bool>,
+    #[serde(rename = "isTruncated")]
+    pub is_truncated: bool,
 }
 
 impl VariableSearchResult {
-    pub fn new() -> VariableSearchResult {
+    pub fn new(
+        name: String,
+        tenant_id: models::TenantId,
+        variable_key: models::VariableKey,
+        scope_key: models::ScopeKey,
+        process_instance_key: models::ProcessInstanceKey,
+        root_process_instance_key: Option<models::ProcessInstanceKey>,
+        value: String,
+        is_truncated: bool,
+    ) -> VariableSearchResult {
         VariableSearchResult {
-            name: None,
-            tenant_id: None,
-            variable_key: None,
-            scope_key: None,
-            process_instance_key: None,
-            root_process_instance_key: None,
-            value: None,
-            is_truncated: None,
+            name,
+            tenant_id,
+            variable_key: Box::new(variable_key),
+            scope_key: Box::new(scope_key),
+            process_instance_key: Box::new(process_instance_key),
+            root_process_instance_key: if let Some(x) = root_process_instance_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
+            value,
+            is_truncated,
         }
     }
 }

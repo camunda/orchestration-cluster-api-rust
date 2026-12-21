@@ -14,51 +14,41 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResourceResult {
     /// The resource name from which this resource was parsed.
-    #[serde(
-        default,
-        rename = "resourceName",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource_name: Option<String>,
+    #[serde(rename = "resourceName")]
+    pub resource_name: String,
     /// The assigned resource version.
-    #[serde(default, rename = "version", skip_serializing_if = "Option::is_none")]
-    pub version: Option<i32>,
+    #[serde(rename = "version")]
+    pub version: i32,
     /// The version tag of this resource.
-    #[serde(
-        rename = "versionTag",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub version_tag: Option<Option<String>>,
+    #[serde(rename = "versionTag", deserialize_with = "Option::deserialize")]
+    pub version_tag: Option<String>,
     /// The resource ID of this resource.
-    #[serde(
-        default,
-        rename = "resourceId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource_id: Option<String>,
+    #[serde(rename = "resourceId")]
+    pub resource_id: String,
     /// The tenant ID of this resource.
-    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<models::TenantId>,
+    #[serde(rename = "tenantId")]
+    pub tenant_id: models::TenantId,
     /// The unique key of this resource.
-    #[serde(
-        default,
-        rename = "resourceKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource_key: Option<Box<models::ResourceKey>>,
+    #[serde(rename = "resourceKey")]
+    pub resource_key: Box<models::ResourceKey>,
 }
 
 impl ResourceResult {
-    pub fn new() -> ResourceResult {
+    pub fn new(
+        resource_name: String,
+        version: i32,
+        version_tag: Option<String>,
+        resource_id: String,
+        tenant_id: models::TenantId,
+        resource_key: models::ResourceKey,
+    ) -> ResourceResult {
         ResourceResult {
-            resource_name: None,
-            version: None,
-            version_tag: None,
-            resource_id: None,
-            tenant_id: None,
-            resource_key: None,
+            resource_name,
+            version,
+            version_tag,
+            resource_id,
+            tenant_id,
+            resource_key: Box::new(resource_key),
         }
     }
 }

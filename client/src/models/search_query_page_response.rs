@@ -18,38 +18,29 @@ pub struct SearchQueryPageResponse {
     #[serde(rename = "totalItems")]
     pub total_items: i64,
     /// Indicates whether the `totalItems` value has been capped due to system limits. When true, `totalItems` is a lower bound and the actual number of matching items is greater than the reported value.
-    #[serde(
-        default,
-        rename = "hasMoreTotalItems",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub has_more_total_items: Option<bool>,
+    #[serde(rename = "hasMoreTotalItems")]
+    pub has_more_total_items: bool,
     /// The cursor value for getting the previous page of results. Use this in the `before` field of an ensuing request.
-    #[serde(
-        rename = "startCursor",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub start_cursor: Option<Option<models::StartCursor>>,
+    #[serde(rename = "startCursor", deserialize_with = "Option::deserialize")]
+    pub start_cursor: Option<models::StartCursor>,
     /// The cursor value for getting the next page of results. Use this in the `after` field of an ensuing request.
-    #[serde(
-        rename = "endCursor",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub end_cursor: Option<Option<models::EndCursor>>,
+    #[serde(rename = "endCursor", deserialize_with = "Option::deserialize")]
+    pub end_cursor: Option<models::EndCursor>,
 }
 
 impl SearchQueryPageResponse {
     /// Pagination information about the search results.
-    pub fn new(total_items: i64) -> SearchQueryPageResponse {
+    pub fn new(
+        total_items: i64,
+        has_more_total_items: bool,
+        start_cursor: Option<models::StartCursor>,
+        end_cursor: Option<models::EndCursor>,
+    ) -> SearchQueryPageResponse {
         SearchQueryPageResponse {
             total_items,
-            has_more_total_items: None,
-            start_cursor: None,
-            end_cursor: None,
+            has_more_total_items,
+            start_cursor,
+            end_cursor,
         }
     }
 }

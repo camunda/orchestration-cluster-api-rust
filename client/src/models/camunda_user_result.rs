@@ -14,12 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CamundaUserResult {
     /// Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty.
-    #[serde(
-        default,
-        rename = "isAnonymous",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_anonymous: Option<bool>,
+    #[serde(default, rename = "isAnonymous")]
+    pub is_anonymous: bool,
     /// The username of the user. `null` when `isAnonymous` is `true`.
     #[serde(rename = "username", deserialize_with = "Option::deserialize")]
     pub username: Option<models::Username>,
@@ -54,6 +50,7 @@ pub struct CamundaUserResult {
 
 impl CamundaUserResult {
     pub fn new(
+        is_anonymous: bool,
         username: Option<models::Username>,
         display_name: Option<String>,
         email: Option<String>,
@@ -66,7 +63,7 @@ impl CamundaUserResult {
         can_logout: bool,
     ) -> CamundaUserResult {
         CamundaUserResult {
-            is_anonymous: None,
+            is_anonymous,
             username,
             display_name,
             email,

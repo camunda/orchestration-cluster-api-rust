@@ -14,220 +14,164 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserTaskResult {
     /// The name for this user task.
-    #[serde(
-        rename = "name",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub name: Option<Option<String>>,
+    #[serde(rename = "name", deserialize_with = "Option::deserialize")]
+    pub name: Option<String>,
     /// The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name, when its evaluation fails, and for user tasks created before version 8.11. An empty or failed evaluation leaves the field empty.
-    #[serde(
-        rename = "displayName",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub display_name: Option<Option<String>>,
-    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
-    pub state: Option<models::UserTaskStateEnum>,
+    #[serde(rename = "displayName", deserialize_with = "Option::deserialize")]
+    pub display_name: Option<String>,
+    #[serde(rename = "state")]
+    pub state: models::UserTaskStateEnum,
     /// The assignee of the user task.
-    #[serde(
-        rename = "assignee",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub assignee: Option<Option<String>>,
+    #[serde(rename = "assignee", deserialize_with = "Option::deserialize")]
+    pub assignee: Option<String>,
     /// The element ID of the user task.
-    #[serde(default, rename = "elementId", skip_serializing_if = "Option::is_none")]
-    pub element_id: Option<models::ElementId>,
+    #[serde(rename = "elementId")]
+    pub element_id: models::ElementId,
     /// The candidate groups for this user task.
-    #[serde(
-        default,
-        rename = "candidateGroups",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub candidate_groups: Option<Vec<String>>,
+    #[serde(rename = "candidateGroups")]
+    pub candidate_groups: Vec<String>,
     /// The candidate users for this user task.
-    #[serde(
-        default,
-        rename = "candidateUsers",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub candidate_users: Option<Vec<String>>,
+    #[serde(rename = "candidateUsers")]
+    pub candidate_users: Vec<String>,
     /// The ID of the process definition.
-    #[serde(
-        default,
-        rename = "processDefinitionId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_definition_id: Option<models::ProcessDefinitionId>,
+    #[serde(rename = "processDefinitionId")]
+    pub process_definition_id: models::ProcessDefinitionId,
     /// The creation date of a user task.
-    #[serde(
-        default,
-        rename = "creationDate",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub creation_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "creationDate")]
+    pub creation_date: chrono::DateTime<chrono::FixedOffset>,
     /// The completion date of a user task.
-    #[serde(
-        rename = "completionDate",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub completion_date: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "completionDate", deserialize_with = "Option::deserialize")]
+    pub completion_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The follow date of a user task.
-    #[serde(
-        rename = "followUpDate",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub follow_up_date: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "followUpDate", deserialize_with = "Option::deserialize")]
+    pub follow_up_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The due date of a user task.
-    #[serde(
-        rename = "dueDate",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub due_date: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "dueDate", deserialize_with = "Option::deserialize")]
+    pub due_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The unique identifier of the tenant.
-    #[serde(default, rename = "tenantId", skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<models::TenantId>,
+    #[serde(rename = "tenantId")]
+    pub tenant_id: models::TenantId,
     /// The external form reference.
     #[serde(
         rename = "externalFormReference",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub external_form_reference: Option<Option<String>>,
+    pub external_form_reference: Option<String>,
     /// The version of the process definition.
-    #[serde(
-        default,
-        rename = "processDefinitionVersion",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_definition_version: Option<i32>,
+    #[serde(rename = "processDefinitionVersion")]
+    pub process_definition_version: i32,
     /// Custom headers for the user task.
-    #[serde(
-        default,
-        rename = "customHeaders",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub custom_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(rename = "customHeaders")]
+    pub custom_headers: std::collections::HashMap<String, String>,
     /// The priority of a user task. The higher the value the higher the priority.
-    #[serde(default, rename = "priority", skip_serializing_if = "Option::is_none")]
-    pub priority: Option<i32>,
+    #[serde(rename = "priority")]
+    pub priority: i32,
     /// Whether the user task is suspended because its owning process instance is suspended.
-    #[serde(
-        default,
-        rename = "isSuspended",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_suspended: Option<bool>,
+    #[serde(rename = "isSuspended")]
+    pub is_suspended: bool,
     /// The key of the user task.
-    #[serde(
-        default,
-        rename = "userTaskKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub user_task_key: Option<Box<models::UserTaskKey>>,
+    #[serde(rename = "userTaskKey")]
+    pub user_task_key: Box<models::UserTaskKey>,
     /// The key of the element instance.
-    #[serde(
-        default,
-        rename = "elementInstanceKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub element_instance_key: Option<Box<models::ElementInstanceKey>>,
+    #[serde(rename = "elementInstanceKey")]
+    pub element_instance_key: Box<models::ElementInstanceKey>,
     /// The name of the process definition. This is `null` if the process has no name defined.
-    #[serde(
-        rename = "processName",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_name: Option<Option<String>>,
+    #[serde(rename = "processName", deserialize_with = "Option::deserialize")]
+    pub process_name: Option<String>,
     /// The key of the process definition.
-    #[serde(
-        default,
-        rename = "processDefinitionKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_definition_key: Option<Box<models::ProcessDefinitionKey>>,
+    #[serde(rename = "processDefinitionKey")]
+    pub process_definition_key: Box<models::ProcessDefinitionKey>,
     /// The key of the process instance.
-    #[serde(
-        default,
-        rename = "processInstanceKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_instance_key: Option<Box<models::ProcessInstanceKey>>,
+    #[serde(rename = "processInstanceKey")]
+    pub process_instance_key: Box<models::ProcessInstanceKey>,
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks created before version 8.10, and for user tasks whose owning process instance has no business ID.
-    #[serde(
-        rename = "businessId",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub business_id: Option<Option<models::BusinessId>>,
+    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    pub business_id: Option<models::BusinessId>,
     /// The key of the form.
-    #[serde(
-        rename = "formKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub form_key: Option<Option<Box<models::FormKey>>>,
+    #[serde(rename = "formKey", deserialize_with = "Option::deserialize")]
+    pub form_key: Option<Box<models::FormKey>>,
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(default, rename = "tags", skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    #[serde(rename = "tags")]
+    pub tags: Vec<String>,
     /// The variables of this user task named in `includeVariables`, one entry per name the user task has, with the value visible to the user task (the innermost scope wins). An empty array when `includeVariables` is not set or is empty, or when the user task has none of the named variables. Only Search user tasks reads `includeVariables`: Get user task always returns an empty array.  Each `value` is the stored preview of the variable, at most 8,191 characters (4,000 on Oracle), and `isTruncated` is `true` when the full value is longer. There is no `truncateValues` parameter. A truncated object or array is not valid JSON, so do not parse it; to get the full value, call Search user task effective variables (`POST /v2/user-tasks/{userTaskKey}/effective-variables/search`) with `truncateValues=false`, filtered on the `name` of the entry. That endpoint resolves the innermost scope the same way.
-    #[serde(default, rename = "variables", skip_serializing_if = "Option::is_none")]
-    pub variables: Option<Vec<models::VariableSearchResult>>,
+    #[serde(rename = "variables")]
+    pub variables: Vec<models::VariableSearchResult>,
 }
 
 impl UserTaskResult {
-    pub fn new() -> UserTaskResult {
+    pub fn new(
+        name: Option<String>,
+        display_name: Option<String>,
+        state: models::UserTaskStateEnum,
+        assignee: Option<String>,
+        element_id: models::ElementId,
+        candidate_groups: Vec<String>,
+        candidate_users: Vec<String>,
+        process_definition_id: models::ProcessDefinitionId,
+        creation_date: chrono::DateTime<chrono::FixedOffset>,
+        completion_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+        follow_up_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+        due_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+        tenant_id: models::TenantId,
+        external_form_reference: Option<String>,
+        process_definition_version: i32,
+        custom_headers: std::collections::HashMap<String, String>,
+        priority: i32,
+        is_suspended: bool,
+        user_task_key: models::UserTaskKey,
+        element_instance_key: models::ElementInstanceKey,
+        process_name: Option<String>,
+        process_definition_key: models::ProcessDefinitionKey,
+        process_instance_key: models::ProcessInstanceKey,
+        root_process_instance_key: Option<models::ProcessInstanceKey>,
+        business_id: Option<models::BusinessId>,
+        form_key: Option<models::FormKey>,
+        tags: Vec<String>,
+        variables: Vec<models::VariableSearchResult>,
+    ) -> UserTaskResult {
         UserTaskResult {
-            name: None,
-            display_name: None,
-            state: None,
-            assignee: None,
-            element_id: None,
-            candidate_groups: None,
-            candidate_users: None,
-            process_definition_id: None,
-            creation_date: None,
-            completion_date: None,
-            follow_up_date: None,
-            due_date: None,
-            tenant_id: None,
-            external_form_reference: None,
-            process_definition_version: None,
-            custom_headers: None,
-            priority: None,
-            is_suspended: None,
-            user_task_key: None,
-            element_instance_key: None,
-            process_name: None,
-            process_definition_key: None,
-            process_instance_key: None,
-            root_process_instance_key: None,
-            business_id: None,
-            form_key: None,
-            tags: None,
-            variables: None,
+            name,
+            display_name,
+            state,
+            assignee,
+            element_id,
+            candidate_groups,
+            candidate_users,
+            process_definition_id,
+            creation_date,
+            completion_date,
+            follow_up_date,
+            due_date,
+            tenant_id,
+            external_form_reference,
+            process_definition_version,
+            custom_headers,
+            priority,
+            is_suspended,
+            user_task_key: Box::new(user_task_key),
+            element_instance_key: Box::new(element_instance_key),
+            process_name,
+            process_definition_key: Box::new(process_definition_key),
+            process_instance_key: Box::new(process_instance_key),
+            root_process_instance_key: if let Some(x) = root_process_instance_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
+            business_id,
+            form_key: if let Some(x) = form_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
+            tags,
+            variables,
         }
     }
 }

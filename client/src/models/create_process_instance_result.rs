@@ -32,23 +32,18 @@ pub struct CreateProcessInstanceResult {
     #[serde(rename = "processInstanceKey")]
     pub process_instance_key: Box<models::ProcessInstanceKey>,
     /// List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100.
-    #[serde(default, rename = "tags", skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    #[serde(default, rename = "tags")]
+    pub tags: Vec<String>,
     /// Business id as provided on creation.
     #[serde(
+        default,
         rename = "businessId",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub business_id: Option<Option<models::BusinessId>>,
-    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN.
-    #[serde(
-        default,
-        rename = "processName",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub process_name: Option<String>,
+    pub business_id: Option<models::BusinessId>,
+    /// The name of the process which this instance was created for, as defined in the BPMN. Returns an empty string if no name was defined in the BPMN. Also empty when an older server (e.g. 8.10.x) omits the field, even if the BPMN defines a name, so an empty value does not prove the process is unnamed.
+    #[serde(default, rename = "processName")]
+    pub process_name: String,
 }
 
 impl CreateProcessInstanceResult {
@@ -59,6 +54,9 @@ impl CreateProcessInstanceResult {
         variables: std::collections::HashMap<String, serde_json::Value>,
         process_definition_key: models::ProcessDefinitionKey,
         process_instance_key: models::ProcessInstanceKey,
+        tags: Vec<String>,
+        business_id: Option<models::BusinessId>,
+        process_name: String,
     ) -> CreateProcessInstanceResult {
         CreateProcessInstanceResult {
             process_definition_id,
@@ -67,9 +65,9 @@ impl CreateProcessInstanceResult {
             variables,
             process_definition_key: Box::new(process_definition_key),
             process_instance_key: Box::new(process_instance_key),
-            tags: None,
-            business_id: None,
-            process_name: None,
+            tags,
+            business_id,
+            process_name,
         }
     }
 }

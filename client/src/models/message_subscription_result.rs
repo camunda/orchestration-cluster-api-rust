@@ -14,13 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageSubscriptionResult {
     /// The business id inherited from the subscribing process instance when this message subscription was opened. It is `null` when the process instance has no business id, and for message start event subscriptions, which are not tied to a process instance.
-    #[serde(
-        rename = "businessId",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub business_id: Option<Option<models::BusinessId>>,
+    #[serde(rename = "businessId", deserialize_with = "Option::deserialize")]
+    pub business_id: Option<models::BusinessId>,
     /// The message subscription key associated with this message subscription.
     #[serde(rename = "messageSubscriptionKey")]
     pub message_subscription_key: Box<models::MessageSubscriptionKey>,
@@ -42,11 +37,9 @@ pub struct MessageSubscriptionResult {
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The element ID associated with this message subscription.
     #[serde(rename = "elementId")]
     pub element_id: models::ElementId,
@@ -67,51 +60,32 @@ pub struct MessageSubscriptionResult {
     /// The correlation key of the message subscription.
     #[serde(rename = "correlationKey", deserialize_with = "Option::deserialize")]
     pub correlation_key: Option<String>,
-    #[serde(
-        default,
-        rename = "messageSubscriptionType",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub message_subscription_type: Option<models::MessageSubscriptionTypeEnum>,
+    #[serde(rename = "messageSubscriptionType")]
+    pub message_subscription_type: models::MessageSubscriptionTypeEnum,
     /// The subset of `zeebe:properties` extension properties whose keys start with the `io.camunda.tool:` prefix, extracted from the BPMN element associated with this subscription. Empty object when no matching properties are defined.
-    #[serde(
-        default,
-        rename = "toolProperties",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub tool_properties: Option<std::collections::HashMap<String, String>>,
+    #[serde(rename = "toolProperties")]
+    pub tool_properties: std::collections::HashMap<String, String>,
     /// The name of the process definition associated with this message subscription.
     #[serde(
         rename = "processDefinitionName",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub process_definition_name: Option<Option<String>>,
+    pub process_definition_name: Option<String>,
     /// The version of the process definition associated with this message subscription.
     #[serde(
         rename = "processDefinitionVersion",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub process_definition_version: Option<Option<i32>>,
+    pub process_definition_version: Option<i32>,
     /// Tool name extracted from the `io.camunda.tool:name` zeebe:property. Null when the property is absent.
-    #[serde(
-        rename = "toolName",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub tool_name: Option<Option<String>>,
+    #[serde(rename = "toolName", deserialize_with = "Option::deserialize")]
+    pub tool_name: Option<String>,
     /// Inbound connector type extracted from the `inbound.type` zeebe:property. Null when the property is absent.
     #[serde(
         rename = "inboundConnectorType",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub inbound_connector_type: Option<Option<String>>,
+    pub inbound_connector_type: Option<String>,
     /// The unique identifier of the tenant.
     #[serde(rename = "tenantId")]
     pub tenant_id: models::TenantId,
@@ -119,20 +93,28 @@ pub struct MessageSubscriptionResult {
 
 impl MessageSubscriptionResult {
     pub fn new(
+        business_id: Option<models::BusinessId>,
         message_subscription_key: models::MessageSubscriptionKey,
         process_definition_id: models::ProcessDefinitionId,
         process_definition_key: Option<models::ProcessDefinitionKey>,
         process_instance_key: Option<models::ProcessInstanceKey>,
+        root_process_instance_key: Option<models::ProcessInstanceKey>,
         element_id: models::ElementId,
         element_instance_key: Option<models::ElementInstanceKey>,
         message_subscription_state: models::MessageSubscriptionStateEnum,
         last_updated_date: chrono::DateTime<chrono::FixedOffset>,
         message_name: String,
         correlation_key: Option<String>,
+        message_subscription_type: models::MessageSubscriptionTypeEnum,
+        tool_properties: std::collections::HashMap<String, String>,
+        process_definition_name: Option<String>,
+        process_definition_version: Option<i32>,
+        tool_name: Option<String>,
+        inbound_connector_type: Option<String>,
         tenant_id: models::TenantId,
     ) -> MessageSubscriptionResult {
         MessageSubscriptionResult {
-            business_id: None,
+            business_id,
             message_subscription_key: Box::new(message_subscription_key),
             process_definition_id,
             process_definition_key: if let Some(x) = process_definition_key {
@@ -145,7 +127,11 @@ impl MessageSubscriptionResult {
             } else {
                 None
             },
-            root_process_instance_key: None,
+            root_process_instance_key: if let Some(x) = root_process_instance_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
             element_id,
             element_instance_key: if let Some(x) = element_instance_key {
                 Some(Box::new(x))
@@ -156,12 +142,12 @@ impl MessageSubscriptionResult {
             last_updated_date,
             message_name,
             correlation_key,
-            message_subscription_type: None,
-            tool_properties: None,
-            process_definition_name: None,
-            process_definition_version: None,
-            tool_name: None,
-            inbound_connector_type: None,
+            message_subscription_type,
+            tool_properties,
+            process_definition_name,
+            process_definition_version,
+            tool_name,
+            inbound_connector_type,
             tenant_id,
         }
     }

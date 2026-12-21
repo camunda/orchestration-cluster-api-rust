@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BatchOperationItemSearchQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching batch operation items.
     #[serde(rename = "items")]
     pub items: Vec<models::BatchOperationItemResponse>,
@@ -22,8 +22,12 @@ pub struct BatchOperationItemSearchQueryResult {
 
 impl BatchOperationItemSearchQueryResult {
     pub fn new(
+        page: models::SearchQueryPageResponse,
         items: Vec<models::BatchOperationItemResponse>,
     ) -> BatchOperationItemSearchQueryResult {
-        BatchOperationItemSearchQueryResult { page: None, items }
+        BatchOperationItemSearchQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

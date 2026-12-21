@@ -21,30 +21,26 @@ pub struct LicenseResponse {
     #[serde(rename = "licenseType")]
     pub license_type: String,
     /// Will be false when a license contains a non-commerical=true property
-    #[serde(
-        default,
-        rename = "isCommercial",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_commercial: Option<bool>,
+    #[serde(rename = "isCommercial")]
+    pub is_commercial: bool,
     /// The date when the Camunda license expires
-    #[serde(
-        rename = "expiresAt",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub expires_at: Option<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    #[serde(rename = "expiresAt", deserialize_with = "Option::deserialize")]
+    pub expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl LicenseResponse {
     /// The response of a license request.
-    pub fn new(valid_license: bool, license_type: String) -> LicenseResponse {
+    pub fn new(
+        valid_license: bool,
+        license_type: String,
+        is_commercial: bool,
+        expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    ) -> LicenseResponse {
         LicenseResponse {
             valid_license,
             license_type,
-            is_commercial: None,
-            expires_at: None,
+            is_commercial,
+            expires_at,
         }
     }
 }

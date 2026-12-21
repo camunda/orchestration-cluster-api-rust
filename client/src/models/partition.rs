@@ -15,31 +15,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Partition {
     /// The unique ID of this partition.
-    #[serde(
-        default,
-        rename = "partitionId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub partition_id: Option<i32>,
+    #[serde(rename = "partitionId")]
+    pub partition_id: i32,
     /// Describes the Raft role of the broker for a given partition.
-    #[serde(default, rename = "role", skip_serializing_if = "Option::is_none")]
-    pub role: Option<Role>,
+    #[serde(rename = "role")]
+    pub role: Role,
     /// Describes the current health of the partition.
-    #[serde(default, rename = "health", skip_serializing_if = "Option::is_none")]
-    pub health: Option<Health>,
+    #[serde(rename = "health")]
+    pub health: Health,
     /// Describes the current operational state of the partition within the cluster configuration.
-    #[serde(default, rename = "state", skip_serializing_if = "Option::is_none")]
-    pub state: Option<State>,
+    #[serde(rename = "state")]
+    pub state: State,
 }
 
 impl Partition {
     /// Provides information on a partition within a broker node.
-    pub fn new() -> Partition {
+    pub fn new(partition_id: i32, role: Role, health: Health, state: State) -> Partition {
         Partition {
-            partition_id: None,
-            role: None,
-            health: None,
-            state: None,
+            partition_id,
+            role,
+            health,
+            state,
         }
     }
 }

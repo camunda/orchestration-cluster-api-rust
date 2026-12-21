@@ -16,39 +16,31 @@ use serde::{Deserialize, Serialize};
 pub struct SystemConfigurationResponse {
     #[serde(rename = "jobMetrics")]
     pub job_metrics: Box<models::JobMetricsConfigurationResponse>,
-    #[serde(
-        default,
-        rename = "components",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub components: Option<Box<models::ComponentsConfigurationResponse>>,
-    #[serde(
-        default,
-        rename = "deployment",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deployment: Option<Box<models::DeploymentConfigurationResponse>>,
-    #[serde(
-        default,
-        rename = "authentication",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub authentication: Option<Box<models::AuthenticationConfigurationResponse>>,
-    #[serde(default, rename = "cloud", skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<Box<models::CloudConfigurationResponse>>,
+    #[serde(rename = "components")]
+    pub components: Box<models::ComponentsConfigurationResponse>,
+    #[serde(rename = "deployment")]
+    pub deployment: Box<models::DeploymentConfigurationResponse>,
+    #[serde(rename = "authentication")]
+    pub authentication: Box<models::AuthenticationConfigurationResponse>,
+    #[serde(rename = "cloud")]
+    pub cloud: Box<models::CloudConfigurationResponse>,
 }
 
 impl SystemConfigurationResponse {
     /// Envelope for all system configuration sections. Each property represents a feature area.
     pub fn new(
         job_metrics: models::JobMetricsConfigurationResponse,
+        components: models::ComponentsConfigurationResponse,
+        deployment: models::DeploymentConfigurationResponse,
+        authentication: models::AuthenticationConfigurationResponse,
+        cloud: models::CloudConfigurationResponse,
     ) -> SystemConfigurationResponse {
         SystemConfigurationResponse {
             job_metrics: Box::new(job_metrics),
-            components: None,
-            deployment: None,
-            authentication: None,
-            cloud: None,
+            components: Box::new(components),
+            deployment: Box::new(deployment),
+            authentication: Box::new(authentication),
+            cloud: Box::new(cloud),
         }
     }
 }

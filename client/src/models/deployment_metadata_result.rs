@@ -32,13 +32,8 @@ pub struct DeploymentMetadataResult {
     #[serde(rename = "form", deserialize_with = "Option::deserialize")]
     pub form: Option<Box<models::DeploymentFormResult>>,
     /// Deployed resource.
-    #[serde(
-        rename = "resource",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resource: Option<Option<Box<models::DeploymentResourceResult>>>,
+    #[serde(rename = "resource", deserialize_with = "Option::deserialize")]
+    pub resource: Option<Box<models::DeploymentResourceResult>>,
 }
 
 impl DeploymentMetadataResult {
@@ -47,6 +42,7 @@ impl DeploymentMetadataResult {
         decision_definition: Option<models::DeploymentDecisionResult>,
         decision_requirements: Option<models::DeploymentDecisionRequirementsResult>,
         form: Option<models::DeploymentFormResult>,
+        resource: Option<models::DeploymentResourceResult>,
     ) -> DeploymentMetadataResult {
         DeploymentMetadataResult {
             process_definition: if let Some(x) = process_definition {
@@ -69,7 +65,11 @@ impl DeploymentMetadataResult {
             } else {
                 None
             },
-            resource: None,
+            resource: if let Some(x) = resource {
+                Some(Box::new(x))
+            } else {
+                None
+            },
         }
     }
 }

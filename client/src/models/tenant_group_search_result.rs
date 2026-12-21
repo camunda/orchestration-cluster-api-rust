@@ -13,15 +13,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TenantGroupSearchResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching groups.
     #[serde(rename = "items")]
     pub items: Vec<models::TenantGroupResult>,
 }
 
 impl TenantGroupSearchResult {
-    pub fn new(items: Vec<models::TenantGroupResult>) -> TenantGroupSearchResult {
-        TenantGroupSearchResult { page: None, items }
+    pub fn new(
+        page: models::SearchQueryPageResponse,
+        items: Vec<models::TenantGroupResult>,
+    ) -> TenantGroupSearchResult {
+        TenantGroupSearchResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthenticatedCamundaUserResult {
     /// Always `false`, because the caller has an identity.
-    #[serde(rename = "isAnonymous", skip_serializing_if = "Option::is_none")]
-    pub is_anonymous: Option<bool>,
+    #[serde(rename = "isAnonymous")]
+    pub is_anonymous: bool,
     /// The username of the user.
     #[serde(rename = "username")]
     pub username: models::Username,
@@ -50,6 +50,7 @@ pub struct AuthenticatedCamundaUserResult {
 
 impl AuthenticatedCamundaUserResult {
     pub fn new(
+        is_anonymous: bool,
         username: models::Username,
         display_name: Option<String>,
         email: Option<String>,
@@ -62,7 +63,7 @@ impl AuthenticatedCamundaUserResult {
         can_logout: bool,
     ) -> AuthenticatedCamundaUserResult {
         AuthenticatedCamundaUserResult {
-            is_anonymous: None,
+            is_anonymous,
             username,
             display_name,
             email,

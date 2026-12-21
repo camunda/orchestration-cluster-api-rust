@@ -4,7 +4,7 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
-**is_anonymous** | Option<**bool**> | Always `false`, because the caller has an identity. | [optional]
+**is_anonymous** | **bool** | Always `false`, because the caller has an identity. | 
 **username** | **String** | The username of the user. | 
 **display_name** | Option<**String**> | The display name of the user. | 
 **email** | Option<**String**> | The email of the user. | 

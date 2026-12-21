@@ -23,11 +23,9 @@ pub struct ProcessInstanceSequenceFlowResult {
     /// The key of the root process instance. The root process instance is the top-level ancestor in the process instance hierarchy. This field is only present for data belonging to process instance hierarchies created in version 8.9 or later.
     #[serde(
         rename = "rootProcessInstanceKey",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "Option::deserialize"
     )]
-    pub root_process_instance_key: Option<Option<Box<models::ProcessInstanceKey>>>,
+    pub root_process_instance_key: Option<Box<models::ProcessInstanceKey>>,
     /// The process definition key. This field is not present for sequence flows imported by Operate 8.1 or earlier.
     #[serde(
         rename = "processDefinitionKey",
@@ -53,6 +51,7 @@ impl ProcessInstanceSequenceFlowResult {
     pub fn new(
         sequence_flow_id: String,
         process_instance_key: models::ProcessInstanceKey,
+        root_process_instance_key: Option<models::ProcessInstanceKey>,
         process_definition_key: Option<models::ProcessDefinitionKey>,
         process_definition_id: Option<models::ProcessDefinitionId>,
         element_id: models::ElementId,
@@ -61,7 +60,11 @@ impl ProcessInstanceSequenceFlowResult {
         ProcessInstanceSequenceFlowResult {
             sequence_flow_id,
             process_instance_key: Box::new(process_instance_key),
-            root_process_instance_key: None,
+            root_process_instance_key: if let Some(x) = root_process_instance_key {
+                Some(Box::new(x))
+            } else {
+                None
+            },
             process_definition_key: if let Some(x) = process_definition_key {
                 Some(Box::new(x))
             } else {

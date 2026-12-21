@@ -13,15 +13,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ElementInstanceSearchQueryResult {
-    #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
-    pub page: Option<Box<models::SearchQueryPageResponse>>,
+    #[serde(rename = "page")]
+    pub page: Box<models::SearchQueryPageResponse>,
     /// The matching element instances.
     #[serde(rename = "items")]
     pub items: Vec<models::ElementInstanceResult>,
 }
 
 impl ElementInstanceSearchQueryResult {
-    pub fn new(items: Vec<models::ElementInstanceResult>) -> ElementInstanceSearchQueryResult {
-        ElementInstanceSearchQueryResult { page: None, items }
+    pub fn new(
+        page: models::SearchQueryPageResponse,
+        items: Vec<models::ElementInstanceResult>,
+    ) -> ElementInstanceSearchQueryResult {
+        ElementInstanceSearchQueryResult {
+            page: Box::new(page),
+            items,
+        }
     }
 }

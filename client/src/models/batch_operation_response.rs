@@ -31,21 +31,11 @@ pub struct BatchOperationResponse {
     #[serde(rename = "endDate", deserialize_with = "Option::deserialize")]
     pub end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// The type of the actor who performed the operation. This is `null` if the batch operation was created before 8.9, or if the actor information is not available.
-    #[serde(
-        rename = "actorType",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub actor_type: Option<Option<models::AuditLogActorTypeEnum>>,
+    #[serde(rename = "actorType", deserialize_with = "Option::deserialize")]
+    pub actor_type: Option<models::AuditLogActorTypeEnum>,
     /// The ID of the actor who performed the operation. Available for batch operations created since 8.9.
-    #[serde(
-        rename = "actorId",
-        default,
-        with = "::serde_with::rust::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub actor_id: Option<Option<String>>,
+    #[serde(rename = "actorId", deserialize_with = "Option::deserialize")]
+    pub actor_id: Option<String>,
     /// The total number of items contained in this batch operation.
     #[serde(rename = "operationsTotalCount")]
     pub operations_total_count: i32,
@@ -67,6 +57,8 @@ impl BatchOperationResponse {
         batch_operation_type: Option<models::BatchOperationTypeEnum>,
         start_date: Option<chrono::DateTime<chrono::FixedOffset>>,
         end_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+        actor_type: Option<models::AuditLogActorTypeEnum>,
+        actor_id: Option<String>,
         operations_total_count: i32,
         operations_failed_count: i32,
         operations_completed_count: i32,
@@ -78,8 +70,8 @@ impl BatchOperationResponse {
             batch_operation_type,
             start_date,
             end_date,
-            actor_type: None,
-            actor_id: None,
+            actor_type,
+            actor_id,
             operations_total_count,
             operations_failed_count,
             operations_completed_count,

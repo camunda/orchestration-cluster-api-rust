@@ -15,26 +15,21 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BatchOperationCreatedResult {
     /// Key of the batch operation.
-    #[serde(
-        default,
-        rename = "batchOperationKey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub batch_operation_key: Option<models::BatchOperationKey>,
-    #[serde(
-        default,
-        rename = "batchOperationType",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub batch_operation_type: Option<models::BatchOperationTypeEnum>,
+    #[serde(rename = "batchOperationKey")]
+    pub batch_operation_key: models::BatchOperationKey,
+    #[serde(rename = "batchOperationType")]
+    pub batch_operation_type: models::BatchOperationTypeEnum,
 }
 
 impl BatchOperationCreatedResult {
     /// The created batch operation.
-    pub fn new() -> BatchOperationCreatedResult {
+    pub fn new(
+        batch_operation_key: models::BatchOperationKey,
+        batch_operation_type: models::BatchOperationTypeEnum,
+    ) -> BatchOperationCreatedResult {
         BatchOperationCreatedResult {
-            batch_operation_key: None,
-            batch_operation_type: None,
+            batch_operation_key,
+            batch_operation_type,
         }
     }
 }
