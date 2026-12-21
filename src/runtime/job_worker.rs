@@ -29,10 +29,11 @@ use serde_json::Value;
 
 use camunda_orchestration_api_client::models;
 
-use super::client::CamundaClient;
+use super::client::{Activation as Admission, CamundaClient};
 use super::clock::Clock;
 use super::command_ledger::{Activation, TerminalCommand};
 use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
+use super::contract;
 use super::errors::{CamundaError, Result};
 use super::job_result::CompletionResult;
 use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
@@ -139,10 +140,10 @@ impl Drop for SlotLease {
 }
 
 /// Default ceiling for the poll-failure back-off (`activate.error-backoff` cap).
-const DEFAULT_MAX_POLL_BACKOFF_MS: u64 = 60_000;
+const DEFAULT_MAX_POLL_BACKOFF_MS: u64 = contract::DEFAULT_POLL_ERROR_CAP_MS;
 
 /// Default base of the poll-failure back-off (`activate.error-backoff` base).
-const DEFAULT_POLL_BACKOFF_BASE_MS: u64 = 2_000;
+const DEFAULT_POLL_BACKOFF_BASE_MS: u64 = contract::DEFAULT_POLL_ERROR_BASE_MS;
 
 /// Whether a poll error is a configuration error that no amount of retrying fixes. Every
 /// other error (network, 5xx, backpressure, auth refresh races, ...) is ridden out with a
@@ -158,91 +159,37 @@ fn is_fatal_poll_error(e: &CamundaError) -> bool {
     }
 }
 
-/// Whether a poll error is an authentication / authorization rejection (401 / 403, or a
-/// failed token fetch). These neither extend nor reset the transient error streak
-/// (`activate.error-backoff`); they are held separately.
+/// Classify a poll error for the kernel (`Classify_Activate_Error`): 401 / 403, or a
+/// failed token fetch (no status, but the credentials were refused), are auth rejections;
+/// everything else is transient.
+pub(crate) fn classify_poll_error(e: &CamundaError) -> contract::ActivateErrorClass {
+    match e {
+        CamundaError::Auth(_) => contract::ActivateErrorClass::Auth,
+        _ => contract::classify_activate_error(e.status().map_or(0, i32::from)),
+    }
+}
+
+/// What is left of the poll-interval floor when an auth wait ends early on recovery:
+/// the floor (never beyond the full wait) minus the time already slept in that wait.
+fn floor_after_recovery(floor: Duration, delay: Duration, elapsed: Duration) -> Duration {
+    floor.min(delay).saturating_sub(elapsed)
+}
+
+/// Whether a poll error is an authentication / authorization rejection.
+#[cfg(test)]
 fn is_auth_poll_error(e: &CamundaError) -> bool {
-    matches!(e, CamundaError::Auth(_)) || matches!(e.status(), Some(401 | 403))
+    classify_poll_error(e) == contract::ActivateErrorClass::Auth
 }
 
-/// The delay before the next activation after the `streak`-th (>= 1) consecutive
-/// transient activation failure (`activate.error-backoff`):
-/// `D = min(cap, base × 2^(streak-1))`, and the delay is drawn uniformly (equal jitter)
-/// from `[max(D - D/2, P), max(D, P)]`, where `P` is the poll interval. Never zero.
-/// Returns the delay and `D`.
-fn poll_failure_backoff(
-    base_ms: u64,
-    cap_ms: u64,
-    poll_interval: Duration,
-    streak: u32,
-    random: &dyn super::random::Random,
-) -> (Duration, u64) {
-    let poll_ms = poll_interval.as_millis() as u64;
-    // 2^(streak-1), saturating at u64::MAX once the shift would overflow, so the
-    // product keeps growing until it reaches the cap.
-    let factor = 1u64
-        .checked_shl(streak.saturating_sub(1))
-        .unwrap_or(u64::MAX);
-    let d = base_ms.saturating_mul(factor).min(cap_ms);
-    let lo = (d - d / 2).max(poll_ms);
-    let hi = d.max(poll_ms);
-    // Whole milliseconds in the closed range [lo, hi]: `next_f64` is in [0, 1), so scale
-    // by the count of values (`hi - lo + 1`) or the upper endpoint is never drawn.
-    let jitter = ((hi - lo).saturating_add(1) as f64 * random.next_f64()) as u64;
-    // Never zero: a zero delay skips the clock entirely and would hot-loop on fast
-    // failures (e.g. with a zero base, cap and poll interval).
-    (Duration::from_millis((lo + jitter).min(hi).max(1)), d)
-}
-
-/// The poll loop's transient error streak: `activate.error-backoff` grows it,
-/// `activate.backoff-reset` clears it on any successful activation, and an auth rejection
-/// neither grows nor clears it.
-struct PollErrorBackoff {
-    base_ms: u64,
-    cap_ms: u64,
-    poll_interval: Duration,
-    streak: u32,
-}
-
-impl PollErrorBackoff {
-    fn new(base_ms: u64, cap_ms: u64, poll_interval: Duration) -> Self {
-        Self {
-            base_ms,
-            cap_ms,
-            poll_interval,
-            streak: 0,
-        }
-    }
-
-    /// `activate.backoff-reset`: a successful activation, with or without jobs.
-    fn on_success(&mut self) {
-        self.streak = 0;
-    }
-
-    /// The delay before the next activation after a failed one, and its un-jittered step.
-    fn on_error(
-        &mut self,
-        e: &CamundaError,
-        random: &dyn super::random::Random,
-    ) -> (Duration, u64) {
-        if is_auth_poll_error(e) {
-            // Held apart from the transient streak: wait the base delay (never under the
-            // poll interval) without touching the streak.
-            let hold = self
-                .base_ms
-                .max(self.poll_interval.as_millis() as u64)
-                .max(1);
-            return (Duration::from_millis(hold), hold);
-        }
-        self.streak = self.streak.saturating_add(1);
-        poll_failure_backoff(
-            self.base_ms,
-            self.cap_ms,
-            self.poll_interval,
-            self.streak,
-            random,
-        )
-    }
+/// Draw the wait uniformly from the kernel's closed range `[min_ms, max_ms]` (equal
+/// jitter is in the contract; only the random draw lives here). Never zero: a zero delay
+/// skips the clock entirely and would hot-loop on fast failures.
+fn draw_delay(min_ms: u64, max_ms: u64, random: &dyn super::random::Random) -> Duration {
+    let hi = max_ms.max(min_ms);
+    // Whole milliseconds in the closed range: `next_f64` is in [0, 1), so scale by the
+    // count of values (`hi - min_ms + 1`) or the upper endpoint is never drawn.
+    let jitter = ((hi - min_ms).saturating_add(1) as f64 * random.next_f64()) as u64;
+    Duration::from_millis((min_ms + jitter).min(hi).max(1))
 }
 
 /// Boxed, shareable job handler. You normally pass a closure to [`JobWorker::run`]
@@ -303,7 +250,12 @@ pub struct JobWorkerConfig {
     /// consecutive failure it waits a jittered delay in `[max(D/2, P), max(D, P)]`, where
     /// `D = min(max_poll_backoff_ms, poll_backoff_base_ms × 2^(n-1))` and `P` is
     /// `poll_interval_ms`, then polls again. Any successful poll, with or without jobs,
-    /// resets the streak.
+    /// resets the streak. Capped at 600 000 ms (the contract kernel's range).
+    ///
+    /// A `401` / `403` (or a refused token fetch) is not a transient failure: it waits for
+    /// the client-scoped auth window instead (`activate.auth-backoff`: 2 000 ms doubling
+    /// to 60 000 ms, no jitter, one activation probe per window across all of the
+    /// client's workers, cleared by any successful request).
     pub max_poll_backoff_ms: u64,
     /// Base of the back-off between polls after a transient poll failure, in
     /// milliseconds (default 2 000). See [`max_poll_backoff_ms`](Self::max_poll_backoff_ms).
@@ -1236,16 +1188,21 @@ impl JobWorker {
         // preserves the panic reporting a plain `tokio::spawn` would swallow.
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
-        // Poll-failure back-off state: reset on the next successful poll.
-        // `consecutive_failures` counts every failure (for `max_consecutive_poll_failures`);
-        // `error_backoff` tracks only the transient streak (`activate.error-backoff`).
+        // Activation pacing comes from the contract kernel: this worker's poll machine
+        // (`activate.error-backoff`, `activate.backoff-reset`, `activate.empty-pacing`)
+        // and the client-scoped auth machine (`activate.auth-backoff`). The loop only
+        // classifies the outcome and sleeps the wait the machines hand back.
+        // `consecutive_failures` counts every failure (for `max_consecutive_poll_failures`).
         let mut consecutive_failures: u32 = 0;
-        let mut error_backoff = PollErrorBackoff::new(
+        let mut pacing = contract::PollState::new(
+            poll_interval.as_millis().try_into().unwrap_or(u64::MAX),
             self.config.poll_backoff_base_ms,
             self.config.max_poll_backoff_ms,
-            poll_interval,
         );
         let mut last_backoff_step: u64 = 0;
+        // The kernel's `Poll_Ms` subtype tops out at `POLL_MS_LAST`; a longer configured
+        // interval is still honoured here, so every wait is floored by the requested one.
+        let interval_floor_ms = self.config.poll_interval_ms;
 
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -1275,11 +1232,39 @@ impl JobWorker {
             // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
             // honours the shared backpressure gate like every other request.
-            let jobs = match self.poll(want, consecutive_failures > 0).await {
-                Ok(jobs) => {
+            // `activate.auth-backoff`: while the client's credentials are held as rejected,
+            // at most one activation probe per window goes out across all of its workers.
+            // The probe is taken inside `poll`, after the backpressure permit wait, so a
+            // queued activation never dispatches on stale admission. Arm the recovery
+            // notification first so a rejection cleared mid-attempt is never missed.
+            let recovered = self.client.auth_recovered();
+            tokio::pin!(recovered);
+            recovered.as_mut().enable();
+            // A 401/403 comes back with the auth window already stepped (inside the
+            // permit); carry that decision so the worker never steps `Rejected` twice.
+            let polled = match self.poll(want, consecutive_failures > 0).await {
+                Ok(Admission::Rejected { error, auth }) => Err((error, Some(auth))),
+                Ok(other) => Ok(other),
+                Err(e) => Err((e, None)),
+            };
+            let jobs = match polled {
+                Ok(Admission::AuthHeld { wait_ms }) => {
+                    drop(permits);
+                    Self::reap_finished(&mut tasks);
+                    self.sleep_auth_wait(
+                        Duration::from_millis(wait_ms.max(1)),
+                        Duration::ZERO,
+                        recovered,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(Admission::Ran(jobs)) => {
                     // `activate.backoff-reset`: any successful activation, with or
                     // without jobs, resets the transient streak.
-                    error_backoff.on_success();
+                    pacing.step(contract::PollEvent::ActivateOk {
+                        n_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
+                    });
                     if consecutive_failures > 0 {
                         tracing::info!(
                             job_type = %self.config.job_type,
@@ -1291,7 +1276,8 @@ impl JobWorker {
                     }
                     jobs
                 }
-                Err(e) => {
+                Ok(Admission::Rejected { .. }) => unreachable!("mapped to Err above"),
+                Err((e, recorded_auth)) => {
                     drop(permits);
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let give_up = is_fatal_poll_error(&e)
@@ -1300,6 +1286,13 @@ impl JobWorker {
                             .max_consecutive_poll_failures
                             .is_some_and(|max| consecutive_failures >= max);
                     if give_up {
+                        // A rejection still opens the client-scoped auth window, so the
+                        // other workers of this client hold even though this one stops.
+                        if recorded_auth.is_none()
+                            && classify_poll_error(&e) == contract::ActivateErrorClass::Auth
+                        {
+                            self.client.auth_backoff_step(contract::AuthEvent::Rejected);
+                        }
                         // A poll failure must not abort jobs we already dispatched. Drain
                         // the in-flight handlers (letting them finish and report their
                         // actions) before propagating, exactly as the stop path does —
@@ -1314,16 +1307,40 @@ impl JobWorker {
                         Self::drain_all(&mut tasks).await;
                         return Err(e);
                     }
-                    let auth = is_auth_poll_error(&e);
-                    let (delay, step) = error_backoff.on_error(&e, self.client.random().as_ref());
-                    // Warn once per escalation of the transient back-off; once it has hit
-                    // the ceiling, further failures are only logged at debug. An auth
-                    // failure is held apart from the transient streak: it warns on the
-                    // first failure of an outage but never moves the transient threshold.
-                    let warn = if auth {
-                        consecutive_failures == 1
+                    let class = classify_poll_error(&e);
+                    let auth = class == contract::ActivateErrorClass::Auth;
+                    let out = pacing.step(contract::PollEvent::ActivateError { class });
+                    // An auth rejection waits for the client-scoped window (never under the
+                    // poll machine's floor); a transient error waits a draw from the poll
+                    // machine's jittered range and leaves the auth window as it is.
+                    let mut auth_floor = Duration::ZERO;
+                    let (delay, warn) = if auth {
+                        auth_floor = Duration::from_millis(out.min_ms.max(interval_floor_ms));
+                        let a = recorded_auth.unwrap_or_else(|| {
+                            self.client.auth_backoff_step(contract::AuthEvent::Rejected)
+                        });
+                        (
+                            Duration::from_millis(
+                                a.wait_ms.max(out.min_ms).max(interval_floor_ms).max(1),
+                            ),
+                            a.log_rejected || consecutive_failures == 1,
+                        )
                     } else {
-                        step > last_backoff_step
+                        self.client
+                            .auth_backoff_step(contract::AuthEvent::TransientError);
+                        // Warn once per escalation of the transient back-off; once it has
+                        // hit the ceiling, further failures are only logged at debug.
+                        let step = pacing.backoff_ms;
+                        let warn = step > last_backoff_step;
+                        last_backoff_step = step;
+                        (
+                            draw_delay(
+                                out.min_ms.max(interval_floor_ms),
+                                out.max_ms.max(interval_floor_ms),
+                                self.client.random().as_ref(),
+                            ),
+                            warn,
+                        )
                     };
                     if warn {
                         tracing::warn!(
@@ -1342,11 +1359,12 @@ impl JobWorker {
                             "job polling still failing",
                         );
                     }
-                    if !auth {
-                        last_backoff_step = step;
-                    }
                     Self::reap_finished(&mut tasks);
-                    self.sleep_unless_stopped(delay).await;
+                    if auth {
+                        self.sleep_auth_wait(delay, auth_floor, recovered).await;
+                    } else {
+                        self.sleep_unless_stopped(delay).await;
+                    }
                     continue;
                 }
             };
@@ -1356,7 +1374,13 @@ impl JobWorker {
                 // Reap any finished handlers so panics are reported and the set stays
                 // bounded during idle stretches.
                 Self::reap_finished(&mut tasks);
-                self.client.clock().sleep(poll_interval).await;
+                // `activate.empty-pacing`: the poll machine's empty wait (the interval).
+                self.client
+                    .clock()
+                    .sleep(Duration::from_millis(
+                        pacing.wait_min_ms.max(interval_floor_ms),
+                    ))
+                    .await;
                 continue;
             }
 
@@ -1393,6 +1417,27 @@ impl JobWorker {
 
     /// Sleep for `delay` through the client's clock, in slices of at most one second, so a
     /// long poll-failure back-off does not hold up `stop()` / `shutdown()`.
+    /// Sleep out a client-scoped auth window, but resume early when the rejection clears
+    /// (another request succeeded). `floor` is the independent poll-interval / back-off
+    /// floor still honoured after an early wake.
+    async fn sleep_auth_wait(
+        &self,
+        delay: Duration,
+        floor: Duration,
+        recovered: Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
+        let started = self.client.clock().now();
+        tokio::select! {
+            _ = self.sleep_unless_stopped(delay) => {}
+            _ = async {
+                recovered.await;
+                // Only the part of the floor not already slept remains after recovery.
+                let elapsed = self.client.clock().now().saturating_duration_since(started);
+                self.sleep_unless_stopped(floor_after_recovery(floor, delay, elapsed)).await;
+            } => {}
+        }
+    }
+
     async fn sleep_unless_stopped(&self, delay: Duration) {
         const SLICE: Duration = Duration::from_secs(1);
         let mut remaining = delay;
@@ -1428,14 +1473,20 @@ impl JobWorker {
         &self,
         max_jobs_to_activate: i32,
         after_error_backoff: bool,
-    ) -> Result<Vec<models::ActivatedJobResult>> {
+    ) -> Result<Admission<Vec<models::ActivatedJobResult>>> {
         let request = self.build_activation_request(max_jobs_to_activate);
-        let result = self
+        match self
             .client
             .activate_jobs_once(request, after_error_backoff)
-            .await?;
-        enforce_lease_presence(self.config.with_lease, &result.jobs)?;
-        Ok(result.jobs)
+            .await?
+        {
+            Admission::Ran(result) => {
+                enforce_lease_presence(self.config.with_lease, &result.jobs)?;
+                Ok(Admission::Ran(result.jobs))
+            }
+            Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
+            Admission::Rejected { error, auth } => Ok(Admission::Rejected { error, auth }),
+        }
     }
 
     /// Build the activate-jobs request from the worker config. Split out so the request
@@ -5293,6 +5344,27 @@ mod tests {
             )));
         }
 
+        /// The wait after the `streak`-th consecutive transient failure, as the poll loop
+        /// computes it: the kernel's poll machine, then the adapter's draw. Returns the
+        /// delay and the un-jittered backoff.
+        fn poll_failure_backoff(
+            base_ms: u64,
+            cap_ms: u64,
+            poll_interval: Duration,
+            streak: u32,
+            random: &dyn super::super::super::random::Random,
+        ) -> (Duration, u64) {
+            let mut p = contract::PollState::new(poll_interval.as_millis() as u64, base_ms, cap_ms);
+            let mut o = None;
+            for _ in 0..streak.max(1) {
+                o = Some(p.step(contract::PollEvent::ActivateError {
+                    class: contract::ActivateErrorClass::Transient,
+                }));
+            }
+            let o = o.unwrap();
+            (draw_delay(o.min_ms, o.max_ms, random), p.backoff_ms)
+        }
+
         /// A zero base, cap and poll interval must still yield a non-zero delay, or fast
         /// failures hot-loop.
         #[test]
@@ -5309,18 +5381,18 @@ mod tests {
             }
         }
 
-        /// The exponent must not clamp before the cap: base 1 ms, cap 2^33 ms reaches
-        /// the cap on the 34th failure and stays there.
+        /// Settings beyond the kernel's ranges are clamped (`Positive_Ms`): the cap to
+        /// 600 000 ms, and the base to at most the cap.
         #[test]
-        fn poll_failure_backoff_grows_past_two_to_the_32() {
+        fn poll_failure_backoff_clamps_into_the_kernel_ranges() {
             let random = super::super::super::random::SeededRandom::new(7);
             let cap = 1u64 << 33;
-            let (_, d33) = poll_failure_backoff(1, cap, Duration::ZERO, 33, &random);
-            assert_eq!(d33, 1u64 << 32);
-            for n in [34u32, 64, 65, 200, u32::MAX] {
+            for n in [21u32, 64, 101, 200] {
                 let (_, d) = poll_failure_backoff(1, cap, Duration::ZERO, n, &random);
-                assert_eq!(d, cap, "n {n}");
+                assert_eq!(d, contract::MAX_DELAY_MS, "n {n}");
             }
+            let (_, d) = poll_failure_backoff(5_000, 1_000, Duration::ZERO, 1, &random);
+            assert_eq!(d, 1_000);
         }
 
         /// `activate.error-backoff` with the defaults (base 2000 ms, cap 60000 ms) and the
@@ -5398,17 +5470,49 @@ mod tests {
                 status: 401,
                 body: None,
             };
-            let mut b = PollErrorBackoff::new(2_000, 60_000, Duration::from_millis(100));
-            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
-            in_range(b.on_error(&e503, &random).0, 2_000, 4_000);
-            b.on_success();
-            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
-            // The auth hold is the base delay and does not grow the streak...
-            assert_eq!(b.on_error(&e401, &random).0, Duration::from_millis(2_000));
+            let mut p = contract::PollState::new(100, 2_000, 60_000);
+            let on_error = |p: &mut contract::PollState, class| {
+                let o = p.step(contract::PollEvent::ActivateError { class });
+                draw_delay(o.min_ms, o.max_ms, &random)
+            };
+            let transient = classify_poll_error(&e503);
+            let auth = classify_poll_error(&e401);
+            in_range(on_error(&mut p, transient), 1_000, 2_000);
+            in_range(on_error(&mut p, transient), 2_000, 4_000);
+            p.step(contract::PollEvent::ActivateOk { n_jobs: 0 });
+            in_range(on_error(&mut p, transient), 1_000, 2_000);
+            // The poll machine only keeps the floor on an auth rejection and does not
+            // grow the streak...
+            assert_eq!(on_error(&mut p, auth), Duration::from_millis(100));
             // ...nor reset it: the next transient error is the second of the streak.
-            in_range(b.on_error(&e503, &random).0, 2_000, 4_000);
-            b.on_success();
-            in_range(b.on_error(&e503, &random).0, 1_000, 2_000);
+            in_range(on_error(&mut p, transient), 2_000, 4_000);
+            p.step(contract::PollEvent::ActivateOk { n_jobs: 1 });
+            in_range(on_error(&mut p, transient), 1_000, 2_000);
+        }
+
+        /// `activate.auth-backoff`: the client-scoped window doubles across a rejection
+        /// streak (2 s, then 4 s after the probe at the end of the first window) and any
+        /// successful request clears it (`poll:auth-rejection-holds-transient-streak` in
+        /// the conformance suite).
+        #[tokio::test(start_paused = true)]
+        async fn the_auth_window_doubles_across_a_rejection_streak() {
+            let client = CamundaClient::new(
+                crate::CamundaOptions::new()
+                    .with("CAMUNDA_REST_ADDRESS", "http://localhost:8080")
+                    .with("CAMUNDA_AUTH_STRATEGY", "NONE"),
+            )
+            .unwrap();
+            let step = |e| client.auth_backoff_step(e);
+            assert!(step(contract::AuthEvent::Probe).probe_allowed);
+            let first = step(contract::AuthEvent::Rejected);
+            assert!(first.log_rejected);
+            assert_eq!(first.wait_ms, 2_000);
+            assert!(!step(contract::AuthEvent::Probe).probe_allowed);
+            tokio::time::advance(Duration::from_millis(2_000)).await;
+            assert!(step(contract::AuthEvent::Probe).probe_allowed);
+            assert_eq!(step(contract::AuthEvent::Rejected).wait_ms, 4_000);
+            assert_eq!(step(contract::AuthEvent::RequestOk).wait_ms, 0);
+            assert!(step(contract::AuthEvent::Probe).probe_allowed);
         }
 
         /// The jitter window is closed: a draw just below 1 reaches the upper endpoint, so
@@ -5441,6 +5545,16 @@ mod tests {
                     .as_millis(),
                 2_000
             );
+        }
+
+        // Recovery mid-wait sleeps only the unslept rest of the floor, not the whole floor.
+        #[test]
+        fn recovery_sleeps_only_the_remaining_floor() {
+            let s = Duration::from_secs;
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(20)), s(10));
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(45)), s(0));
+            assert_eq!(super::floor_after_recovery(s(30), s(10), s(4)), s(6));
+            assert_eq!(super::floor_after_recovery(s(30), s(60), s(0)), s(30));
         }
 
         /// Auth rejections are held apart from the transient streak; transport, 5xx and
