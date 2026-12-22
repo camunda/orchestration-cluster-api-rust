@@ -448,7 +448,6 @@ impl CamundaClient {
             &op,
         )
         .await;
-        settle_connection().await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -478,7 +477,6 @@ impl CamundaClient {
             &op,
         )
         .await;
-        settle_connection().await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -504,7 +502,6 @@ impl CamundaClient {
     {
         let _permit = self.bp.acquire_guard().await?;
         let result = op.await;
-        settle_connection().await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -694,17 +691,14 @@ impl CamundaClient {
         self.falcon
             .caps
             .get_or_init(|| async {
-                let caps = super::falcon::detect(
+                super::falcon::detect(
                     &self.config.rest_address,
                     self.config.rest_address_exact,
                     &self.http,
                     self.auth.static_bearer_token(),
                     self.falcon_tls.clone(),
                 )
-                .await;
-                // The probe's connection is about to carry the callers' first requests.
-                settle_connection().await;
-                caps
+                .await
             })
             .await
             .as_ref()
@@ -814,7 +808,6 @@ impl CamundaClient {
             },
         )
         .await;
-        settle_connection().await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -1851,22 +1844,6 @@ fn falcon_create_failure(err: CamundaError) -> retry::NonIdempotentFailure {
         err => F::NotSent(err),
     }
 }
-
-/// Give the HTTP/1 connection that just carried a response a chance to return to the
-/// idle pool before the caller sends its next request.
-///
-/// hyper hands the response body to the caller before the connection task marks the
-/// connection idle; that happens on a later poll of other tasks. A caller that issues its
-/// next request straight away finds no idle connection, so hyper opens another socket and
-/// the pool grows past the peak in flight (`transport.reuse`). Yielding lets those tasks
-/// run first. It costs one scheduler turn and never waits on time.
-async fn settle_connection() {
-    for _ in 0..SETTLE_YIELDS {
-        tokio::task::yield_now().await;
-    }
-}
-
-const SETTLE_YIELDS: usize = 2;
 
 /// Under the `BEARER` strategy, attach the static token as a default header on the SDK's
 /// HTTP client. Operations the spec marks unauthenticated (`/status`, `/topology`, …) skip
