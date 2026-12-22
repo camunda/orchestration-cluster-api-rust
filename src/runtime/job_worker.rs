@@ -1351,15 +1351,20 @@ impl JobWorker {
             recovered.as_mut().enable();
             // A 401/403 comes back with the auth window already stepped (inside the
             // permit); carry that decision so the worker never steps `Rejected` twice.
-            let polled = match self
-                .poll(want, consecutive_failures > 0, falcon.is_some())
-                .await
-            {
+            let polled = match self.poll(want, consecutive_failures > 0, falcon).await {
                 Ok(Admission::Rejected { error, auth }) => Err((error, Some(auth))),
                 Ok(other) => Ok(other),
                 Err(e) => Err((e, None)),
             };
             let jobs = match polled {
+                Ok(Admission::Abandoned) => {
+                    // The link reconnected while this activation waited for its
+                    // backpressure permit; nothing was sent. Release the slots and the
+                    // credit hold and hand back to push dispatch.
+                    drop((permits, credit_hold));
+                    Self::reap_finished(tasks);
+                    return Ok(());
+                }
                 Ok(Admission::AuthHeld { wait_ms }) => {
                     drop(permits);
                     Self::reap_finished(tasks);
@@ -1608,10 +1613,10 @@ impl JobWorker {
         &self,
         max_jobs_to_activate: i32,
         after_error_backoff: bool,
-        falcon_fallback: bool,
+        falcon: Option<&super::falcon::FalconStreamWorker>,
     ) -> Result<Admission<Vec<models::ActivatedJobResult>>> {
         let mut request = self.build_activation_request(max_jobs_to_activate);
-        if falcon_fallback {
+        if falcon.is_some() {
             // A long poll cannot be abandoned (the server may activate jobs for it), so
             // bound it while a link may reconnect: the loop then sees the reconnect and
             // hands over before pushed jobs wait out a full request timeout unread.
@@ -1621,7 +1626,10 @@ impl JobWorker {
         }
         match self
             .client
-            .activate_jobs_once(request, after_error_backoff)
+            // While a link may reconnect, the wait for the backpressure permit (before the
+            // request is sent) ends on reconnect, so pushed jobs are not left unread
+            // behind a backpressured admission. A sent request is never abandoned.
+            .activate_jobs_once(request, after_error_backoff, self.until_reconnected(falcon))
             .await?
         {
             Admission::Ran(result) => {
@@ -1629,6 +1637,7 @@ impl JobWorker {
                 Ok(Admission::Ran(drop_unacknowledgeable_jobs(result.jobs)))
             }
             Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
+            Admission::Abandoned => Ok(Admission::Abandoned),
             Admission::Rejected { error, auth } => Ok(Admission::Rejected { error, auth }),
         }
     }
@@ -4659,6 +4668,81 @@ mod tests {
         bounded("the worker to stop", run).await.unwrap();
     }
 
+    /// A reconnect while the REST loop waits for its backpressure admission permit hands
+    /// over to push dispatch: the wait (before anything is sent) is abandoned on the
+    /// injected clock's reconnect check, without the permit being granted or a request
+    /// going out, and the slots and credits it held are released.
+    #[tokio::test]
+    async fn falcon_reconnect_abandons_a_backpressured_rest_admission_wait() {
+        let clock = Arc::new(super::super::clock::RecordingClock::default());
+        let (client, served) = client_serving_activations_with(
+            vec![r#"{"jobs":[]}"#.to_string()],
+            Some(clock.clone()),
+        )
+        .await;
+        // Saturate the gate so the REST activation blocks on admission.
+        let bp = client.test_backpressure().clone();
+        bp.test_force_cap(1);
+        let held = bp.acquire_guard_without_backoff().await.unwrap();
+
+        let (worker, _stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        worker.set_rest_only_for_test(true);
+        let handler: JobHandler = Arc::new(|_job: Job| Box::pin(async { JobAction::complete() }));
+        let jw = JobWorker::new(client, JobWorkerConfig::new("t").max_jobs_to_activate(2));
+        let slots = WorkerSlots::new(2);
+        let mut tasks = tokio::task::JoinSet::new();
+
+        let checks = || {
+            clock
+                .sleeps()
+                .iter()
+                .filter(|d| **d == RECONNECT_CHECK_INTERVAL)
+                .count()
+        };
+        let looped = jw.rest_poll_loop(handler, Some(&worker), &slots, &mut tasks);
+        tokio::pin!(looped);
+        // Run the loop until it is parked on admission, polling for reconnect.
+        bounded("the REST loop to park on admission", async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut looped => panic!("the REST loop returned while still REST-only"),
+                    () = tokio::task::yield_now() => {}
+                }
+                if checks() >= 2 {
+                    break;
+                }
+            }
+        })
+        .await;
+        let parked = checks();
+
+        worker.set_rest_only_for_test(false);
+        bounded("the REST loop to hand over to push dispatch", &mut looped)
+            .await
+            .expect("the handover is not an error");
+        assert!(
+            checks() <= parked + 2,
+            "the handover took more than a couple of reconnect checks"
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            0,
+            "no activation may be sent"
+        );
+        assert_eq!(
+            slots.reserve_batch(2).count(),
+            2,
+            "the reserved slots were released"
+        );
+        assert_eq!(
+            worker.subscribe_credits(),
+            2,
+            "the credit hold was released"
+        );
+        drop(held);
+    }
+
     /// Buffered pushed jobs are taken on handover with their credit held until dropped,
     /// leaving nothing unread for a later re-probe.
     #[tokio::test]
@@ -4710,12 +4794,22 @@ mod tests {
     /// As [`client_serving_activation`], answering the n-th request with `bodies[n]` (the
     /// last one repeating).
     async fn client_serving_activations(bodies: Vec<String>) -> CamundaClient {
+        client_serving_activations_with(bodies, None).await.0
+    }
+
+    /// [`client_serving_activations`] with an optional injected clock, also returning the
+    /// number of requests the server has accepted.
+    async fn client_serving_activations_with(
+        bodies: Vec<String>,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> (CamundaClient, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = served.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let n = served.fetch_add(1, Ordering::SeqCst);
@@ -4759,18 +4853,21 @@ mod tests {
             }
         });
 
-        CamundaClient::new(
-            crate::CamundaOptions::new()
-                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
-                // Pinned, as `recording_rest_server` does: configuration merges these
-                // overrides with the process environment, so exported `CAMUNDA_*` OAuth
-                // settings on a developer's machine would otherwise send these tests to a
-                // real token endpoint and fail them before the local response is ever
-                // parsed.
-                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
-                .with("CAMUNDA_FALCON", "false"),
-        )
-        .expect("client should build from an address alone")
+        let mut options = crate::CamundaOptions::new()
+            .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+            // Pinned, as `recording_rest_server` does: configuration merges these
+            // overrides with the process environment, so exported `CAMUNDA_*` OAuth
+            // settings on a developer's machine would otherwise send these tests to a
+            // real token endpoint and fail them before the local response is ever
+            // parsed.
+            .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+            .with("CAMUNDA_FALCON", "false");
+        if let Some(clock) = clock {
+            options = options.with_clock(clock);
+        }
+        let client =
+            CamundaClient::new(options).expect("client should build from an address alone");
+        (client, accepted)
     }
 
     /// The README and the `Job::variables` rustdoc state that variable nesting depth is

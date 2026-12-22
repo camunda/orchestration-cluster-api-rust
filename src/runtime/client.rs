@@ -189,6 +189,9 @@ pub(crate) enum Activation<T> {
     /// The client's credentials are held as rejected and this window's probe is taken:
     /// nothing was sent. Retry after `wait_ms` (or on recovery).
     AuthHeld { wait_ms: u64 },
+    /// The caller's `abandon` signal fired while waiting for the backpressure permit:
+    /// nothing was sent and no permit is held.
+    Abandoned,
     /// Sent and rejected with 401/403. The rejection was recorded on the client-scoped
     /// auth window *before* the backpressure permit was released, so an activation queued
     /// behind that permit sees the window closed. `auth` is that single step's decision.
@@ -669,16 +672,23 @@ impl CamundaClient {
     {
         match self.admitted_activation(skip_backoff, false, op).await? {
             Activation::Ran(v) => Ok(v),
-            Activation::AuthHeld { .. } | Activation::Rejected { .. } => {
-                unreachable!("auth admission was not requested")
+            Activation::AuthHeld { .. } | Activation::Rejected { .. } | Activation::Abandoned => {
+                unreachable!("auth admission was not requested and nothing abandons")
             }
         }
+    }
+
+    /// Test-only: the client's backpressure gate, so a test can saturate it.
+    #[cfg(test)]
+    pub(crate) fn test_backpressure(&self) -> &Arc<BackpressureManager> {
+        &self.bp
     }
 
     /// Wait for a backpressure permit, then (when `auth_probe`) take the client-scoped
     /// `activate.auth-backoff` probe *after* that wait, so an activation queued behind the
     /// permit never dispatches on admission that went stale while it waited. A denied
     /// probe releases the permit and returns [`Activation::AuthHeld`] without running `op`.
+    #[cfg(test)]
     async fn admitted_activation<T, Fut>(
         &self,
         skip_backoff: bool,
@@ -688,10 +698,37 @@ impl CamundaClient {
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let permit = if skip_backoff {
-            self.bp.acquire_guard_without_backoff().await?
-        } else {
-            self.bp.acquire_guard().await?
+        self.admitted_activation_or_abandon(skip_backoff, auth_probe, std::future::pending(), op)
+            .await
+    }
+
+    /// [`admitted_activation`](Self::admitted_activation) whose permit wait ends early
+    /// when `abandon` resolves first, returning [`Activation::Abandoned`] without sending.
+    /// Only the wait *before* the request is sent races `abandon`: once admitted, `op`
+    /// always runs to completion, since a sent activation may already have activated jobs.
+    async fn admitted_activation_or_abandon<T, Fut, A>(
+        &self,
+        skip_backoff: bool,
+        auth_probe: bool,
+        abandon: A,
+        op: Fut,
+    ) -> Result<Activation<T>>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+        A: std::future::Future<Output = ()>,
+    {
+        let acquire = async {
+            if skip_backoff {
+                self.bp.acquire_guard_without_backoff().await
+            } else {
+                self.bp.acquire_guard().await
+            }
+        };
+        // `biased`: a permit that is already available wins over an abandon signal.
+        let permit = tokio::select! {
+            biased;
+            permit = acquire => permit?,
+            () = abandon => return Ok(Activation::Abandoned),
         };
         if auth_probe {
             let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
@@ -1499,6 +1536,9 @@ impl CamundaClient {
     /// cadence (`activate.error-backoff`), so a transient failure must reach it instead of
     /// being hidden by an HTTP-layer retry.
     ///
+    /// `abandon` ends the wait for the backpressure permit (before anything is sent) with
+    /// [`Activation::Abandoned`]; pass `std::future::pending()` to wait as long as it takes.
+    ///
     /// `after_error_backoff` is `true` only when the poll loop has just waited its own
     /// `activate.error-backoff` delay; then the gate's backoff-at-floor sleep is skipped.
     /// Otherwise (first poll, poll after a success) the normal gate applies.
@@ -1506,9 +1546,10 @@ impl CamundaClient {
         &self,
         mut request: models::JobActivationRequest,
         after_error_backoff: bool,
+        abandon: impl std::future::Future<Output = ()>,
     ) -> Result<Activation<models::JobActivationResult>> {
         apply_default_job_tenants(&mut request, &self.config);
-        self.admitted_activation(after_error_backoff, true, async move {
+        self.admitted_activation_or_abandon(after_error_backoff, true, abandon, async move {
             // A transport failure fetching the OAuth token never sent an activation, so it
             // must not grow the transient activation streak: report it as an auth failure.
             // Configuration errors (and every other error) pass through unchanged.
@@ -2743,6 +2784,49 @@ mod tests {
     // `guarded_once` seam: with the only permit held, the op future must not be polled.
     // An activation queued behind the backpressure permit must take its auth probe after
     // the wait: a rejection opened meanwhile holds it without dispatching.
+    #[tokio::test]
+    async fn activation_permit_wait_is_abandonable_before_sending() {
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        let hold = client.bp.acquire_guard_without_backoff().await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation_or_abandon(
+                true,
+                true,
+                async move {
+                    let _ = rx.await;
+                },
+                async move {
+                    ran2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<u8, CamundaError>(7)
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tx.send(()).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::Abandoned));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        // The abandoned wait took no permit: once the holder releases, one is free.
+        drop(hold);
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.bp.acquire_guard_without_backoff(),
+        )
+        .await
+        .expect("the abandoned wait must not leak a permit");
+        assert!(again.is_ok());
+    }
+
     #[tokio::test]
     async fn activation_admission_is_checked_after_the_permit_wait() {
         let client = client_with_tenant(None);
