@@ -240,7 +240,13 @@ impl TransportPool {
             let notified = self.released.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let waited = self.ms(self.clock.now()) - self.ms(start);
+            // Until the kernel has said `wait`, the call has not waited for capacity: a
+            // clock tick before the first attempt must not reject a zero-wait `Block`.
+            let waited = if counted_wait {
+                self.ms(self.clock.now()) - self.ms(start)
+            } else {
+                0
+            };
             let (admission, new_connection, max_wait_ms) = {
                 let mut k = self.kernel.lock().unwrap();
                 let (a, n) = k.acquire(waited);
@@ -464,7 +470,11 @@ async fn wait_for_grant(
 mod tests {
     use super::*;
 
-    fn pool(max_in_flight: u32, overflow: PoolOverflow, max_wait_ms: u64) -> Arc<TransportPool> {
+    pub(super) fn pool(
+        max_in_flight: u32,
+        overflow: PoolOverflow,
+        max_wait_ms: u64,
+    ) -> Arc<TransportPool> {
         Arc::new(TransportPool::new(
             &TransportPoolConfig {
                 max_in_flight,
@@ -607,5 +617,30 @@ mod reconcile_tests {
         k.release(false);
         let (_, new) = k.acquire(0);
         assert!(new, "the next call needs a connection again");
+    }
+
+    #[test]
+    fn a_reconnected_call_does_not_leave_its_busy_replacement_idle() {
+        let mut k = contract::TransportPool::new(2, 1, InitiationOverflow::FailFast, 0);
+        let (_, new) = k.acquire(0);
+        assert!(new);
+        k.release(false);
+        let (_, new) = k.acquire(0);
+        assert!(!new);
+        k.connection_closed(0);
+        k.replacement_opened();
+        assert_eq!(
+            k.idle_streams(),
+            0,
+            "the replacement carries the reconnected call"
+        );
+        let (_, new) = k.acquire(0);
+        assert!(new, "a concurrent call gets a connection grant");
+    }
+
+    #[tokio::test]
+    async fn zero_wait_block_admits_on_the_first_attempt() {
+        let p = super::tests::pool(1, super::PoolOverflow::Block, 0);
+        assert!(p.admit(async {}).await.is_ok());
     }
 }

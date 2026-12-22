@@ -1671,6 +1671,8 @@ impl TransportPool {
                 self.lost -= 1;
                 self.reconnects = (self.reconnects + 1).min(RECONNECTS_LAST);
             }
+            // The reconnecting call is live again on its replacement.
+            self.orphaned = self.orphaned.saturating_sub(1);
         }
     }
 }

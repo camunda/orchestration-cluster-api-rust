@@ -618,7 +618,7 @@ impl CamundaClient {
         &self,
         job_key: &str,
         policy: retry::JobCommandPolicy,
-        mut op: F,
+        op: F,
     ) -> retry::JobCommandOutcome
     where
         F: FnMut(retry::SendCutoff) -> Fut,
@@ -630,9 +630,26 @@ impl CamundaClient {
             self.random.as_ref(),
             job_key,
             policy,
-            |cutoff| self.on_wire(op(cutoff)),
+            op,
         )
         .await
+    }
+
+    /// [`job_command`](Self::job_command) for a REST command: each attempt is admitted
+    /// through the transport pool. Command-stream (WebSocket) commands use
+    /// `job_command` directly and never take a REST slot.
+    pub(crate) async fn rest_job_command<F, Fut>(
+        &self,
+        job_key: &str,
+        policy: retry::JobCommandPolicy,
+        mut op: F,
+    ) -> retry::JobCommandOutcome
+    where
+        F: FnMut(retry::SendCutoff) -> Fut,
+        Fut: std::future::Future<Output = Result<retry::Attempt>>,
+    {
+        self.job_command(job_key, policy, |cutoff| self.on_wire(op(cutoff)))
+            .await
     }
 
     /// The retry policy for a job command issued directly through the client, where the
@@ -1486,7 +1503,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1552,7 +1569,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1619,7 +1636,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
