@@ -23,7 +23,7 @@ Name | Type | Description | Notes
 **external_form_reference** | Option<**String**> | The external form reference. | 
 **custom_headers** | **std::collections::HashMap<String, String>** | Custom headers for the user task. | 
 **priority** | **i32** | The priority of the user task. The higher the value the higher the priority. | 
-**tags** | **HashSet<String>** | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | 
+**tags** | **Vec<String>** | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | 
 **business_id** | Option<**String**> | The business ID of the owning process instance, inherited when the user task was created. This is `null` for user tasks whose owning process instance has no business ID.  | 
 **display_name** | Option<**String**> | The display name of the user task, evaluated from the model when the user task was created. This is `null` when the model defines no display name or when its evaluation fails. An empty or failed evaluation leaves the field empty.  | 
 **creation_date** | **chrono::DateTime<chrono::FixedOffset>** | The creation date of the user task. | 
