@@ -1440,6 +1440,28 @@ impl FalconStreamWorker {
     /// not held by REST activations or jobs. The window is shared across both transports:
     /// a REST job in flight is never doubled by a pushed one. Taken under the writer lock,
     /// so a concurrent (re)subscribe snapshot either counts it or precedes it.
+    ///
+    /// Returns `None` (reserving nothing) when a re-probe has already reconnected: the
+    /// subscribe snapshot then gave the gateway these credits, so REST must not activate
+    /// against them. The caller releases its slots and hands back to push dispatch.
+    pub(crate) fn try_hold_credits(&self, n: u32) -> Option<CreditHold> {
+        {
+            // A reconnect clears `rest_only` before it takes this lock to publish the writer
+            // and snapshot the window, so seeing REST-only here means the snapshot follows
+            // (and counts) this reservation.
+            let _writer = self.link.inner.writer.lock().unwrap();
+            if !self.link.is_rest_only() {
+                return None;
+            }
+            self.credits
+                .outstanding
+                .fetch_add(i64::from(n), Ordering::SeqCst);
+        }
+        Some(self.adopt_credits(n))
+    }
+
+    /// Unconditional hold, for tests that exercise the window accounting directly.
+    #[cfg(test)]
     pub(crate) fn hold_credits(&self, n: u32) -> CreditHold {
         {
             let _writer = self.link.inner.writer.lock().unwrap();

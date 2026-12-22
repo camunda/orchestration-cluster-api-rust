@@ -1266,7 +1266,19 @@ impl JobWorker {
             // In REST-only mode the link's delivery window is shared with this loop: hold
             // a credit per requested job (before the request goes out), so a re-probe that
             // reconnects mid-activation never re-grants credits REST jobs still occupy.
-            let credit_hold = falcon.map(|w| w.hold_credits(permits.count()));
+            // If a re-probe reconnected after the mode check above, the gateway already owns
+            // these credits: decline, release the slots and hand back to push dispatch.
+            let credit_hold = match falcon {
+                Some(w) => match w.try_hold_credits(permits.count()) {
+                    Some(hold) => Some(hold),
+                    None => {
+                        drop(permits);
+                        Self::reap_finished(tasks);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
 
             // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
@@ -4296,6 +4308,21 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A REST reservation racing a reconnect is declined: once the link is connected the
+    /// subscribe snapshot already gave the gateway the window, so REST must not hold it.
+    #[tokio::test]
+    async fn falcon_rest_credit_hold_declined_once_reconnected() {
+        let (worker, _stub) = falcon_stub(3, StubAck::Hold).await;
+        worker.set_rest_only_for_test(true);
+        let hold = worker.try_hold_credits(2).expect("REST-only reserves");
+        assert_eq!(worker.subscribe_credits(), 1);
+        drop(hold);
+        // The reconnect cleared REST-only: decline and reserve nothing.
+        worker.set_rest_only_for_test(false);
+        assert!(worker.try_hold_credits(2).is_none());
+        assert_eq!(worker.subscribe_credits(), 3, "nothing reserved");
     }
 
     /// REST-only mode shares the delivery window: credits held for REST activations are
