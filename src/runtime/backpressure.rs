@@ -390,15 +390,19 @@ impl BackpressureManager {
 
     /// Record a backpressure signal from the server (kernel `On_Http_Backpressure`).
     pub fn record_backpressure(&self) {
+        // Sample the clock under the lock: samples taken before it could be applied out
+        // of order, and the kernel reads a backwards step as a huge elapsed time.
+        let mut st = self.lock();
         let now = self.now_ms();
-        self.lock().gate.on_backpressure(now);
+        st.gate.on_backpressure(now);
     }
 
     /// Record a successful (non-backpressure) completion, triggering passive recovery
     /// (kernel `On_Http_Healthy`).
     pub fn record_healthy_hint(&self) {
-        let now = self.now_ms();
+        // Under the lock, for the same monotonic-ordering reason as `record_backpressure`.
         let mut st = self.lock();
+        let now = self.now_ms();
         let before = (st.gate.unlimited, st.gate.permits_max);
         st.gate.on_healthy(now);
         let after = (st.gate.unlimited, st.gate.permits_max);
