@@ -197,9 +197,12 @@ name = "camunda-orchestration-sdk"
 version = "11.0.0-alpha.23"
 dependencies = [
  "async-trait",
+ "bytes",
  "camunda-orchestration-api-client",
  "chrono",
  "futures-util",
+ "http",
+ "http-body",
  "rcgen",
  "reqwest",
  "rustls",

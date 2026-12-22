@@ -315,6 +315,13 @@ one that replaces a lost connection counts as a reconnect. Each call's `queued_m
 `CamundaClient::transport_pool_stats()` returns the cap, calls and connections in use,
 reconnects and the last call's timing.
 
+A streaming download (`get_document`, `get_resource_content_binary`) stays admitted until
+its body is read to the end or the `reqwest::Response` is dropped, because the body still
+occupies its connection. `answer_probe` is admitted through a second, small pool (4 calls
+and connections) so an answer always progresses while pending `create_probe` calls fill
+the main pool, also at a cap of 1. The client's total socket limit is the sum of the two:
+`CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT + 4`.
+
 The same rule is specified for every Camunda SDK (decision `transport.pool-overflow`) and
 replayed here from the shared golden trace. With `CamundaOptions::with_http_client` the
 calls are still admitted through the pool, but the supplied client manages its own

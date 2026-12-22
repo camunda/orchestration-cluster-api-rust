@@ -249,13 +249,12 @@ pub struct CamundaClient {
     /// The HTTP client handed out by [`configuration`](Self::configuration) and used for
     /// token requests: not admitted through the transport pool.
     http: reqwest::Client,
-    /// The HTTP client the SDK's own REST calls use, inside [`TransportPool::admit`]: it
-    /// opens a connection only when the pool grants one. The same as `http` for a
-    /// caller-supplied client.
-    wire_http: reqwest::Client,
     /// The transport pool (decision `transport.pool-overflow`): one per client, shared by
     /// its clones.
     pool: Arc<TransportPool>,
+    /// The probe-answer pool: a second, small pool with its own connections, so an
+    /// answer always progresses while pending probe creations fill `pool`.
+    answer_pool: Arc<TransportPool>,
     user_agent: String,
     bp: Arc<BackpressureManager>,
     workers: Arc<std::sync::Mutex<Vec<JobWorkerHandle>>>,
@@ -310,21 +309,30 @@ impl CamundaClient {
         let observes_redirects = options.http_client.is_none();
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
+        let answer_pool = Arc::new(TransportPool::new(
+            &super::config::TransportPoolConfig {
+                max_in_flight: transport_pool::ANSWER_POOL_MAX_IN_FLIGHT,
+                ..config.transport_pool
+            },
+            clock.clone(),
+        ));
         // The Falcon command-stream connector must apply the same TLS policy as REST, so
         // it is built here from the material the REST client was built from (read once:
         // a later rotation of the files cannot split the two transports). A
         // caller-supplied client carries a TLS policy the SDK cannot see, so it gets no
         // `wss://` connector and an `https://` gateway stays on REST.
-        let (http, wire_http, falcon_tls) = match options.http_client {
+        let (http, falcon_tls) = match options.http_client {
             Some(client) => {
                 let falcon_tls = super::falcon::FalconTls::for_address(
                     &config.rest_address,
                     &tls::TlsMaterial::default(),
                 )
                 .filter(|t| !t.is_tls());
-                // Calls are still admitted through the pool; the caller's client decides
+                // Calls are still admitted through the pools; the caller's client decides
                 // its own connections.
-                (client.clone(), client, falcon_tls)
+                pool.set_wire_client(client.clone());
+                answer_pool.set_wire_client(client.clone());
+                (client, falcon_tls)
             }
             None => {
                 let material = tls::TlsMaterial::resolve(&config.tls)?;
@@ -341,17 +349,21 @@ impl CamundaClient {
                 // Sized from the in-flight cap (one HTTP/1.1 connection per call on the
                 // wire), never from a library default; idle connections are kept alive
                 // and reused, and a new one opens only when the pool grants it.
-                let wire_http = builder()?
-                    .pool_max_idle_per_host(pool.max_connections() as usize)
-                    .connector_layer(pool.connect_gate())
-                    .build()
-                    .map_err(CamundaError::Network)?;
+                for p in [&pool, &answer_pool] {
+                    p.set_wire_client(
+                        builder()?
+                            .pool_max_idle_per_host(p.max_connections() as usize)
+                            .connector_layer(p.connect_gate())
+                            .build()
+                            .map_err(CamundaError::Network)?,
+                    );
+                }
                 let falcon_tls = if config.falcon {
                     super::falcon::FalconTls::for_address(&config.rest_address, &material)
                 } else {
                     None
                 };
-                (http, wire_http, falcon_tls)
+                (http, falcon_tls)
             }
         };
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
@@ -364,8 +376,8 @@ impl CamundaClient {
             config,
             auth,
             http,
-            wire_http,
             pool,
+            answer_pool,
             user_agent: format!(
                 "camunda-orchestration-sdk-rust/{}",
                 env!("CARGO_PKG_VERSION")
@@ -459,7 +471,7 @@ impl CamundaClient {
     ///
     /// Drain operations (job completion / failure / BPMN error) bypass this gate so that
     /// in-flight work can always be drained even while the cluster is shedding new load.
-    pub(crate) async fn guarded<T, F, Fut>(&self, op: F) -> Result<T>
+    pub(crate) async fn guarded<T: 'static, F, Fut>(&self, op: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -487,7 +499,7 @@ impl CamundaClient {
     /// the adaptive backpressure gate and [`retry::with_retry_initiating`]: a 429 / 503 is
     /// sent once and fails with [`CamundaError::ServerBackpressure`] unless
     /// [`CamundaConfig::retry_initiation_backpressure`] is on.
-    pub(crate) async fn guarded_initiating<T, F, Fut>(&self, op: F) -> Result<T>
+    pub(crate) async fn guarded_initiating<T: 'static, F, Fut>(&self, op: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -520,7 +532,7 @@ impl CamundaClient {
     /// retry after a lost 5xx/network response would apply the effect twice. Backpressure
     /// accounting and auth/backpressure error classification are preserved; only the retry
     /// loop is skipped.
-    pub(crate) async fn guarded_once<T, Fut>(&self, op: Fut) -> Result<T>
+    pub(crate) async fn guarded_once<T: 'static, Fut>(&self, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
@@ -542,7 +554,7 @@ impl CamundaClient {
     /// poll loop has already waited its own `activate.error-backoff` delay.
     /// Without `skip_backoff` it behaves exactly like `guarded_once`.
     #[cfg(test)]
-    async fn guarded_activation<T, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
+    async fn guarded_activation<T: 'static, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
@@ -558,7 +570,7 @@ impl CamundaClient {
     /// `activate.auth-backoff` probe *after* that wait, so an activation queued behind the
     /// permit never dispatches on admission that went stale while it waited. A denied
     /// probe releases the permit and returns [`Activation::AuthHeld`] without running `op`.
-    async fn admitted_activation<T, Fut>(
+    async fn admitted_activation<T: 'static, Fut>(
         &self,
         skip_backoff: bool,
         auth_probe: bool,
@@ -693,8 +705,8 @@ impl CamundaClient {
         self.auth.apply(&mut cfg).await?;
         // Inside an admitted call the request is ready for the wire now: it goes on the
         // pooled client, and its queued time ends here.
-        if transport_pool::mark_sent(self.clock.as_ref()) {
-            cfg.client = self.wire_http.clone();
+        if let Some(client) = transport_pool::wire_client(self.clock.as_ref()) {
+            cfg.client = client;
         }
         Ok(cfg)
     }
@@ -705,12 +717,31 @@ impl CamundaClient {
         self.pool.stats()
     }
 
-    /// Run one REST call (one attempt) under the transport pool.
-    async fn on_wire<T, Fut>(&self, call: Fut) -> Result<T>
+    /// Run one REST call (one attempt) under the transport pool. A call that returns a
+    /// streaming [`reqwest::Response`] keeps its admission until the body is done.
+    async fn on_wire<T: 'static, Fut>(&self, call: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.pool.admit(call).await?
+        Self::admit_on(&self.pool, call).await
+    }
+
+    async fn admit_on<T: 'static, Fut>(pool: &Arc<TransportPool>, call: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        pool.admit(async {
+            let mut out = Some(call.await);
+            if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+                .downcast_mut::<Option<Result<reqwest::Response>>>()
+            {
+                if let Some(Ok(response)) = slot.take() {
+                    *slot = Some(Ok(transport_pool::hold_until_body_done(response)));
+                }
+            }
+            out.expect("the call's result is put back")
+        })
+        .await?
     }
 
     // --- Ergonomic operation wrappers ---------------------------------------
@@ -759,15 +790,12 @@ impl CamundaClient {
             .caps
             .get_or_try_init(|| {
                 self.pool.admit(async {
-                    let client = if transport_pool::mark_sent(self.clock.as_ref()) {
-                        &self.wire_http
-                    } else {
-                        &self.http
-                    };
+                    let client = transport_pool::wire_client(self.clock.as_ref())
+                        .unwrap_or_else(|| self.http.clone());
                     super::falcon::detect(
                         &self.config.rest_address,
                         self.config.rest_address_exact,
-                        client,
+                        &client,
                         self.auth.static_bearer_token(),
                         self.falcon_tls.clone(),
                     )
@@ -1677,7 +1705,9 @@ impl CamundaClient {
     /// creations and activation long polls hold permits; queued behind them, an answer could
     /// miss its probe's deadline and be rejected with a 404.
     pub async fn answer_probe(&self, params: probe_api::AnswerProbeParams) -> Result<()> {
-        self.on_wire(async {
+        // Admitted through the answer pool: pending `create_probe` calls holding every
+        // slot of the main pool wait for these answers.
+        Self::admit_on(&self.answer_pool, async {
             let cfg = self.configuration().await?;
             Ok(probe_api::answer_probe(&cfg, params).await?)
         })

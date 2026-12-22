@@ -869,6 +869,8 @@ CONFIGURATION_TYPES = [
     "JobCommandRetryConfig",
     "UnfencedFailAndError",
     "WorkerDefaults",
+    "TransportPoolConfig",
+    "PoolOverflow",
     "ConsistencyOptions",
     "LogLevel",
 ]
@@ -895,6 +897,7 @@ RUNTIME_TYPES = [
     "BackpressureProfile",
     "BackpressureSeverity",
     "BackpressureState",
+    "TransportPoolStats",
     "Clock",
     "ClockController",
     "LiveClock",

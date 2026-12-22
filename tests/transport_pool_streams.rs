@@ -1,0 +1,203 @@
+//! The transport pool (#401) for calls whose response outlives their scope: streaming
+//! downloads keep their admission until the body is done, and probe answers are admitted
+//! through their own pool so they progress while pending probe creations fill the main one.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use camunda_orchestration_sdk::apis::{document_api, probe_api};
+use camunda_orchestration_sdk::models;
+use camunda_orchestration_sdk::{CamundaClient, CamundaOptions};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct Server {
+    accepted: AtomicUsize,
+    answered: Notify,
+}
+
+/// A keep-alive HTTP/1.1 server. `POST /probes` answers only after a probe answer
+/// (`POST /probes/{key}/answer`) arrived; `GET /documents/{id}` streams a chunked body
+/// whose last chunk is sent when `release_body` is notified.
+async fn serve(release_body: Arc<Notify>) -> (String, Arc<Server>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(Server::default());
+    let s = server.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            s.accepted.fetch_add(1, Ordering::SeqCst);
+            let s = s.clone();
+            let release_body = release_body.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < end + length {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    buf.drain(..end + length);
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let written = if path.ends_with("/answer") {
+                        s.answered.notify_one();
+                        sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await
+                    } else if path.ends_with("/probes") {
+                        s.answered.notified().await;
+                        let body = r#"{"outcome":"OK","worker":"w","data":{}}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).await
+                    } else if path.contains("/documents/") {
+                        let first = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                                  Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                            )
+                            .await;
+                        if first.is_err() {
+                            return;
+                        }
+                        release_body.notified().await;
+                        sock.write_all(b"6\r\n world\r\n0\r\n\r\n").await
+                    } else {
+                        sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                    };
+                    if written.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), server)
+}
+
+fn client(base: &str, pairs: &[(&str, &str)]) -> CamundaClient {
+    let blanked = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("CAMUNDA_") || k.starts_with("ZEEBE_"))
+        .fold(CamundaOptions::new(), |o, k| o.with(&k, ""));
+    let options = [
+        ("CAMUNDA_REST_ADDRESS", base),
+        ("CAMUNDA_AUTH_STRATEGY", "NONE"),
+        ("CAMUNDA_FALCON", "off"),
+        ("CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", "1"),
+        ("CAMUNDA_SDK_BACKPRESSURE_PROFILE", "LEGACY"),
+        ("CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", "1"),
+    ]
+    .iter()
+    .chain(pairs)
+    .fold(blanked, |o, (k, v)| o.with(*k, *v));
+    CamundaClient::new(options).expect("valid config")
+}
+
+fn document(id: &str) -> document_api::GetDocumentParams {
+    document_api::GetDocumentParams {
+        document_id: id.to_string(),
+        store_id: None,
+        content_hash: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streaming_download_holds_its_admission_until_the_body_is_read() {
+    let release = Arc::new(Notify::new());
+    let (base, server) = serve(release.clone()).await;
+    let client = client(&base, &[]);
+    let response = client.get_document(document("d1")).await.expect("headers");
+    // The response keeps what the caller reads from it.
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.url().path(), "/v2/documents/d1");
+    assert_eq!(response.version(), reqwest::Version::HTTP_11);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    // The body still occupies the connection: the call is still in flight.
+    assert_eq!(client.transport_pool_stats().in_flight, 1);
+    release.notify_one();
+    assert_eq!(&response.bytes().await.unwrap()[..], b"hello world");
+    assert_eq!(client.transport_pool_stats().in_flight, 0);
+    // The next download reuses the connection the first body freed.
+    release.notify_one();
+    let second = client.get_document(document("d2")).await.unwrap();
+    assert_eq!(&second.bytes().await.unwrap()[..], b"hello world");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_download_releases_its_admission() {
+    let release = Arc::new(Notify::new());
+    let (base, _server) = serve(release.clone()).await;
+    let client = client(&base, &[("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")]);
+    let response = client.get_document(document("d1")).await.unwrap();
+    // At cap 1 a second call is rejected while the body is unread.
+    assert!(client.get_document(document("d2")).await.is_err());
+    drop(response);
+    assert_eq!(client.transport_pool_stats().in_flight, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
+    let (base, server) = serve(Arc::new(Notify::new())).await;
+    let client = client(&base, &[("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")]);
+    let create = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .create_probe(probe_api::CreateProbeParams {
+                    probe_creation_request: models::ProbeCreationRequest::new(
+                        models::ProbeId::assume_exists("p"),
+                        "in".to_string(),
+                    ),
+                })
+                .await
+        })
+    };
+    while client.transport_pool_stats().in_flight == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.answer_probe(probe_api::AnswerProbeParams {
+            probe_key: "1".to_string(),
+            probe_answer_request: models::ProbeAnswerRequest::default(),
+        }),
+    )
+    .await
+    .expect("the answer is not queued behind the pending probe")
+    .expect("answered");
+    tokio::time::timeout(Duration::from_secs(10), create)
+        .await
+        .expect("the probe completes once answered")
+        .unwrap()
+        .expect("probe result");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+}

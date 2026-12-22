@@ -16,13 +16,23 @@
 //!   (bytes on the wire to response) come from [`contract::split_timing`]; they are logged
 //!   at `debug` and the last ones are kept in [`TransportPoolStats`].
 //!
+//! - **Streaming bodies.** A call that returns a [`reqwest::Response`] for the caller to
+//!   read (document and resource downloads) keeps its admission until the body is read to
+//!   its end, fails, or is dropped: the HTTP/1.1 connection carries the body until then.
+//!   The response is rebuilt around a body that owns the release, keeping its URL, status,
+//!   headers, version and extensions.
+//! - **Probe answers.** `answer_probe` is admitted through a second, small pool
+//!   ([`ANSWER_POOL_MAX_IN_FLIGHT`] calls and connections) with its own HTTP client, so an
+//!   answer always progresses even when pending `create_probe` calls fill the main pool
+//!   (also at a main cap of 1). The client's total socket limit is the sum of both caps.
+//!
 //! The admission lease travels with the call as a task-local, so the connector (which
 //! reqwest polls inside the calling task) knows which call a connect is for.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -49,6 +59,10 @@ const UNGRANTED_CONNECT_WAIT: Duration = Duration::from_millis(50);
 /// Streams per connection: the SDK speaks HTTP/1.1 (reqwest is built without `http2`).
 const STREAMS_PER_CONNECTION: u32 = 1;
 
+/// The in-flight cap (and connection count) of the probe-answer pool. Answers are short,
+/// one per pending probe the caller answers, so a few connections keep them moving.
+pub(crate) const ANSWER_POOL_MAX_IN_FLIGHT: u32 = 4;
+
 tokio::task_local! {
     static CURRENT: Arc<Lease>;
 }
@@ -56,6 +70,10 @@ tokio::task_local! {
 /// One admitted call.
 #[derive(Debug)]
 pub(crate) struct Lease {
+    pool: Arc<TransportPool>,
+    /// The admission moved to a streaming response body: the call's scope no longer
+    /// releases it.
+    held_by_body: AtomicBool,
     admitted_at: Instant,
     sent_at: Mutex<Option<Instant>>,
     done: AtomicBool,
@@ -78,12 +96,94 @@ impl Lease {
 }
 
 /// Mark the current call (if it runs inside [`TransportPool::admit`]) as handed to the
-/// wire: it holds its request, its credentials and its admission. Returns whether a call
-/// is in scope, i.e. whether the SDK's pooled client must carry it.
-pub(crate) fn mark_sent(clock: &dyn Clock) -> bool {
+/// wire: it holds its request, its credentials and its admission. Returns the HTTP client
+/// of the pool that admitted it, which must carry it; `None` outside an admitted call.
+pub(crate) fn wire_client(clock: &dyn Clock) -> Option<reqwest::Client> {
     CURRENT
-        .try_with(|lease| lease.mark_sent(clock, false))
-        .is_ok()
+        .try_with(|lease| {
+            lease.mark_sent(clock, false);
+            lease.pool.wire_client.get().cloned()
+        })
+        .ok()
+        .flatten()
+}
+
+/// Releases one admission when dropped, unless it moved to a response body.
+struct ReleaseGuard {
+    lease: Arc<Lease>,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.lease.pool.release(&self.lease);
+    }
+}
+
+impl std::fmt::Debug for ReleaseGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReleaseGuard")
+    }
+}
+
+/// A response body that holds its call's admission until it ends, fails or is dropped.
+#[derive(Debug)]
+struct GuardedBody {
+    inner: reqwest::Body,
+    guard: Option<ReleaseGuard>,
+}
+
+impl http_body::Body for GuardedBody {
+    type Data = bytes::Bytes;
+    type Error = reqwest::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            // The body is done with its connection: free the admission now.
+            self.guard = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Keep the current call's admission until `response`'s body is read to its end, fails or
+/// is dropped. Outside an admitted call the response is returned unchanged.
+pub(crate) fn hold_until_body_done(response: reqwest::Response) -> reqwest::Response {
+    let Ok(lease) = CURRENT.try_with(|l| l.clone()) else {
+        return response;
+    };
+    if lease.is_done() || lease.held_by_body.swap(true, Ordering::AcqRel) {
+        return response;
+    }
+    let url = response.url().clone();
+    let (mut parts, body) = http::Response::<reqwest::Body>::from(response).into_parts();
+    // `From<http::Response>` reads the URL from an extension only reqwest's builder
+    // extension can set.
+    let (url_parts, ()) = {
+        use reqwest::ResponseBuilderExt;
+        http::Response::builder()
+            .url(url)
+            .body(())
+            .expect("an empty response builder is valid")
+            .into_parts()
+    };
+    parts.extensions.extend(url_parts.extensions);
+    let body = GuardedBody {
+        inner: body,
+        guard: Some(ReleaseGuard { lease }),
+    };
+    reqwest::Response::from(http::Response::from_parts(parts, reqwest::Body::wrap(body)))
 }
 
 /// A snapshot of a client's transport pool.
@@ -190,6 +290,8 @@ pub(crate) struct TransportPool {
     grants: Arc<Grants>,
     clock: Arc<dyn Clock>,
     origin: Instant,
+    /// The HTTP client that carries this pool's calls (built with its connect gate).
+    wire_client: OnceLock<reqwest::Client>,
 }
 
 impl TransportPool {
@@ -213,7 +315,13 @@ impl TransportPool {
             grants: Arc::default(),
             clock,
             origin,
+            wire_client: OnceLock::new(),
         }
+    }
+
+    /// Set the HTTP client that carries this pool's calls. The first one set wins.
+    pub(crate) fn set_wire_client(&self, client: reqwest::Client) {
+        let _ = self.wire_client.set(client);
     }
 
     /// The most connections the pool opens: also the HTTP client's idle-pool size.
@@ -223,7 +331,10 @@ impl TransportPool {
 
     /// The connector layer that opens only granted connections.
     pub(crate) fn connect_gate(self: &Arc<Self>) -> ConnectGateLayer {
-        ConnectGateLayer { pool: self.clone() }
+        // Weak: the pool owns the HTTP client this layer is built into.
+        ConnectGateLayer {
+            pool: Arc::downgrade(self),
+        }
     }
 
     /// `Pool_Connection_Closed` for a kept-alive connection found closed while idle.
@@ -265,7 +376,7 @@ impl TransportPool {
     }
 
     /// `Pool_Acquire`, waiting while the kernel says `wait`.
-    async fn acquire(&self) -> Result<Arc<Lease>> {
+    async fn acquire(self: &Arc<Self>) -> Result<Arc<Lease>> {
         let start = self.clock.now();
         let mut counted_wait = false;
         loop {
@@ -290,6 +401,8 @@ impl TransportPool {
                         self.grants.grant();
                     }
                     return Ok(Arc::new(Lease {
+                        pool: self.clone(),
+                        held_by_body: AtomicBool::new(false),
                         admitted_at: self.clock.now(),
                         sent_at: Mutex::new(None),
                         done: AtomicBool::new(false),
@@ -320,8 +433,10 @@ impl TransportPool {
     }
 
     fn release(&self, lease: &Lease) {
+        if lease.done.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.kernel.lock().unwrap().release(false);
-        lease.done.store(true, Ordering::Release);
         lease.finished.notify_waiters();
         self.released.notify_one();
         let responded_at = self.clock.now();
@@ -340,20 +455,24 @@ impl TransportPool {
     }
 
     /// Run one REST call (one attempt) under the pool: admit it, run `call` with its lease
-    /// in scope, and release it when `call` finishes or is dropped. A call already inside
-    /// an admitted scope runs as part of that call.
-    pub(crate) async fn admit<Fut: Future>(&self, call: Fut) -> Result<Fut::Output> {
+    /// in scope, and release it when `call` finishes or is dropped -- or, when `call`
+    /// handed its admission to a response body ([`hold_until_body_done`]), when that body
+    /// is done. A call already inside an admitted scope runs as part of that call.
+    pub(crate) async fn admit<Fut: Future>(self: &Arc<Self>, call: Fut) -> Result<Fut::Output> {
         if CURRENT.try_with(|_| ()).is_ok() {
             return Ok(call.await);
         }
         let lease = self.acquire().await?;
-        struct Release<'a>(&'a TransportPool, Arc<Lease>);
-        impl Drop for Release<'_> {
+        /// Releases the admission when the call's scope ends, unless a body took it.
+        struct ScopeRelease(Arc<Lease>);
+        impl Drop for ScopeRelease {
             fn drop(&mut self) {
-                self.0.release(&self.1);
+                if !self.0.held_by_body.load(Ordering::Acquire) {
+                    self.0.pool.release(&self.0);
+                }
             }
         }
-        let _release = Release(self, lease.clone());
+        let _release = ScopeRelease(lease.clone());
         Ok(CURRENT.scope(lease, call).await)
     }
 }
@@ -361,7 +480,7 @@ impl TransportPool {
 /// A connector layer that opens a connection only when the transport pool granted one.
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectGateLayer {
-    pool: Arc<TransportPool>,
+    pool: std::sync::Weak<TransportPool>,
 }
 
 impl<S> tower_layer::Layer<S> for ConnectGateLayer {
@@ -379,7 +498,7 @@ impl<S> tower_layer::Layer<S> for ConnectGateLayer {
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectGate<S> {
     inner: S,
-    pool: Arc<TransportPool>,
+    pool: std::sync::Weak<TransportPool>,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -419,9 +538,9 @@ where
         // reqwest polls the connector inside the calling task, so the call's lease is in
         // scope here. A connect outside any admitted call is not the pool's to gate.
         let lease = CURRENT.try_with(|l| l.clone()).ok();
-        let pool = self.pool.clone();
+        let pool = self.pool.upgrade();
         Box::pin(async move {
-            let Some(lease) = lease else {
+            let (Some(lease), Some(pool)) = (lease, pool) else {
                 return inner.call(req).await;
             };
             let granted = wait_for_grant(&pool, &lease).await?;

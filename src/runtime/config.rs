@@ -222,6 +222,12 @@ impl std::str::FromStr for PoolOverflow {
 pub struct TransportPoolConfig {
     /// Maximum REST calls in flight at once (`CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT`, default
     /// `256`, bounded to `1..=10_000`). Also the maximum number of open connections.
+    ///
+    /// `answer_probe` is admitted through a second pool of its own (4 calls and
+    /// connections, the same overflow and wait), so a probe answer progresses while
+    /// pending probe creations fill this one. The client's total socket limit is the sum:
+    /// `max_in_flight + 4`. A streaming download (`get_document`,
+    /// `get_resource_content_binary`) stays in flight until its body is read or dropped.
     pub max_in_flight: u32,
     /// What a call does when `max_in_flight` calls are already in flight
     /// (`CAMUNDA_SDK_HTTP_POOL_OVERFLOW`: `block` (default) or `fail-fast`).
