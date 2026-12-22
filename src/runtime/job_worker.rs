@@ -279,6 +279,11 @@ pub struct JobWorkerConfig {
     /// [`JobCommandRetryConfig::lease_margin_ms`](super::config::JobCommandRetryConfig::lease_margin_ms).
     /// `None` (default) uses the client's setting.
     pub lease_margin_ms: Option<u64>,
+    /// How long a job command (complete / fail / throw error) sent over the Falcon
+    /// command stream waits for the gateway's acknowledgement, in milliseconds (default
+    /// 30 000). A command not acknowledged in time has an unknown outcome. `0` uses the
+    /// default.
+    pub command_ack_timeout_ms: u64,
 }
 
 impl std::fmt::Debug for JobWorkerConfig {
@@ -306,6 +311,7 @@ impl std::fmt::Debug for JobWorkerConfig {
             .field("activation_threshold", &self.activation_threshold)
             .field("unfenced_fail_and_error", &self.unfenced_fail_and_error)
             .field("lease_margin_ms", &self.lease_margin_ms)
+            .field("command_ack_timeout_ms", &self.command_ack_timeout_ms)
             .field("on_ready", &self.on_ready.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -316,7 +322,7 @@ impl JobWorkerConfig {
     pub fn new(job_type: impl Into<String>) -> Self {
         JobWorkerConfig {
             job_type: job_type.into(),
-            max_jobs_to_activate: 10,
+            max_jobs_to_activate: 32,
             job_timeout_ms: 60_000,
             request_timeout_ms: 10_000,
             poll_interval_ms: 100,
@@ -332,6 +338,7 @@ impl JobWorkerConfig {
             activation_threshold: None,
             unfenced_fail_and_error: None,
             lease_margin_ms: None,
+            command_ack_timeout_ms: DEFAULT_COMMAND_ACK_TIMEOUT_MS,
         }
     }
 
@@ -356,6 +363,7 @@ impl JobWorkerConfig {
             activation_threshold: None,
             unfenced_fail_and_error: None,
             lease_margin_ms: None,
+            command_ack_timeout_ms: DEFAULT_COMMAND_ACK_TIMEOUT_MS,
         }
     }
 
@@ -454,6 +462,12 @@ impl JobWorkerConfig {
     /// (overrides the client's `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS`).
     pub fn lease_margin_ms(mut self, ms: u64) -> Self {
         self.lease_margin_ms = Some(ms);
+        self
+    }
+
+    /// Set [`command_ack_timeout_ms`](Self::command_ack_timeout_ms).
+    pub fn command_ack_timeout_ms(mut self, ms: u64) -> Self {
+        self.command_ack_timeout_ms = ms;
         self
     }
 
@@ -1559,7 +1573,7 @@ impl JobWorker {
             retry: self
                 .config
                 .effective_job_command_retry(self.client.config().job_command_retry),
-            ack_timeout: falcon_ack_timeout(self.config.request_timeout_ms),
+            ack_timeout: falcon_ack_timeout(self.config.command_ack_timeout_ms),
         };
         let capacity = self.config.max_jobs_to_activate.max(1) as usize;
         run_falcon_dispatch(&self.client, worker, handler, capacity, ctx, &self.stop).await;
@@ -1627,11 +1641,14 @@ fn wrap_job(client: &CamundaClient, activated: models::ActivatedJobResult) -> Jo
     }
 }
 
-/// The ack timeout of a Falcon job command: the worker's request timeout (a non-positive
-/// value falls back to the default).
-fn falcon_ack_timeout(request_timeout_ms: i64) -> Duration {
-    if request_timeout_ms > 0 {
-        Duration::from_millis(request_timeout_ms as u64)
+/// Default [`JobWorkerConfig::command_ack_timeout_ms`] (Ada `worker.commandAckTimeoutMs`).
+pub(crate) const DEFAULT_COMMAND_ACK_TIMEOUT_MS: u64 = 30_000;
+
+/// The ack timeout of a Falcon job command: the worker's command ack timeout (`0` falls
+/// back to the default).
+fn falcon_ack_timeout(command_ack_timeout_ms: u64) -> Duration {
+    if command_ack_timeout_ms > 0 {
+        Duration::from_millis(command_ack_timeout_ms)
     } else {
         super::falcon::DEFAULT_JOB_COMMAND_ACK_TIMEOUT
     }
@@ -2179,7 +2196,7 @@ mod tests {
     fn config_defaults_are_sensible() {
         let c = JobWorkerConfig::new("my-type");
         assert_eq!(c.job_type, "my-type");
-        assert_eq!(c.max_jobs_to_activate, 10);
+        assert_eq!(c.max_jobs_to_activate, 32);
         assert_eq!(c.job_timeout_ms, 60_000);
     }
 

@@ -984,7 +984,7 @@ impl FalconProducer {
 // ----------------------------------------------------------------------------
 
 /// How long a job command waits for its `commandResult` when the caller gives no bound.
-pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Job commands sent on the worker link and still waiting for their `commandResult`, keyed
 /// by `corr`. Shared between the worker's public surface and the link hooks.
