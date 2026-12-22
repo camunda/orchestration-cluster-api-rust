@@ -1600,6 +1600,9 @@ async fn run_falcon_dispatch(
         };
         if !is_dispatchable(&activated) {
             warn_undispatchable(&activated);
+            // The delivery consumed a credit; return it, or a one-credit window would
+            // stall every later delivery (and resubscribe) after one malformed job.
+            worker.replenish(1);
             continue;
         }
         let job = wrap_job(client, activated);
@@ -3823,6 +3826,39 @@ mod tests {
         bounded("the dispatch loop to stop", dispatch)
             .await
             .unwrap();
+    }
+
+    /// Issue #378: a delivery without a usable jobKey is skipped without running the
+    /// handler, and its credit is returned so later deliveries still flow.
+    #[tokio::test]
+    async fn falcon_dispatch_returns_credit_of_skipped_malformed_jobs() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        for key in ["", "  ", "7"] {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key);
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = seen.clone();
+        let handler: JobHandler = Arc::new(move |job: Job| {
+            rec.lock().unwrap().push(job.key().to_string());
+            Box::pin(async { JobAction::complete() })
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, w, s) = (client.clone(), worker.clone(), stop.clone());
+        let dispatch = tokio::spawn(async move {
+            run_falcon_dispatch(&c, w, handler, 1, falcon_ctx(), &s).await;
+        });
+        let done = stub.next_of("completeJob").await;
+        assert_eq!(done["jobKey"], "7");
+        assert_eq!(*seen.lock().unwrap(), vec!["7".to_string()]);
+        stop.store(true, Ordering::SeqCst);
+        bounded("the dispatch loop to stop", dispatch)
+            .await
+            .unwrap();
+        assert_eq!(worker.subscribe_credits(), 1, "every credit returned");
     }
 
     /// Issue #254: a healthy connection that never acks is an unknown outcome after the
