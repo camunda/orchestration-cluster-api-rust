@@ -225,6 +225,19 @@ pub(crate) fn is_backpressure_status(status: i32) -> bool {
     matches!(status, 429 | 503)
 }
 
+/// `Is_Not_Applied_Status`: the server rejected the command before applying it, so a
+/// resend is always safe.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn is_not_applied_status(status: i32) -> bool {
+    status == 429 || status == 503
+}
+
+/// `Is_Outcome_Unknown_Status`: the command reached the server and may have been applied.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn is_outcome_unknown_status(status: i32) -> bool {
+    status >= 500 && status != 503
+}
+
 /// `Is_Job_Command_Retryable`: not applied (429, 503, or a failure before sending).
 pub(crate) fn is_job_command_retryable(status: i32, request_sent: bool) -> bool {
     status == 429 || status == 503 || (status == 0 && !request_sent)
@@ -305,6 +318,11 @@ pub(crate) struct StepInput {
     pub fenced: bool,
     pub saw_unknown: bool,
     pub within_cutoff: bool,
+    /// False for a non-idempotent ordinary call (create, deploy, broadcast, publish
+    /// without id): an unknown outcome is never resent unless `retry_unknown_outcome`.
+    pub idempotent: bool,
+    /// The caller's opt-in to resend a non-idempotent call after an unknown outcome.
+    pub retry_unknown_outcome: bool,
 }
 
 /// `Step`: the single per-call retry decision for ordinary calls and job commands.
@@ -357,6 +375,26 @@ pub(crate) fn step(i: StepInput) -> RetryDecision {
             return stop(GiveUpReason::NotFound);
         }
         if unknown_status || (i.saw_unknown && not_applied) {
+            return stop(GiveUpReason::OutcomeUnknown);
+        }
+        return stop(GiveUpReason::Terminal);
+    }
+    if !i.idempotent {
+        let unknown_status = is_job_command_outcome_unknown(i.status, i.request_sent);
+        let unknown_now = i.saw_unknown || unknown_status;
+        if is_job_command_retryable(i.status, i.request_sent)
+            || (i.retry_unknown_outcome && is_retryable_status(i.status) && unknown_status)
+        {
+            return if can_retry {
+                retry_now()
+            } else if unknown_now {
+                stop(GiveUpReason::OutcomeUnknown)
+            } else {
+                stop(GiveUpReason::Exhausted)
+            };
+        }
+        if unknown_now {
+            // A later rejection does not show the earlier unknown attempt was not applied.
             return stop(GiveUpReason::OutcomeUnknown);
         }
         return stop(GiveUpReason::Terminal);
@@ -425,51 +463,10 @@ pub(crate) fn initiation_step(i: InitiationStepInput) -> RetryDecision {
         fenced: false,
         saw_unknown: i.saw_unknown,
         within_cutoff: false,
+        idempotent: i.idempotent,
+        retry_unknown_outcome: i.retry_unknown_outcome,
     };
-    if i.idempotent {
-        return step(ordinary);
-    }
-    // `Step` with `Idempotent => False`.
-    let max_attempts = i.max_attempts.clamp(1, MAX_ATTEMPT);
-    let max_delay_ms = i.max_delay_ms.clamp(1, MAX_DELAY_MS);
-    let base_ms = i.base_ms.clamp(1, max_delay_ms);
-    let stop = |why| RetryDecision {
-        action: RetryAction::GiveUp,
-        reason: why,
-        delay_ms: 0,
-        next_attempt: attempt,
-    };
-    if (200..=299).contains(&i.status) {
-        return RetryDecision {
-            action: RetryAction::Done,
-            reason: GiveUpReason::None,
-            delay_ms: 0,
-            next_attempt: attempt,
-        };
-    }
-    let unknown_status = is_job_command_outcome_unknown(i.status, i.request_sent);
-    let unknown_now = i.saw_unknown || unknown_status;
-    if is_job_command_retryable(i.status, i.request_sent)
-        || (i.retry_unknown_outcome && is_retryable_status(i.status) && unknown_status)
-    {
-        return if attempt < max_attempts && attempt < MAX_ATTEMPT {
-            RetryDecision {
-                action: RetryAction::Retry,
-                reason: GiveUpReason::None,
-                delay_ms: retry_delay_ms(attempt, base_ms, max_delay_ms),
-                next_attempt: attempt + 1,
-            }
-        } else if unknown_now {
-            stop(GiveUpReason::OutcomeUnknown)
-        } else {
-            stop(GiveUpReason::Exhausted)
-        };
-    }
-    if unknown_now {
-        // A later rejection does not show the earlier unknown attempt was not applied.
-        return stop(GiveUpReason::OutcomeUnknown);
-    }
-    stop(GiveUpReason::Terminal)
+    step(ordinary)
 }
 
 #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
@@ -658,7 +655,21 @@ pub(crate) struct HttpGate {
     pub unlimited_after_ms: u64,
     pub unlimited_immediate: bool,
     pub generation: u64,
+    /// Outcomes in the current recovery window (Rust SDK #203 rules).
+    pub window_backpressure: u32,
+    pub window_healthy: u32,
+    pub last_outcome_ms: u64,
+    pub has_last_outcome: bool,
 }
+
+/// `Min_Ratio_Samples`: a recovery window is judged once it holds this many outcomes.
+const MIN_RATIO_SAMPLES: u32 = 10;
+/// `Low_Ratio_Percent`: a sampled window below this backpressure ratio is recovering.
+const LOW_RATIO_PERCENT: u32 = 10;
+/// `Window_Idle_Reset_Ms`: no outcome for this long drops the carried window.
+const WINDOW_IDLE_RESET_MS: u64 = 10_000;
+/// `Window_Count'Last`.
+const WINDOW_COUNT_LAST: u32 = 1_000_000;
 
 /// `Gate_Snapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -688,6 +699,11 @@ fn scale_up(permits: u32, num: u32, den: u32) -> u32 {
 
 #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl HttpGate {
+    /// `Default_Floor_Backoff_Base_Ms`.
+    pub const FLOOR_BACKOFF_BASE_MS: u64 = 25;
+    /// `Default_Floor_Backoff_Cap_Ms`.
+    pub const FLOOR_BACKOFF_CAP_MS: u64 = 2_000;
+
     /// `Make_Http_Gate` with the default (JS BALANCED) knobs.
     pub fn new(observe_only: bool) -> Self {
         HttpGate {
@@ -718,6 +734,10 @@ impl HttpGate {
             unlimited_after_ms: 30_000,
             unlimited_immediate: false,
             generation: 0,
+            window_backpressure: 0,
+            window_healthy: 0,
+            last_outcome_ms: 0,
+            has_last_outcome: false,
         }
     }
 
@@ -766,34 +786,130 @@ impl HttpGate {
         }
     }
 
-    /// `On_Http_Backpressure`.
-    pub fn on_backpressure(&mut self, now_ms: u64) {
-        self.last_event_ms = now_ms;
+    /// `Count_Outcome`: count one outcome; halve both counters first when either is full,
+    /// so the judged ratio is preserved.
+    fn count_outcome(&mut self, is_bp: bool) {
+        if self.window_backpressure == WINDOW_COUNT_LAST || self.window_healthy == WINDOW_COUNT_LAST
+        {
+            self.window_backpressure /= 2;
+            self.window_healthy /= 2;
+        }
+        if is_bp {
+            self.window_backpressure += 1;
+        } else {
+            self.window_healthy += 1;
+        }
+    }
+
+    fn clear_healthy_since(&mut self) {
         self.has_healthy_since = false;
         self.healthy_since_ms = 0;
-        self.consecutive = self.consecutive.saturating_add(1);
-        let severe = self.consecutive >= self.severe_threshold;
-        if self.observe_only {
-            if severe {
-                self.severity = Severity::Severe;
-            } else if self.severity == Severity::Healthy {
-                self.severity = Severity::Soft;
+    }
+
+    fn clear_window(&mut self) {
+        self.window_backpressure = 0;
+        self.window_healthy = 0;
+    }
+
+    /// `Judge_Window`: returns `(sampled, low)`; resets the window when sampled.
+    fn judge_window(&mut self) -> (bool, bool) {
+        let bp = u64::from(self.window_backpressure);
+        let total = bp + u64::from(self.window_healthy);
+        let sampled = total >= u64::from(MIN_RATIO_SAMPLES);
+        if sampled {
+            self.clear_window();
+        }
+        (
+            sampled,
+            sampled && bp * 100 < total * u64::from(LOW_RATIO_PERCENT),
+        )
+    }
+
+    /// `Begin_Outcome`: stamp an outcome; drop a carried window after an idle gap.
+    fn begin_outcome(&mut self, now_ms: u64) {
+        if self.has_last_outcome && elapsed_ms(now_ms, self.last_outcome_ms) > WINDOW_IDLE_RESET_MS
+        {
+            // Unjudged pressure must not keep a sustained-health clock alive.
+            if self.window_backpressure > 0 {
+                self.clear_healthy_since();
             }
+            self.clear_window();
+        }
+        self.last_outcome_ms = now_ms;
+        self.has_last_outcome = true;
+    }
+
+    /// `Judge_Unlimited_Window`: while unlimited with a sustained-health clock, once per
+    /// recovery interval a sampled window that is not low-ratio clears the clock.
+    fn judge_unlimited_window(&mut self, now_ms: u64) {
+        if self.observe_only || !self.unlimited || !self.has_healthy_since {
             return;
         }
-        if self.unlimited {
+        if elapsed_ms(now_ms, self.last_recover_ms) < self.recovery_interval {
+            return;
+        }
+        self.last_recover_ms = now_ms;
+        let (sampled, low) = self.judge_window();
+        if sampled && !low {
+            self.clear_healthy_since();
+        }
+    }
+
+    /// `Permits_Max + Recovery_Step` (saturating), raised to the multiplicative step
+    /// when growth is enabled.
+    fn grown_low(&self) -> u32 {
+        let mut grown = self
+            .permits_max
+            .saturating_add(self.recovery_step)
+            .min(SLOTS_LAST);
+        if self.grow_enabled {
+            grown = grown.max(scale_up(self.permits_max, self.grow_num, self.grow_den));
+        }
+        grown
+    }
+
+    /// `On_Http_Backpressure`.
+    pub fn on_backpressure(&mut self, now_ms: u64) {
+        // A signal after a long silence while unlimited is a fresh episode: expire the
+        // stale sustained-health clock.
+        if self.unlimited
+            && self.has_healthy_since
+            && elapsed_ms(now_ms, self.last_event_ms) >= self.unlimited_after_ms
+        {
+            self.clear_healthy_since();
+        }
+        self.begin_outcome(now_ms);
+        self.last_event_ms = now_ms;
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.count_outcome(true);
+        self.judge_unlimited_window(now_ms);
+        if self.consecutive > 1 || self.consecutive >= self.severe_threshold {
+            self.clear_healthy_since();
+        }
+        if !self.observe_only && self.unlimited && !self.has_healthy_since {
             self.permits_max = self.bootstrap;
             self.unlimited = false;
             if self.generation < GENERATION_LAST {
                 self.generation += 1;
             }
+            self.clear_window();
         }
-        let next = if severe {
+        let next = if self.consecutive >= self.severe_threshold {
             self.severity = Severity::Severe;
+            if self.observe_only || self.unlimited {
+                return;
+            }
             scale_down(self.permits_max, self.severe_num, self.severe_den)
         } else {
-            if self.severity == Severity::Healthy {
+            if self.severity == Severity::Healthy && !self.has_healthy_since {
                 self.severity = Severity::Soft;
+            }
+            if self.observe_only
+                || self.unlimited
+                || self.severity == Severity::Healthy
+                || self.has_healthy_since
+            {
+                return;
             }
             scale_down(self.permits_max, self.soft_num, self.soft_den)
         }
@@ -806,8 +922,20 @@ impl HttpGate {
         }
     }
 
-    /// `On_Http_Healthy` (`Maybe_Recover`).
+    /// `On_Http_Healthy`.
     pub fn on_healthy(&mut self, now_ms: u64) {
+        self.begin_outcome(now_ms);
+        // A success breaks the run: `consecutive` counts back-to-back signals.
+        self.consecutive = 0;
+        if !self.unlimited || self.has_healthy_since {
+            self.count_outcome(false);
+        }
+        self.judge_unlimited_window(now_ms);
+        self.maybe_recover(now_ms);
+    }
+
+    /// `Maybe_Recover`.
+    fn maybe_recover(&mut self, now_ms: u64) {
         if self.observe_only || self.unlimited {
             return;
         }
@@ -815,42 +943,82 @@ impl HttpGate {
             return;
         }
         self.last_recover_ms = now_ms;
-        if elapsed_ms(now_ms, self.last_event_ms) > self.decay_quiet_ms {
+        let (sampled, low) = self.judge_window();
+        // A sampled window that is not low-ratio is sustained pressure.
+        let worsening = sampled && !low;
+        if worsening {
+            self.clear_healthy_since();
+            if self.severity == Severity::Healthy {
+                self.severity = Severity::Soft;
+            }
+        }
+        // Quiet only counts while no unjudged signal is carried over.
+        let quiet = elapsed_ms(now_ms, self.last_event_ms) > self.decay_quiet_ms
+            && self.window_backpressure == 0;
+        if (quiet || low) && !worsening {
             match self.severity {
                 Severity::Severe => self.severity = Severity::Soft,
-                Severity::Soft => {
-                    self.severity = Severity::Healthy;
-                    self.has_healthy_since = true;
-                    self.healthy_since_ms = now_ms;
-                    self.consecutive = 0;
-                }
+                Severity::Soft => self.severity = Severity::Healthy,
                 Severity::Healthy => {}
             }
+            if self.severity == Severity::Healthy {
+                self.consecutive = 0;
+                if !self.has_healthy_since {
+                    self.has_healthy_since = true;
+                    self.healthy_since_ms = now_ms;
+                }
+            }
         }
-        if self.severity != Severity::Healthy {
-            if self.permits_max < self.bootstrap {
-                self.permits_max = self
-                    .permits_max
-                    .saturating_add(self.recovery_step)
-                    .min(SLOTS_LAST)
-                    .min(self.bootstrap);
+        if self.severity == Severity::Healthy {
+            if self.window_backpressure > 0 {
+                return;
+            }
+            if self.has_healthy_since
+                && self.generation <= GENERATION_LAST - 2
+                && (self.unlimited_immediate
+                    || elapsed_ms(now_ms, self.healthy_since_ms) >= self.unlimited_after_ms)
+            {
+                self.carried += self.in_flight;
+                self.in_flight = 0;
+                self.generation += 1;
+                self.unlimited = true;
+                self.clear_window();
+                return;
+            }
+            if low {
+                self.permits_max = self.grown_low();
+            } else if self.grow_enabled {
+                self.permits_max = scale_up(self.permits_max, self.grow_num, self.grow_den);
             }
             return;
         }
-        if self.has_healthy_since
-            && self.generation <= GENERATION_LAST - 2
-            && (self.unlimited_immediate
-                || elapsed_ms(now_ms, self.healthy_since_ms) >= self.unlimited_after_ms)
-        {
-            self.carried += self.in_flight;
-            self.in_flight = 0;
-            self.generation += 1;
-            self.unlimited = true;
+        if low {
+            self.permits_max = self.grown_low();
             return;
         }
-        if self.grow_enabled {
-            self.permits_max = scale_up(self.permits_max, self.grow_num, self.grow_den);
+        if self.permits_max < self.bootstrap {
+            self.permits_max = self
+                .permits_max
+                .saturating_add(self.recovery_step)
+                .min(SLOTS_LAST)
+                .min(self.bootstrap);
         }
+    }
+
+    /// `At_Floor`: capped at the floor.
+    pub fn at_floor(&self) -> bool {
+        !self.unlimited && self.permits_max == self.floor
+    }
+
+    /// `Gate_Floor_Backoff` (decision `gate.floor-backoff`): the `(min, max)` wait before
+    /// the next call when the gate is capped at its floor and calls keep getting 429.
+    /// `(0, 0)` when not at the floor or no backpressure was seen.
+    pub fn floor_backoff(&self, base_ms: u64, cap_ms: u64) -> (u64, u64) {
+        if self.at_floor() && self.consecutive > 0 {
+            let d = retry_delay_ms(self.consecutive.min(MAX_ATTEMPT), base_ms, cap_ms);
+            return (jitter_min(d), d);
+        }
+        (0, 0)
     }
 
     /// `Gate_Permits_Max`: 0 when unlimited.
@@ -1486,3 +1654,482 @@ impl AuthBackoff {
 #[cfg(test)]
 #[path = "contract_replay_tests.rs"]
 mod replay_tests;
+
+// ---------------------------------------------------------------------------------------
+// Falcon adapter kernel (`falcon_link.json`)
+// ---------------------------------------------------------------------------------------
+
+/// `Default_Link_Base_Ms`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_LINK_BASE_MS: u64 = 250;
+/// `Default_Link_Cap_Ms`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_LINK_CAP_MS: u64 = 30_000;
+/// `Default_Link_Max_Failures`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_LINK_MAX_FAILURES: u32 = 6;
+/// `Default_Link_Reprobe_Ms`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_LINK_REPROBE_MS: u64 = 30_000;
+/// `Default_Link_Min_Up_Ms`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) const DEFAULT_LINK_MIN_UP_MS: u64 = 5_000;
+
+/// `Falcon_Frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) enum FalconFrame {
+    CommandResult,
+    CreateResult,
+    ActivationResponse,
+    ActivationError,
+    ProtocolError,
+}
+
+/// `Frame_Route`: the kernel events a Falcon frame maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) struct FrameRoute {
+    pub class: SignalClass,
+    /// `Some(event)`: the settle-machine event for this frame (`Has_Settle`).
+    pub settle: Option<SettleEvent>,
+    /// After `settle`, also `FallbackToRest`: retry over REST with the Falcon answer as
+    /// attempt 1 (`Prior_Backpressure`).
+    pub fallback: bool,
+    /// The status to report on `class`.
+    pub status: i64,
+    /// The frame ends the link (`Link_Step Link_Lost`).
+    pub lose_link: bool,
+}
+
+/// `Map_Frame`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn map_frame(frame: FalconFrame, status: i64) -> FrameRoute {
+    let route = |class, settle, fallback, status, lose_link| FrameRoute {
+        class,
+        settle,
+        fallback,
+        status,
+        lose_link,
+    };
+    match frame {
+        FalconFrame::CommandResult => {
+            let (settle, fallback) = if (200..=299).contains(&status) {
+                (SettleEvent::AckOk, false)
+            } else if status == 429 || status == 503 {
+                (SettleEvent::AckNotApplied, true)
+            } else if (400..=499).contains(&status) {
+                (SettleEvent::AckRejected, false)
+            } else {
+                (SettleEvent::ErrorAfterSend, false)
+            };
+            route(SignalClass::Exempt, Some(settle), fallback, status, false)
+        }
+        FalconFrame::CreateResult => route(SignalClass::Initiation, None, false, status, false),
+        FalconFrame::ActivationResponse => route(SignalClass::Activation, None, false, 200, false),
+        FalconFrame::ActivationError => route(SignalClass::Activation, None, false, status, false),
+        FalconFrame::ProtocolError => route(SignalClass::Exempt, None, false, status, true),
+    }
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+impl CommandSettle {
+    /// `Settle_On_Link_Loss`: a command still in flight when the link drops. Sent ->
+    /// Unknown (slot released once, never completed, never resent); Pending -> Pending on
+    /// REST; final -> unchanged.
+    pub fn settle_on_link_loss(&mut self) -> SettleOutput {
+        self.step(SettleEvent::FallbackToRest)
+    }
+}
+
+/// `Settle_Kind` of a job command (for `Rest_Resend_Safe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) enum SettleKind {
+    Complete,
+    Fail,
+    Throw,
+}
+
+/// `Rest_Resend_Safe`: may a port send a fresh REST command for a command left Unknown by
+/// a lost link? Only complete / fail carrying a job key.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn rest_resend_safe(kind: SettleKind, has_job_key: bool) -> bool {
+    has_job_key && matches!(kind, SettleKind::Complete | SettleKind::Fail)
+}
+
+/// `Link_Phase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) enum LinkPhase {
+    Probing,
+    Up,
+    Lost,
+    Reconnecting,
+    RestOnly,
+}
+
+/// `Link_Event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) enum LinkEvent {
+    ProbeOk,
+    ProbeRejected,
+    ProbeUnsupported,
+    LinkLost,
+    ReconnectOk,
+    ReconnectFailed,
+    Tick,
+}
+
+/// `Link_Action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) enum LinkAction {
+    None,
+    Dial,
+    UseFalcon,
+    UseRest,
+}
+
+/// `Link_Output`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) struct LinkOutput {
+    pub action: LinkAction,
+    pub fail_in_flight: bool,
+    pub wait_min_ms: u64,
+    pub wait_max_ms: u64,
+    pub log_give_up: bool,
+    pub ignored: bool,
+}
+
+/// `Falcon_Link_State`: the Falcon link lifecycle (probe, reconnect backoff, give-up and
+/// re-probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) struct FalconLink {
+    pub phase: LinkPhase,
+    pub base_ms: u64,
+    pub cap_ms: u64,
+    pub max_failures: u32,
+    /// 0: never probe again after giving up.
+    pub reprobe_ms: u64,
+    pub min_up_ms: u64,
+    /// False after `ProbeUnsupported` (stock gateway): never re-probed.
+    pub supported: bool,
+    pub failures: u32,
+    /// The un-jittered reconnect backoff (0 after a stable link).
+    pub backoff_ms: u64,
+    pub wait_min_ms: u64,
+    pub wait_max_ms: u64,
+    /// When the current phase was entered (gate clock).
+    pub since_ms: u64,
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+impl FalconLink {
+    /// `Make_Falcon_Link`.
+    pub fn new(
+        base_ms: u64,
+        cap_ms: u64,
+        max_failures: u32,
+        reprobe_ms: u64,
+        min_up_ms: u64,
+        now_ms: u64,
+    ) -> Self {
+        let base_ms = base_ms.max(1);
+        FalconLink {
+            phase: LinkPhase::Probing,
+            base_ms,
+            cap_ms: cap_ms.max(base_ms),
+            max_failures: max_failures.clamp(1, 100),
+            reprobe_ms,
+            min_up_ms,
+            supported: true,
+            failures: 0,
+            backoff_ms: 0,
+            wait_min_ms: 0,
+            wait_max_ms: 0,
+            since_ms: now_ms,
+        }
+    }
+
+    /// `Next_Link_Backoff`: `base_ms` first, then x2 up to `cap_ms`.
+    fn next_backoff(&self) -> u64 {
+        if self.backoff_ms == 0 {
+            self.base_ms
+        } else if self.backoff_ms > self.cap_ms / 2 {
+            self.cap_ms
+        } else {
+            2 * self.backoff_ms
+        }
+    }
+
+    /// `Uses_Falcon`.
+    pub fn uses_falcon(&self) -> bool {
+        self.phase == LinkPhase::Up
+    }
+
+    fn enter(&mut self, phase: LinkPhase, wait_ms: (u64, u64), now_ms: u64) {
+        self.phase = phase;
+        self.wait_min_ms = wait_ms.0;
+        self.wait_max_ms = wait_ms.1;
+        self.since_ms = now_ms;
+    }
+
+    /// `Link_Step`.
+    pub fn step(&mut self, event: LinkEvent, now_ms: u64) -> LinkOutput {
+        let elapsed = elapsed_ms(now_ms, self.since_ms);
+        let mut action = LinkAction::None;
+        let mut lose = false;
+        let mut give_up = false;
+        let mut changed = true;
+        match (self.phase, event) {
+            (LinkPhase::Probing, LinkEvent::ProbeOk) => {
+                self.enter(LinkPhase::Up, (0, 0), now_ms);
+                action = LinkAction::UseFalcon;
+            }
+            (LinkPhase::Probing, LinkEvent::ProbeRejected | LinkEvent::ProbeUnsupported) => {
+                let again = event == LinkEvent::ProbeRejected;
+                let w = if again { self.reprobe_ms } else { 0 };
+                self.supported = again;
+                self.failures = 0;
+                self.backoff_ms = 0;
+                self.enter(LinkPhase::RestOnly, (w, w), now_ms);
+                action = LinkAction::UseRest;
+            }
+            (LinkPhase::Up, LinkEvent::LinkLost) => {
+                let next = self.next_backoff();
+                self.backoff_ms = next;
+                self.enter(LinkPhase::Lost, (jitter_min(next), next), now_ms);
+                lose = true;
+            }
+            (LinkPhase::Up, LinkEvent::Tick) if elapsed >= self.min_up_ms => {
+                self.failures = 0;
+                self.backoff_ms = 0;
+            }
+            (LinkPhase::Lost, LinkEvent::Tick) if elapsed >= self.wait_min_ms => {
+                self.enter(LinkPhase::Reconnecting, (0, 0), now_ms);
+                action = LinkAction::Dial;
+            }
+            (LinkPhase::Reconnecting, LinkEvent::ReconnectOk) => {
+                self.phase = LinkPhase::Up;
+                self.since_ms = now_ms;
+                action = LinkAction::UseFalcon;
+            }
+            (LinkPhase::Reconnecting, LinkEvent::ReconnectFailed) => {
+                if self.failures + 1 >= self.max_failures {
+                    let w = if self.supported { self.reprobe_ms } else { 0 };
+                    self.failures = 0;
+                    self.backoff_ms = 0;
+                    self.enter(LinkPhase::RestOnly, (w, w), now_ms);
+                    action = LinkAction::UseRest;
+                    give_up = true;
+                } else {
+                    let next = self.next_backoff();
+                    self.failures += 1;
+                    self.backoff_ms = next;
+                    self.enter(LinkPhase::Lost, (jitter_min(next), next), now_ms);
+                }
+            }
+            (LinkPhase::RestOnly, LinkEvent::Tick)
+                if self.supported && self.reprobe_ms > 0 && elapsed >= self.reprobe_ms =>
+            {
+                self.enter(LinkPhase::Probing, (0, 0), now_ms);
+                action = LinkAction::Dial;
+            }
+            _ => changed = false,
+        }
+        LinkOutput {
+            action,
+            fail_in_flight: lose,
+            wait_min_ms: self.wait_min_ms,
+            wait_max_ms: self.wait_max_ms,
+            log_give_up: give_up,
+            ignored: !changed,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transport pool (`transport_pool.json`)
+// ---------------------------------------------------------------------------------------
+
+/// `Reconnect_Count'Last`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+const RECONNECT_COUNT_LAST: u32 = 1_000_000_000;
+
+/// `Wire_Capacity`: how many calls the pool's connections carry at once.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn wire_capacity(connections: u32, streams: u32) -> u32 {
+    connections * streams
+}
+
+/// `Pool_Size_For`: the fewest connections whose wire capacity covers `cap`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn pool_size_for(cap: u32, streams: u32) -> u32 {
+    cap.div_ceil(streams.max(1)).max(1)
+}
+
+/// `Call_Timing`: `Split_Timing`'s result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) struct CallTiming {
+    /// Admission to bytes on the wire.
+    pub queued_ms: u64,
+    /// Bytes on the wire to response.
+    pub server_ms: u64,
+}
+
+/// `Split_Timing`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn split_timing(
+    admitted_at_ms: u64,
+    sent_at_ms: u64,
+    responded_at_ms: u64,
+) -> CallTiming {
+    CallTiming {
+        queued_ms: sent_at_ms.saturating_sub(admitted_at_ms),
+        server_ms: responded_at_ms.saturating_sub(sent_at_ms),
+    }
+}
+
+/// `Transport_Pool_State`: admitted in-flight calls never exceed the wire capacity, so the
+/// HTTP library holds no hidden queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) struct TransportPool {
+    pub connections: u32,
+    pub streams: u32,
+    pub cap: u32,
+    pub overflow: InitiationOverflow,
+    pub max_wait_ms: u64,
+    pub in_flight: u32,
+    pub open: u32,
+    pub lost: u32,
+    pub orphaned: u32,
+    pub reconnects: u32,
+}
+
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+impl TransportPool {
+    fn with(
+        connections: u32,
+        streams: u32,
+        cap: u32,
+        overflow: InitiationOverflow,
+        max_wait_ms: u64,
+    ) -> Self {
+        TransportPool {
+            connections,
+            streams,
+            cap,
+            overflow,
+            max_wait_ms,
+            in_flight: 0,
+            open: 0,
+            lost: 0,
+            orphaned: 0,
+            reconnects: 0,
+        }
+    }
+
+    /// `Make_Transport_Pool`: size the pool from the cap.
+    pub fn from_cap(
+        cap: u32,
+        streams: u32,
+        overflow: InitiationOverflow,
+        max_wait_ms: u64,
+    ) -> Self {
+        let cap = cap.clamp(1, SLOTS_LAST);
+        let streams = streams.max(1);
+        Self::with(
+            pool_size_for(cap, streams),
+            streams,
+            cap,
+            overflow,
+            max_wait_ms,
+        )
+    }
+
+    /// `Make_Bounded_Transport_Pool`: a fixed pool; the cap is clamped to its wire capacity.
+    pub fn bounded(
+        connections: u32,
+        streams: u32,
+        cap: u32,
+        overflow: InitiationOverflow,
+        max_wait_ms: u64,
+    ) -> Self {
+        let connections = connections.max(1);
+        let streams = streams.max(1);
+        let cap = cap
+            .clamp(1, SLOTS_LAST)
+            .min(wire_capacity(connections, streams));
+        Self::with(connections, streams, cap, overflow, max_wait_ms)
+    }
+
+    /// `Live_In_Flight`.
+    pub fn live_in_flight(&self) -> u32 {
+        self.in_flight - self.orphaned
+    }
+
+    /// `Idle_Streams`.
+    pub fn idle_streams(&self) -> u32 {
+        (self.open * self.streams).saturating_sub(self.live_in_flight())
+    }
+
+    /// `Closed_Orphans`.
+    fn closed_orphans(&self, calls: u32) -> u32 {
+        let live = self.live_in_flight();
+        let rest = (self.open - 1) * self.streams;
+        calls
+            .min(self.streams.min(live))
+            .max(live.saturating_sub(rest))
+    }
+
+    /// `Pool_Acquire`: the admission, and whether the adapter opens one more connection
+    /// for this call.
+    pub fn acquire(&mut self, waited_ms: u64) -> (InitiationAdmission, bool) {
+        let block = self.overflow == InitiationOverflow::Block;
+        if block && waited_ms > 0 && waited_ms >= self.max_wait_ms {
+            (InitiationAdmission::Rejected, false)
+        } else if self.in_flight < self.cap {
+            let new_connection = self.idle_streams() == 0;
+            if new_connection {
+                self.open += 1;
+                if self.lost > 0 {
+                    self.lost -= 1;
+                    self.reconnects = (self.reconnects + 1).min(RECONNECT_COUNT_LAST);
+                }
+            }
+            self.in_flight += 1;
+            (InitiationAdmission::Admitted, new_connection)
+        } else if block && waited_ms < self.max_wait_ms {
+            (InitiationAdmission::Wait, false)
+        } else {
+            (InitiationAdmission::Rejected, false)
+        }
+    }
+
+    /// `Pool_Release`. `on_closed_connection`: the call's connection closed while it was in
+    /// flight, so its release frees no stream.
+    pub fn release(&mut self, on_closed_connection: bool) {
+        if on_closed_connection && self.orphaned > 0 {
+            self.orphaned -= 1;
+            self.in_flight -= 1;
+        } else if self.in_flight > 0 {
+            self.in_flight -= 1;
+            self.orphaned = self.orphaned.min(self.in_flight);
+        }
+    }
+
+    /// `Pool_Connection_Closed`: an open connection closed with `calls` in flight on it.
+    pub fn connection_closed(&mut self, calls: u32) {
+        if self.open > 0 {
+            self.orphaned += self.closed_orphans(calls);
+            self.open -= 1;
+            self.lost += 1;
+        }
+    }
+}
