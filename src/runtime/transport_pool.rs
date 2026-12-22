@@ -12,6 +12,12 @@
 //!   connection was busy). Otherwise the call reuses a kept-alive connection. Without the
 //!   gate, reqwest (hyper) starts a speculative connect whenever its idle pool is
 //!   momentarily empty, which is how a burst of 32 calls ended up on 36 sockets.
+//!   A connect the kernel did not grant waits, with no timeout, for a connection returning
+//!   to the idle pool; it opens a replacement only when nothing on the wire can return one.
+//!   A granted connect holds its slot until it finishes, also when the HTTP library moves
+//!   it to the background. Idle sockets are then left to the library's idle pool
+//!   (`pool_max_idle_per_host` = the cap): a kept-alive socket closing is not observable
+//!   through reqwest, so the number of idle sockets is bounded by that setting, not counted.
 //! - **Timing.** Each call's `queuedMs` (admission to bytes on the wire) and `serverMs`
 //!   (bytes on the wire to response) come from [`contract::split_timing`]; they are logged
 //!   at `debug` and the last ones are kept in [`TransportPoolStats`].
@@ -45,16 +51,12 @@ use super::config::{PoolOverflow, TransportPoolConfig};
 use super::contract::{self, InitiationAdmission, InitiationOverflow};
 use super::errors::{CamundaError, Result};
 
-/// How long a connect the pool did not grant waits, while its call still waits for it, before
-/// it goes ahead.
-///
-/// The kernel said "reuse", but the HTTP library had no idle connection for the call. Either
-/// a finished call's connection is on its way back to the idle pool (it arrives within a
-/// scheduler tick, the library takes it, and this connect is dropped), or the kept-alive
-/// connection was closed while idle -- a close the connector cannot observe. After this
-/// bound the connect goes ahead and the kernel is told the connection was lost
-/// (`Pool_Connection_Closed`), so the next call is granted its replacement up front.
-const UNGRANTED_CONNECT_WAIT: Duration = Duration::from_millis(50);
+/// How many scheduler turns an ungranted connect yields, once nothing on the wire can return
+/// a connection, before it goes ahead as a replacement. A call that just finished hands its
+/// connection back to the HTTP library's idle pool within a few turns; when it lands, the
+/// library takes it and drops this connect. Counted in turns, not time: no timer decides
+/// whether a connection closed.
+const RETURN_TURNS: u32 = 16;
 
 /// Streams per connection: the SDK speaks HTTP/1.1 (reqwest is built without `http2`).
 const STREAMS_PER_CONNECTION: u32 = 1;
@@ -222,6 +224,10 @@ pub(crate) struct Grants {
     granted: Notify,
     connects_granted: AtomicU64,
     connects_ungranted: AtomicU64,
+    /// Admitted calls whose connect waits without a grant.
+    ungranted_waiting: std::sync::atomic::AtomicU32,
+    /// Woken when a call releases its admission (its connection returns to the idle pool).
+    returned: Notify,
 }
 
 impl Grants {
@@ -439,6 +445,7 @@ impl TransportPool {
         self.kernel.lock().unwrap().release(false);
         lease.finished.notify_waiters();
         self.released.notify_one();
+        self.grants.returned.notify_waiters();
         let responded_at = self.clock.now();
         let sent_at = lease.sent_at.lock().unwrap().unwrap_or(lease.admitted_at);
         let timing = contract::split_timing(
@@ -584,36 +591,62 @@ fn in_call(lease: &Arc<Lease>) -> bool {
 
 /// Wait until the pool grants this connect. Fails with [`NotNeeded`] once the call no
 /// longer waits for it, so an ungranted connect never opens a socket in the background.
+///
+/// An ungranted connect waits, with no timeout, for a connection returning to the idle pool
+/// (the HTTP library then drops this connect) or for a grant. It goes ahead as the
+/// replacement for a kept-alive connection closed while idle only when nothing can return
+/// one: every admitted call is itself waiting for an ungranted connect, and a few scheduler
+/// turns passed for a just-released connection to land.
 async fn wait_for_grant(
     pool: &TransportPool,
     lease: &Arc<Lease>,
 ) -> std::result::Result<bool, BoxError> {
     let grants = &pool.grants;
-    let waiting = async {
-        loop {
-            let granted = grants.granted.notified();
-            tokio::pin!(granted);
-            granted.as_mut().enable();
-            if !in_call(lease) || lease.is_done() {
-                return Err::<bool, BoxError>(Box::new(NotNeeded));
-            }
-            if grants.try_take() {
-                return Ok(true);
-            }
-            // A move to the background re-polls this future from the new task, where the
-            // check above ends it. A grant wakes it too.
-            granted.await;
+    /// Counts this connect among the ungranted waiters while it waits.
+    struct Waiting<'a>(&'a Grants);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.ungranted_waiting.fetch_sub(1, Ordering::AcqRel);
         }
-    };
-    match tokio::time::timeout(UNGRANTED_CONNECT_WAIT, waiting).await {
-        Ok(result) => result,
-        Err(_) if in_call(lease) && !lease.is_done() => {
-            grants.connects_ungranted.fetch_add(1, Ordering::Relaxed);
-            pool.idle_connection_lost();
-            tracing::debug!("kept-alive connection closed while idle: opening its replacement");
-            Ok(false)
+    }
+    grants.ungranted_waiting.fetch_add(1, Ordering::AcqRel);
+    let _waiting = Waiting(grants);
+    let mut idle_turns = 0u32;
+    loop {
+        let granted = grants.granted.notified();
+        let returned = grants.returned.notified();
+        tokio::pin!(granted);
+        tokio::pin!(returned);
+        granted.as_mut().enable();
+        returned.as_mut().enable();
+        if !in_call(lease) || lease.is_done() {
+            return Err(Box::new(NotNeeded));
         }
-        Err(_) => Err(Box::new(NotNeeded)),
+        if grants.try_take() {
+            return Ok(true);
+        }
+        let in_flight = pool.kernel.lock().unwrap().in_flight;
+        let waiting = grants.ungranted_waiting.load(Ordering::Acquire);
+        if in_flight > waiting {
+            // A call on the wire (or on a granted connect) returns a connection when it
+            // finishes. A move to the background re-polls this future from the new task,
+            // where the check above ends it.
+            idle_turns = 0;
+            tokio::select! {
+                _ = granted => {}
+                _ = returned => {}
+            }
+            continue;
+        }
+        if idle_turns < RETURN_TURNS {
+            idle_turns += 1;
+            tokio::task::yield_now().await;
+            continue;
+        }
+        grants.connects_ungranted.fetch_add(1, Ordering::Relaxed);
+        pool.idle_connection_lost();
+        tracing::debug!("kept-alive connection closed while idle: opening its replacement");
+        return Ok(false);
     }
 }
 
@@ -734,6 +767,37 @@ mod tests {
         let next = p.acquire().await.unwrap();
         assert_eq!(p.stats().reconnects, 1);
         p.release(&next);
+    }
+
+    #[tokio::test]
+    async fn an_ungranted_connect_waits_while_a_call_on_the_wire_can_return_its_connection() {
+        let p = pool(2, PoolOverflow::Block, 1_000);
+        let on_wire = p.acquire().await.unwrap();
+        let waiter = p.acquire().await.unwrap();
+        // Consume the grants: the waiter's connect has none.
+        while p.grants.try_take() {}
+        let connect = tokio::spawn({
+            let (p, waiter) = (p.clone(), waiter.clone());
+            async move {
+                CURRENT
+                    .scope(waiter.clone(), wait_for_grant(&p, &waiter))
+                    .await
+            }
+        });
+        for _ in 0..(RETURN_TURNS * 4) {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !connect.is_finished(),
+            "no timer lets an ungranted connect through"
+        );
+        assert_eq!(p.stats().connects_ungranted, 0);
+        // The call on the wire finishes; its connection never lands (closed), so the
+        // waiting connect becomes the replacement.
+        p.release(&on_wire);
+        assert!(!connect.await.unwrap().unwrap());
+        assert_eq!(p.stats().connects_ungranted, 1);
+        p.release(&waiter);
     }
 }
 

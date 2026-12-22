@@ -310,7 +310,11 @@ once (`fail-fast`), with `CamundaError::Backpressure` either way.
 
 The connection pool is sized from the same cap, never from a library default. Connections
 are kept alive and reused: a new one is opened only when every open connection is busy, and
-one that replaces a lost connection counts as a reconnect. Each call's `queued_ms`
+one that replaces a lost connection counts as a reconnect. A call that finds no idle
+connection without being granted a new one waits for a connection returning to the pool
+(no timer); a granted connect keeps its slot until it finishes. Idle sockets are bounded by
+the HTTP library's idle pool (`pool_max_idle_per_host` = the cap): reqwest does not report
+when a kept-alive socket closes, so the SDK does not count idle sockets exactly. Each call's `queued_ms`
 (admission to the wire) and `server_ms` (wire to response) are logged at `debug`.
 `CamundaClient::transport_pool_stats()` returns the cap, calls and connections in use,
 reconnects and the last call's timing.
