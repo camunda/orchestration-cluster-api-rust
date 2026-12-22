@@ -264,12 +264,22 @@ pub struct CamundaClient {
     /// unobserved, so its connect failures are never known to be pre-dispatch.
     observes_redirects: bool,
     /// The optional in-flight cap on initiating calls
-    /// ([`CamundaConfig::initiation_limit`]), shared by every clone of the client.
-    initiation: Arc<std::sync::Mutex<super::contract::InitiationLimiter>>,
+    /// ([`InitiationLimitConfig`](super::config::InitiationLimitConfig)), shared by every
+    /// clone of the client.
+    initiation: Arc<InitiationGate>,
+    /// The resolved initiation-limit settings (`CAMUNDA_SDK_INITIATION_*`).
+    initiation_limit: super::config::InitiationLimitConfig,
 }
 
-/// How often a `BLOCK` initiating call re-checks the limiter for a free slot.
+/// The longest single wait slice of a `BLOCK` initiating call; a release wakes it earlier.
 const INITIATION_WAIT_STEP_MS: u64 = 5;
+
+/// The shared initiation limiter plus a notifier woken whenever a slot is released, so a
+/// `BLOCK` waiter is admitted as soon as capacity frees rather than on a polling tick.
+struct InitiationGate {
+    limiter: std::sync::Mutex<super::contract::InitiationLimiter>,
+    released: tokio::sync::Notify,
+}
 
 /// Build the kernel limiter for the resolved [`InitiationLimitConfig`]: a cap of 0 disables it.
 fn initiation_limiter(
@@ -289,15 +299,17 @@ fn initiation_limiter(
 
 /// An admitted initiating call's slot; releases it on drop. The flag is false when the
 /// limiter is disabled (nothing was counted).
-struct InitiationSlot(
-    bool,
-    Arc<std::sync::Mutex<super::contract::InitiationLimiter>>,
-);
+struct InitiationSlot(bool, Arc<InitiationGate>);
 
 impl Drop for InitiationSlot {
     fn drop(&mut self) {
         if self.0 {
-            self.1.lock().unwrap_or_else(|p| p.into_inner()).release();
+            self.1
+                .limiter
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release();
+            self.1.released.notify_waiters();
         }
     }
 }
@@ -371,9 +383,12 @@ impl CamundaClient {
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
         let auth_backoff = Arc::new(AuthBackoffGate::new(clock.now()));
-        let initiation = Arc::new(std::sync::Mutex::new(initiation_limiter(
-            &config.initiation_limit,
-        )));
+        let initiation_limit =
+            super::config::InitiationLimitConfig::from_env_with_overrides(&overrides);
+        let initiation = Arc::new(InitiationGate {
+            limiter: std::sync::Mutex::new(initiation_limiter(&initiation_limit)),
+            released: tokio::sync::Notify::new(),
+        });
         let bp = Arc::new(BackpressureManager::new(
             config.backpressure_profile,
             clock.clone(),
@@ -396,6 +411,7 @@ impl CamundaClient {
             auth_backoff,
             observes_redirects,
             initiation,
+            initiation_limit,
         })
     }
 
@@ -531,44 +547,70 @@ impl CamundaClient {
     }
 
     /// Admit one initiating call under the client's initiation limiter
-    /// ([`CamundaConfig::initiation_limit`]). Disabled (the default), every call is
+    /// ([`CamundaClient::initiation_limit`]). Disabled (the default), every call is
     /// admitted. At the cap, `FAIL_FAST` fails at once and `BLOCK` waits up to
     /// `max_wait_ms` for a slot; both fail with [`CamundaError::Backpressure`]. The slot
     /// is released when the returned guard drops.
     async fn admit_initiation(&self) -> Result<InitiationSlot> {
         use super::contract::InitiationAdmission as A;
-        let start = self.clock.now();
+        let limit = self.initiation_limit;
+        let mut start = None;
         loop {
-            let waited_ms = self
-                .clock
-                .now()
-                .saturating_duration_since(start)
-                .as_millis() as u64;
+            // Register for the release notification before checking capacity, so a slot
+            // freed between the check and the wait still wakes this call.
+            let released = self.initiation.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            // The first attempt has waited 0 ms by definition: measuring it against the
+            // clock could reject a zero-budget BLOCK call before capacity is even checked.
+            let waited_ms = match start {
+                None => {
+                    start = Some(self.clock.now());
+                    0
+                }
+                Some(s) => self.clock.now().saturating_duration_since(s).as_millis() as u64,
+            };
             let admission = self
                 .initiation
+                .limiter
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .acquire(waited_ms);
             match admission {
                 A::Admitted => {
                     return Ok(InitiationSlot(
-                        self.config.initiation_limit.max_in_flight > 0,
+                        limit.max_in_flight > 0,
                         self.initiation.clone(),
                     ))
                 }
                 A::Rejected => {
                     return Err(CamundaError::Backpressure(format!(
                         "initiation limit reached: {} initiating calls in flight (CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT)",
-                        self.config.initiation_limit.max_in_flight
+                        limit.max_in_flight
                     )))
                 }
                 A::Wait => {
-                    let max_wait = self.config.initiation_limit.max_wait_ms;
-                    let step = max_wait.saturating_sub(waited_ms).clamp(1, INITIATION_WAIT_STEP_MS);
-                    self.clock.sleep(std::time::Duration::from_millis(step)).await;
+                    // Wake on a release or at the deadline, whichever is first; the next
+                    // pass re-checks capacity, and the kernel rejects once the deadline has passed.
+                    // The wait is sliced so an injected clock that jumps on `sleep` still
+                    // lets concurrent releases run before the deadline.
+                    let step = limit
+                        .max_wait_ms
+                        .saturating_sub(waited_ms)
+                        .clamp(1, INITIATION_WAIT_STEP_MS);
+                    tokio::select! {
+                        biased;
+                        _ = released => {}
+                        _ = self.clock.sleep(std::time::Duration::from_millis(step)) => {}
+                    }
                 }
             }
         }
+    }
+
+    /// The resolved client-side initiation limit (`CAMUNDA_SDK_INITIATION_*`).
+    pub fn initiation_limit(&self) -> super::config::InitiationLimitConfig {
+        self.initiation_limit
     }
 
     /// Run a **non-idempotent** initiating operation under the adaptive backpressure gate
@@ -2871,6 +2913,38 @@ mod tests {
             drop(a);
         });
         second.expect("admitted once the slot frees");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initiation_limiter_block_with_short_budget_admits_on_release() {
+        // A wait budget shorter than any polling step must still see a release before it.
+        let client = limited_client("1", "BLOCK", "3");
+        let a = client.admit_initiation().await.expect("first");
+        let (second, ()) = tokio::join!(client.admit_initiation(), async move {
+            tokio::task::yield_now().await;
+            drop(a);
+        });
+        second.expect("admitted on the release notification");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initiation_limiter_block_zero_budget_admits_first_attempt() {
+        let client = limited_client("1", "BLOCK", "0");
+        let _a = client
+            .admit_initiation()
+            .await
+            .expect("first try waits 0 ms");
+        let err = client.admit_initiation().await.err().expect("at the cap");
+        assert!(matches!(err, CamundaError::Backpressure(_)), "{err:?}");
+    }
+
+    #[test]
+    fn initiation_limit_is_resolved_beside_the_config() {
+        let client = limited_client("4", "BLOCK", "25");
+        let limit = client.initiation_limit();
+        assert_eq!(limit.max_in_flight, 4);
+        assert_eq!(limit.overflow, crate::InitiationOverflow::Block);
+        assert_eq!(limit.max_wait_ms, 25);
     }
 
     #[tokio::test(flavor = "current_thread")]

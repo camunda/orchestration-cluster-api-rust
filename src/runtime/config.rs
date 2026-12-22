@@ -167,9 +167,6 @@ pub struct CamundaConfig {
     /// [`retry`](Self::retry) backoff and budget; a spent budget still fails with
     /// `ServerBackpressure`.
     pub retry_initiation_backpressure: bool,
-    /// Optional client-side cap on in-flight **initiating calls**
-    /// (`CAMUNDA_SDK_INITIATION_*`). Disabled by default (`max_in_flight` 0).
-    pub initiation_limit: InitiationLimitConfig,
     /// TLS / mutual-TLS configuration.
     pub tls: TlsConfig,
     /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`.
@@ -208,7 +205,6 @@ impl std::fmt::Debug for CamundaConfig {
                 "retry_initiation_backpressure",
                 &self.retry_initiation_backpressure,
             )
-            .field("initiation_limit", &self.initiation_limit)
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
@@ -442,6 +438,45 @@ pub struct InitiationLimitConfig {
     pub max_wait_ms: u64,
 }
 
+impl InitiationLimitConfig {
+    /// Resolve from environment variables (`CAMUNDA_SDK_INITIATION_*`).
+    pub fn from_env() -> Self {
+        Self::resolve(&env_lookup, &HashMap::new())
+    }
+
+    /// Resolve from environment variables, with `overrides` taking precedence.
+    pub fn from_env_with_overrides(overrides: &HashMap<String, String>) -> Self {
+        Self::resolve(&env_lookup, overrides)
+    }
+
+    /// Kept off [`CamundaConfig`] so that adding it does not break struct literals of that
+    /// exhaustive public type; the client resolves it beside the config.
+    pub(crate) fn resolve(
+        env: &dyn Fn(&str) -> Option<String>,
+        overrides: &HashMap<String, String>,
+    ) -> Self {
+        let get = |key: &str| -> Option<String> {
+            overrides
+                .get(key)
+                .cloned()
+                .or_else(|| env(key))
+                .filter(|v| !v.is_empty())
+        };
+        InitiationLimitConfig {
+            max_in_flight: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT")
+                .min(u32::MAX as u64) as u32,
+            overflow: match get("CAMUNDA_SDK_INITIATION_OVERFLOW")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("block") => InitiationOverflow::Block,
+                _ => InitiationOverflow::FailFast,
+            },
+            max_wait_ms: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_WAIT_MS"),
+        }
+    }
+}
+
 /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`. Used to seed
 /// [`JobWorkerConfig`](super::job_worker::JobWorkerConfig) defaults.
 #[derive(Debug, Clone)]
@@ -577,18 +612,6 @@ impl CamundaConfig {
                 "CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE",
                 false,
             ),
-            initiation_limit: InitiationLimitConfig {
-                max_in_flight: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT")
-                    .min(u32::MAX as u64) as u32,
-                overflow: match get("CAMUNDA_SDK_INITIATION_OVERFLOW")
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("block") => InitiationOverflow::Block,
-                    _ => InitiationOverflow::FailFast,
-                },
-                max_wait_ms: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_WAIT_MS"),
-            },
             tls: TlsConfig {
                 cert: get("CAMUNDA_MTLS_CERT"),
                 key: get("CAMUNDA_MTLS_KEY"),

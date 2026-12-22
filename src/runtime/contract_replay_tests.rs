@@ -996,6 +996,8 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         Ok(c) => c,
         Err(e) => return Some(Err(e.to_string())),
     };
+    let initiation_limit =
+        crate::InitiationLimitConfig::resolve(&lookup, &std::collections::HashMap::new());
     let worker = crate::JobWorkerConfig::from_defaults("defaults", &config.worker_defaults);
     let auth = AuthBackoff::default();
     let v = match key {
@@ -1006,12 +1008,12 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         "worker.commandAckTimeoutMs" => json!(worker.command_ack_timeout_ms),
         "call.maxAttempts" => json!(config.retry.max_attempts),
         "call.retryMaxMs" => json!(config.retry.max_delay_ms),
-        "initiation.maxInFlight" => json!(config.initiation_limit.max_in_flight),
-        "initiation.overflow" => json!(match config.initiation_limit.overflow {
+        "initiation.maxInFlight" => json!(initiation_limit.max_in_flight),
+        "initiation.overflow" => json!(match initiation_limit.overflow {
             crate::InitiationOverflow::FailFast => "Fail_Fast",
             crate::InitiationOverflow::Block => "Block",
         }),
-        "initiation.maxWaitMs" => json!(config.initiation_limit.max_wait_ms),
+        "initiation.maxWaitMs" => json!(initiation_limit.max_wait_ms),
         "auth.backoffBaseMs" => json!(auth.base_ms),
         "auth.backoffCapMs" => json!(auth.cap_ms),
         "jobCommandRetry.unfencedFailAndError" => {
