@@ -572,39 +572,43 @@ impl CamundaClient {
         } else {
             self.bp.acquire_guard().await?
         };
-        if auth_probe {
-            let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
-            if !probe.probe_allowed {
-                drop(permit);
-                return Ok(Activation::AuthHeld {
-                    wait_ms: probe.wait_ms,
-                });
-            }
-        }
-        let result = self.on_wire(op).await;
-        match &result {
-            Ok(_) => {
+        // The auth probe and the rejection bookkeeping run inside the transport lease: an
+        // activation queued for transport admission checks the auth window current at
+        // dispatch, and a 401/403 closes the window before the transport slot is freed.
+        let outcome = self
+            .on_wire(async {
+                if auth_probe {
+                    let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
+                    if !probe.probe_allowed {
+                        return Ok(Activation::AuthHeld {
+                            wait_ms: probe.wait_ms,
+                        });
+                    }
+                }
+                match op.await {
+                    Ok(v) => Ok(Activation::Ran(v)),
+                    Err(error)
+                        if auth_probe
+                            && super::job_worker::classify_poll_error(&error)
+                                == super::contract::ActivateErrorClass::Auth =>
+                    {
+                        let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
+                        Ok(Activation::Rejected { error, auth })
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
+        match &outcome {
+            Ok(Activation::Ran(_)) => {
                 self.record_request_ok();
                 self.bp.record_healthy_hint();
             }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
+            _ => {}
         }
-        match result {
-            Ok(v) => Ok(Activation::Ran(v)),
-            Err(error)
-                if auth_probe
-                    && super::job_worker::classify_poll_error(&error)
-                        == super::contract::ActivateErrorClass::Auth =>
-            {
-                // Record the rejection while still holding the permit, so no activation
-                // queued behind it can be admitted on the stale (open) window.
-                let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
-                drop(permit);
-                Ok(Activation::Rejected { error, auth })
-            }
-            Err(e) => Err(e),
-        }
+        drop(permit);
+        outcome
     }
 
     /// Run a job command (complete / fail / throw error) under the job-command retry rule
@@ -731,19 +735,30 @@ impl CamundaClient {
         if !self.config.falcon {
             return None;
         }
+        // Discovery is a REST call (`GET /topology`): it goes through the transport pool
+        // on the pooled client like any other. A rejection at the cap is not cached, so a
+        // later call probes again.
         self.falcon
             .caps
-            .get_or_init(|| async {
-                super::falcon::detect(
-                    &self.config.rest_address,
-                    self.config.rest_address_exact,
-                    &self.http,
-                    self.auth.static_bearer_token(),
-                    self.falcon_tls.clone(),
-                )
-                .await
+            .get_or_try_init(|| {
+                self.pool.admit(async {
+                    let client = if transport_pool::mark_sent(self.clock.as_ref()) {
+                        &self.wire_http
+                    } else {
+                        &self.http
+                    };
+                    super::falcon::detect(
+                        &self.config.rest_address,
+                        self.config.rest_address_exact,
+                        client,
+                        self.auth.static_bearer_token(),
+                        self.falcon_tls.clone(),
+                    )
+                    .await
+                })
             })
             .await
+            .ok()?
             .as_ref()
     }
 

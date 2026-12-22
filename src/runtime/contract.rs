@@ -1654,6 +1654,25 @@ impl TransportPool {
             self.lost += 1;
         }
     }
+
+    /// Adapter reconciliation: a connect granted by [`acquire`](Self::acquire) never
+    /// opened (it failed, or its call reused another connection). Clamps at 0.
+    pub fn connect_abandoned(&mut self) {
+        self.open = self.open.saturating_sub(1);
+    }
+
+    /// Adapter reconciliation: a lost connection's replacement opened outside a grant
+    /// (a kept-alive connection closed while idle and its call reconnected). No-op when
+    /// every connection slot is already open.
+    pub fn replacement_opened(&mut self) {
+        if self.open < self.connections {
+            self.open += 1;
+            if self.lost > 0 {
+                self.lost -= 1;
+                self.reconnects = (self.reconnects + 1).min(RECONNECTS_LAST);
+            }
+        }
+    }
 }
 
 /// `Call_Timing`: same definition in every SDK.

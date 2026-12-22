@@ -66,6 +66,15 @@ impl Lease {
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
+
+    /// Record when the request is handed to the wire. `overwrite`: a later, more precise
+    /// boundary (its connection just opened) replaces an earlier estimate.
+    fn mark_sent(&self, clock: &dyn Clock, overwrite: bool) {
+        let mut sent = self.sent_at.lock().unwrap();
+        if overwrite || sent.is_none() {
+            *sent = Some(clock.now());
+        }
+    }
 }
 
 /// Mark the current call (if it runs inside [`TransportPool::admit`]) as handed to the
@@ -73,12 +82,7 @@ impl Lease {
 /// is in scope, i.e. whether the SDK's pooled client must carry it.
 pub(crate) fn mark_sent(clock: &dyn Clock) -> bool {
     CURRENT
-        .try_with(|lease| {
-            let mut sent = lease.sent_at.lock().unwrap();
-            if sent.is_none() {
-                *sent = Some(clock.now());
-            }
-        })
+        .try_with(|lease| lease.mark_sent(clock, false))
         .is_ok()
 }
 
@@ -193,6 +197,17 @@ impl TransportPool {
     /// `Pool_Connection_Closed` for a kept-alive connection found closed while idle.
     fn idle_connection_lost(&self) {
         self.kernel.lock().unwrap().connection_closed(0);
+    }
+
+    /// A granted connect failed: the
+    /// connection the kernel counted for it is not open.
+    fn connect_abandoned(&self) {
+        self.kernel.lock().unwrap().connect_abandoned();
+    }
+
+    /// The ungranted replacement for an idle connection found closed opened.
+    fn replacement_opened(&self) {
+        self.kernel.lock().unwrap().replacement_opened();
     }
 
     pub(crate) fn stats(&self) -> TransportPoolStats {
@@ -368,10 +383,36 @@ where
         let lease = CURRENT.try_with(|l| l.clone()).ok();
         let pool = self.pool.clone();
         Box::pin(async move {
-            if let Some(lease) = lease {
-                wait_for_grant(&pool, &lease).await?;
+            let Some(lease) = lease else {
+                return inner.call(req).await;
+            };
+            let granted = wait_for_grant(&pool, &lease).await?;
+            // Once granted (or let through as a replacement), the connect runs to its end
+            // even if the HTTP library moves it to the background: the kernel already
+            // counts that connection, so the socket it opens is the one it accounts for
+            // and lands in the idle pool for the next call. Dropping it mid-connect would
+            // waste a socket the server may already have accepted.
+            match inner.call(req).await {
+                Ok(conn) => {
+                    if !granted {
+                        // The replacement for the idle connection found closed is open now.
+                        pool.replacement_opened();
+                    }
+                    // The request goes on the wire only now that its connection is open:
+                    // connect time is client-side, not server time.
+                    if in_call(&lease) && !lease.is_done() {
+                        lease.mark_sent(pool.clock.as_ref(), true);
+                    }
+                    Ok(conn)
+                }
+                Err(e) => {
+                    if granted {
+                        // The connection the kernel counted for this grant never opened.
+                        pool.connect_abandoned();
+                    }
+                    Err(e)
+                }
             }
-            inner.call(req).await
         })
     }
 }
@@ -389,7 +430,7 @@ fn in_call(lease: &Arc<Lease>) -> bool {
 async fn wait_for_grant(
     pool: &TransportPool,
     lease: &Arc<Lease>,
-) -> std::result::Result<(), BoxError> {
+) -> std::result::Result<bool, BoxError> {
     let grants = &pool.grants;
     let waiting = async {
         loop {
@@ -397,10 +438,10 @@ async fn wait_for_grant(
             tokio::pin!(granted);
             granted.as_mut().enable();
             if !in_call(lease) || lease.is_done() {
-                return Err::<(), BoxError>(Box::new(NotNeeded));
+                return Err::<bool, BoxError>(Box::new(NotNeeded));
             }
             if grants.try_take() {
-                return Ok(());
+                return Ok(true);
             }
             // A move to the background re-polls this future from the new task, where the
             // check above ends it. A grant wakes it too.
@@ -413,7 +454,7 @@ async fn wait_for_grant(
             grants.connects_ungranted.fetch_add(1, Ordering::Relaxed);
             pool.idle_connection_lost();
             tracing::debug!("kept-alive connection closed while idle: opening its replacement");
-            Ok(())
+            Ok(false)
         }
         Err(_) => Err(Box::new(NotNeeded)),
     }
@@ -532,5 +573,39 @@ mod tests {
         let next = p.acquire().await.unwrap();
         assert_eq!(p.stats().reconnects, 1);
         p.release(&next);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use crate::runtime::contract::{self, InitiationOverflow};
+
+    #[test]
+    fn an_idle_close_and_its_replacement_keep_the_live_socket_counted() {
+        let mut k = contract::TransportPool::new(1, 1, InitiationOverflow::FailFast, 0);
+        let (_, new) = k.acquire(0);
+        assert!(new);
+        k.release(false);
+        // The kept-alive connection closes while idle; the next call reuses nothing.
+        let (_, new) = k.acquire(0);
+        assert!(!new, "the kernel still thinks the socket is open");
+        k.connection_closed(0);
+        k.replacement_opened();
+        assert_eq!((k.open, k.reconnects), (1, 1));
+        k.release(false);
+        let (_, new) = k.acquire(0);
+        assert!(!new, "the replacement is idle and must be reused");
+    }
+
+    #[test]
+    fn a_failed_granted_connect_is_not_counted_open() {
+        let mut k = contract::TransportPool::new(1, 1, InitiationOverflow::FailFast, 0);
+        let (_, new) = k.acquire(0);
+        assert!(new);
+        k.connect_abandoned();
+        assert_eq!(k.open, 0);
+        k.release(false);
+        let (_, new) = k.acquire(0);
+        assert!(new, "the next call needs a connection again");
     }
 }
