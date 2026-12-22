@@ -255,6 +255,11 @@ pub struct CamundaClient {
     /// The probe-answer pool: a second, small pool with its own connections, so an
     /// answer always progresses while pending probe creations fill `pool`.
     answer_pool: Arc<TransportPool>,
+    /// The awaiting-create pool, sized like `pool` with its own connections: a REST
+    /// `create_process_instance` with `await_completion` holds its admission until the
+    /// instance finishes, while the same client's workers need `pool` to activate and
+    /// complete the jobs it waits on.
+    await_pool: Arc<TransportPool>,
     user_agent: String,
     bp: Arc<BackpressureManager>,
     workers: Arc<std::sync::Mutex<Vec<JobWorkerHandle>>>,
@@ -309,6 +314,7 @@ impl CamundaClient {
         let observes_redirects = options.http_client.is_none();
         let clock = options.clock.unwrap_or_else(clock::live_clock);
         let pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
+        let await_pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
         let answer_pool = Arc::new(TransportPool::new(
             &super::config::TransportPoolConfig {
                 max_in_flight: transport_pool::ANSWER_POOL_MAX_IN_FLIGHT,
@@ -332,26 +338,32 @@ impl CamundaClient {
                 // its own connections.
                 pool.set_wire_client(client.clone());
                 answer_pool.set_wire_client(client.clone());
+                await_pool.set_wire_client(client.clone());
                 (client, falcon_tls)
             }
             None => {
                 let material = tls::TlsMaterial::resolve(&config.tls)?;
-                let builder = || -> Result<reqwest::ClientBuilder> {
+                let builder = |same_origin_only: bool| -> Result<reqwest::ClientBuilder> {
                     tls::apply_material(
                         bearer_default_headers(
-                            reqwest::Client::builder().redirect(observed_redirect_policy()),
+                            reqwest::Client::builder()
+                                .redirect(observed_redirect_policy(same_origin_only)),
                             &config,
                         )?,
                         &material,
                     )
                 };
-                let http = builder()?.build().map_err(CamundaError::Network)?;
+                let http = builder(false)?.build().map_err(CamundaError::Network)?;
                 // Sized from the in-flight cap (one HTTP/1.1 connection per call on the
                 // wire), never from a library default; idle connections are kept alive
                 // and reused, and a new one opens only when the pool grants it.
-                for p in [&pool, &answer_pool] {
+                for p in [&pool, &answer_pool, &await_pool] {
+                    // Same-origin redirects only: the pool counts this client's connections
+                    // to one origin, and the HTTP library keys its idle connections by
+                    // origin, so a socket to another origin would go uncounted (or wait for
+                    // a connection that can never serve it).
                     p.set_wire_client(
-                        builder()?
+                        builder(true)?
                             .pool_max_idle_per_host(p.max_connections() as usize)
                             .connector_layer(p.connect_gate())
                             .build()
@@ -378,6 +390,7 @@ impl CamundaClient {
             http,
             pool,
             answer_pool,
+            await_pool,
             user_agent: format!(
                 "camunda-orchestration-sdk-rust/{}",
                 env!("CARGO_PKG_VERSION")
@@ -867,6 +880,14 @@ impl CamundaClient {
             .retry_initiation_backpressure
             .unwrap_or(self.config.retry_initiation_backpressure);
         let instruction = self.inject_instance_tenant(instruction);
+        // An awaiting create holds its REST admission until the instance finishes, so it is
+        // admitted through its own pool: the jobs it waits on are activated and completed
+        // through `pool`, which it must not fill (also at a cap of 1).
+        let rest_pool = if awaits_completion(&instruction) {
+            &self.await_pool
+        } else {
+            &self.pool
+        };
 
         // Each attempt goes over the Falcon command stream when the gateway advertises it,
         // else REST; both feed the same unknown-outcome policy. Only REST attempts take a
@@ -891,7 +912,7 @@ impl CamundaClient {
                         }
                     }
                     let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
-                    self.pool
+                    rest_pool
                         .admit(async {
                             // Preparing (e.g. fetching an OAuth token) never sends the create.
                             let cfg = self.configuration().await.map_err(F::NotSent)?;
@@ -1879,16 +1900,35 @@ tokio::task_local! {
 }
 
 /// reqwest's default redirect policy (at most 10 hops), which also reports each followed
-/// redirect to the running [`observe_redirects`] scope.
-fn observed_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+/// redirect to the running [`observe_redirects`] scope. With `same_origin_only` (the
+/// transport pool's clients), a redirect to another scheme, host or port is not followed:
+/// the request fails instead, after its first hop was sent.
+fn observed_redirect_policy(same_origin_only: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         let _ = REDIRECTED.try_with(|r| r.set(true));
-        if attempt.previous().len() > 10 {
+        let cross_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() != attempt.url().origin());
+        if same_origin_only && cross_origin {
+            attempt.error("cross-origin redirect not followed by the transport pool's client")
+        } else if attempt.previous().len() > 10 {
             attempt.error("too many redirects")
         } else {
             attempt.follow()
         }
     })
+}
+
+/// Whether a create waits for the process instance to finish before it answers.
+fn awaits_completion(instruction: &models::ProcessInstanceCreationInstruction) -> bool {
+    use models::ProcessInstanceCreationInstruction as I;
+    match instruction {
+        I::ProcessInstanceCreationInstructionById(b) => b.await_completion,
+        I::ProcessInstanceCreationInstructionByKey(b) => b.await_completion,
+        I::ProcessInstanceCreationInstructionByVersionTag(b) => b.await_completion,
+    }
+    .unwrap_or(false)
 }
 
 /// Run `fut` (one request), returning its output and whether a redirect was followed.

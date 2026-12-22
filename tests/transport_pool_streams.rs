@@ -61,12 +61,16 @@ async fn serve(release_body: Arc<Notify>) -> (String, Arc<Server>) {
                     }
                     buf.drain(..end + length);
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let written = if path.ends_with("/answer") {
+                    let written = if path.ends_with("/answer") || path.ends_with("/completion") {
                         s.answered.notify_one();
                         sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await
-                    } else if path.ends_with("/probes") {
+                    } else if path.ends_with("/probes") || path.ends_with("/process-instances") {
                         s.answered.notified().await;
-                        let body = r#"{"outcome":"OK","worker":"w","data":{}}"#;
+                        let body = if path.ends_with("/probes") {
+                            r#"{"outcome":"OK","worker":"w","data":{}}"#
+                        } else {
+                            r#"{"processDefinitionId":"p","processDefinitionVersion":1,"processDefinitionKey":"1","processInstanceKey":"2","tenantId":"<default>","variables":{}}"#
+                        };
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\n\r\n{body}",
@@ -200,4 +204,78 @@ async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
         .unwrap()
         .expect("probe result");
     assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+}
+
+/// An awaiting create holds its admission until the instance finishes, which needs the
+/// same client's worker to complete a job: at cap 1 the worker's call still progresses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_call_progresses_while_an_awaiting_create_is_pending() {
+    use camunda_orchestration_sdk::models::{
+        ProcessDefinitionId, ProcessInstanceCreationInstruction as I,
+        ProcessInstanceCreationInstructionById,
+    };
+    let (base, _server) = serve(Arc::new(Notify::new())).await;
+    let client = client(&base, &[("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")]);
+    let create = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .create_process_instance(I::ProcessInstanceCreationInstructionById(Box::new(
+                    ProcessInstanceCreationInstructionById {
+                        process_definition_id: ProcessDefinitionId::assume_exists("p"),
+                        await_completion: Some(true),
+                        ..Default::default()
+                    },
+                )))
+                .await
+        })
+    };
+    // Let the create reach the server: it is in flight outside the main pool.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while _server.accepted.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the create reaches the server");
+    assert_eq!(client.transport_pool_stats().in_flight, 0);
+    tokio::time::timeout(Duration::from_secs(10), client.complete_job("1", None))
+        .await
+        .expect("the completion is not queued behind the awaiting create")
+        .expect("completed");
+    tokio::time::timeout(Duration::from_secs(10), create)
+        .await
+        .expect("the create finishes once the job completed")
+        .unwrap()
+        .expect("create result");
+}
+
+/// The pooled client counts connections to one origin: it does not follow a redirect to
+/// another one (which would open an uncounted socket), and the call fails instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_origin_redirect_is_not_followed() {
+    let (other, other_server) = serve(Arc::new(Notify::new())).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let other = other.clone();
+            tokio::spawn(async move {
+                let mut tmp = [0u8; 4096];
+                let _ = sock.read(&mut tmp).await;
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {other}/v2/documents/d1\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let client = client(&format!("http://{addr}"), &[]);
+    let result = tokio::time::timeout(Duration::from_secs(10), client.get_document(document("d1")))
+        .await
+        .expect("the call ends");
+    assert!(result.is_err(), "the cross-origin redirect is refused");
+    assert_eq!(other_server.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(client.transport_pool_stats().in_flight, 0);
 }

@@ -30,7 +30,15 @@
 //! - **Probe answers.** `answer_probe` is admitted through a second, small pool
 //!   ([`ANSWER_POOL_MAX_IN_FLIGHT`] calls and connections) with its own HTTP client, so an
 //!   answer always progresses even when pending `create_probe` calls fill the main pool
-//!   (also at a main cap of 1). The client's total socket limit is the sum of both caps.
+//!   (also at a main cap of 1).
+//! - **Awaiting creates.** A REST `create_process_instance` with `await_completion` holds
+//!   its admission until the instance finishes, so it is admitted through a third pool,
+//!   sized like the main one, with its own HTTP client: the jobs it waits on are activated
+//!   and completed through the main pool, which it never fills. The client's total socket
+//!   limit is the sum of the three caps.
+//! - **One origin.** The pools' HTTP clients do not follow a redirect to another origin:
+//!   the HTTP library keys idle connections by origin, so a socket to another one would go
+//!   uncounted. Such a call fails after its first hop was sent.
 //!
 //! The admission lease travels with the call as a task-local, so the connector (which
 //! reqwest polls inside the calling task) knows which call a connect is for.
@@ -489,9 +497,15 @@ impl TransportPool {
     /// Run one REST call (one attempt) under the pool: admit it, run `call` with its lease
     /// in scope, and release it when `call` finishes or is dropped -- or, when `call`
     /// handed its admission to a response body ([`hold_until_body_done`]), when that body
-    /// is done. A call already inside an admitted scope runs as part of that call.
+    /// is done. A call already inside a scope this pool admitted runs as part of that call;
+    /// a call inside another pool's scope (another client's, e.g. a clock-control client
+    /// called while a lease-bound connect waits) is admitted here in a scope of its own, so
+    /// it takes this pool's admission and runs on this pool's HTTP client.
     pub(crate) async fn admit<Fut: Future>(self: &Arc<Self>, call: Fut) -> Result<Fut::Output> {
-        if CURRENT.try_with(|_| ()).is_ok() {
+        if CURRENT
+            .try_with(|lease| Arc::ptr_eq(&lease.pool, self))
+            .unwrap_or(false)
+        {
             return Ok(call.await);
         }
         let lease = self.acquire().await?;
@@ -588,6 +602,11 @@ where
             let (Some(lease), Some(pool)) = (lease, pool) else {
                 return inner.call(req).await;
             };
+            if !Arc::ptr_eq(&lease.pool, &pool) {
+                // Another pool's call: admitting through `admit` scopes a call to the pool
+                // whose client carries it, so this connect is not this pool's to gate.
+                return inner.call(req).await;
+            }
             let granted = wait_for_grant(&pool, &lease).await?;
             // Once granted (or let through as a replacement), the connect runs to its end
             // even if the HTTP library moves it to the background: the kernel already
@@ -754,6 +773,39 @@ mod tests {
         // One connection carried both calls: the second reused it.
         assert_eq!(s.open_connections, 1);
         assert_eq!(s.connects_granted, 1);
+    }
+
+    /// A call admitted by one pool that calls through another client's pool (e.g. a clock
+    /// control client while a lease-bound connect waits) takes the other pool's admission
+    /// and runs on that pool's HTTP client, not the outer call's.
+    #[tokio::test]
+    async fn a_nested_call_on_another_pool_is_admitted_there() {
+        let outer = pool(1, PoolOverflow::FailFast, 0);
+        let other = pool(1, PoolOverflow::FailFast, 0);
+        let marker = reqwest::Client::new();
+        other.set_wire_client(marker);
+        let clock = crate::runtime::clock::live_clock();
+        let (o, x) = (outer.clone(), other.clone());
+        outer
+            .admit(async move {
+                assert_eq!(o.stats().in_flight, 1);
+                x.admit(async {
+                    assert_eq!(x.stats().in_flight, 1, "the other pool admits the call");
+                    assert!(
+                        CURRENT.with(|l| Arc::ptr_eq(&l.pool, &x)),
+                        "the call runs in the other pool's scope"
+                    );
+                    assert!(wire_client(clock.as_ref()).is_some());
+                })
+                .await
+                .unwrap();
+                assert_eq!(x.stats().in_flight, 0);
+                // The same pool still runs a nested call as part of the outer one.
+                o.admit(async {}).await.unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(outer.stats().in_flight, 0);
     }
 
     #[tokio::test]
