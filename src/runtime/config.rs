@@ -464,7 +464,7 @@ impl InitiationLimitConfig {
         };
         InitiationLimitConfig {
             max_in_flight: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT")
-                .min(u32::MAX as u64) as u32,
+                .min(u64::from(super::contract::SLOTS_LAST)) as u32,
             overflow: match get("CAMUNDA_SDK_INITIATION_OVERFLOW")
                 .map(|v| v.trim().to_ascii_lowercase())
                 .as_deref()
@@ -1132,5 +1132,16 @@ mod tests {
             let err = cfg(&pairs).unwrap_err();
             assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
         }
+    }
+
+    #[test]
+    fn initiation_max_in_flight_is_clamped_to_the_kernel_cap() {
+        let mut o = HashMap::new();
+        o.insert(
+            "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT".to_string(),
+            "20000".to_string(),
+        );
+        let c = InitiationLimitConfig::resolve(&|_| None, &o);
+        assert_eq!(c.max_in_flight, super::super::contract::SLOTS_LAST);
     }
 }

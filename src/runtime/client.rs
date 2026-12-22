@@ -271,9 +271,6 @@ pub struct CamundaClient {
     initiation_limit: super::config::InitiationLimitConfig,
 }
 
-/// The longest single wait slice of a `BLOCK` initiating call; a release wakes it earlier.
-const INITIATION_WAIT_STEP_MS: u64 = 5;
-
 /// The shared initiation limiter plus a notifier woken whenever a slot is released, so a
 /// `BLOCK` waiter is admitted as soon as capacity frees rather than on a polling tick.
 struct InitiationGate {
@@ -591,13 +588,9 @@ impl CamundaClient {
                 }
                 A::Wait => {
                     // Wake on a release or at the deadline, whichever is first; the next
-                    // pass re-checks capacity, and the kernel rejects once the deadline has passed.
-                    // The wait is sliced so an injected clock that jumps on `sleep` still
-                    // lets concurrent releases run before the deadline.
-                    let step = limit
-                        .max_wait_ms
-                        .saturating_sub(waited_ms)
-                        .clamp(1, INITIATION_WAIT_STEP_MS);
+                    // pass re-checks capacity, and the kernel rejects once the deadline has
+                    // passed. One timer per wait: no polling while capacity is unchanged.
+                    let step = limit.max_wait_ms.saturating_sub(waited_ms).max(1);
                     tokio::select! {
                         biased;
                         _ = released => {}
