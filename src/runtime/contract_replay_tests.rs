@@ -1041,8 +1041,12 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         "jobCommandRetry.leaseMarginMs" => json!(config.job_command_retry.lease_margin_ms),
         "call.retryBaseMs" => json!(config.retry.base_delay_ms),
         "call.retryUnknownOutcome" => json!(config.retry_unknown_outcome),
-        "gate.floorBackoffBaseMs" => json!(HttpGate::FLOOR_BACKOFF_BASE_MS),
-        "gate.floorBackoffCapMs" => json!(HttpGate::FLOOR_BACKOFF_CAP_MS),
+        "gate.floorBackoffBaseMs" => {
+            json!(crate::runtime::backpressure::BACKOFF_INITIAL.as_millis() as u64)
+        }
+        "gate.floorBackoffCapMs" => {
+            json!(crate::runtime::backpressure::BACKOFF_MAX.as_millis() as u64)
+        }
         "initiation.retryBackpressure" => json!(config.retry_initiation_backpressure),
         _ => return None,
     };
