@@ -394,7 +394,11 @@ impl CamundaClient {
                 let builder = |same_origin_only: bool| -> Result<reqwest::ClientBuilder> {
                     tls::apply_material(
                         bearer_default_headers(
+                            // HTTP/1.1 only: the transport pool counts one call per
+                            // connection, so another crate in the build enabling reqwest's
+                            // `http2` feature must not multiplex calls onto one socket.
                             reqwest::Client::builder()
+                                .http1_only()
                                 .redirect(observed_redirect_policy(same_origin_only)),
                             &config,
                         )?,
@@ -545,12 +549,32 @@ impl CamundaClient {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.guarded_on(&self.pool, op).await
+    }
+
+    /// [`Self::guarded`] for a call that holds its admission until other calls on this
+    /// client finish (`create_probe` waits for its probe to be activated and answered):
+    /// it is admitted through the awaiting pool, so it cannot fill the main pool those
+    /// calls need, also at a cap of 1.
+    pub(crate) async fn guarded_awaiting<T: 'static, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.guarded_on(&self.await_pool, op).await
+    }
+
+    async fn guarded_on<T: 'static, F, Fut>(&self, pool: &Arc<TransportPool>, op: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         let _permit = self.bp.acquire_guard().await?;
         let result = retry::with_retry(
             &self.config.retry,
             self.clock.as_ref(),
             self.random.as_ref(),
-            &|| self.on_wire(op()),
+            &|| Self::admit_on(pool, op()),
         )
         .await;
         match &result {

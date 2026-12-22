@@ -61,7 +61,15 @@ async fn serve(release_body: Arc<Notify>) -> (String, Arc<Server>) {
                     }
                     buf.drain(..end + length);
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let written = if path.ends_with("/answer") || path.ends_with("/completion") {
+                    let written = if path.ends_with("/probes/activation") {
+                        let body = r#"{"probes":[]}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).await
+                    } else if path.ends_with("/answer") || path.ends_with("/completion") {
                         s.answered.notify_one();
                         sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await
                     } else if path.ends_with("/probes") || path.ends_with("/process-instances") {
@@ -184,8 +192,11 @@ async fn a_dropped_download_releases_its_admission() {
     assert_eq!(client.transport_pool_stats().in_flight, 0);
 }
 
+/// A pending probe creation holds its admission until the probe is answered, which needs
+/// the same client to activate and answer it: at cap 1 the create is admitted through the
+/// awaiting pool, so activation (main pool) and the answer (answer pool) still progress.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
+async fn create_activate_answer_progresses_at_cap_one() {
     let (base, server) = serve(Arc::new(Notify::new())).await;
     let client = client(&base, &[("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")]);
     let create = {
@@ -201,10 +212,24 @@ async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
                 .await
         })
     };
-    wait_until("the probe is in flight", &create, || {
-        client.transport_pool_stats().in_flight > 0
+    wait_until("the probe reaches the server", &create, || {
+        server.accepted.load(Ordering::SeqCst) > 0
     })
     .await;
+    // The pending create is in flight outside the main pool.
+    assert_eq!(client.transport_pool_stats().in_flight, 0);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.activate_probes(probe_api::ActivateProbesParams {
+            probe_activation_request: models::ProbeActivationRequest::new(
+                vec![models::ProbeId::assume_exists("p")],
+                1,
+            ),
+        }),
+    )
+    .await
+    .expect("the activation is not queued behind the pending probe")
+    .expect("activated");
     tokio::time::timeout(
         Duration::from_secs(10),
         client.answer_probe(probe_api::AnswerProbeParams {
@@ -220,7 +245,8 @@ async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
         .expect("the probe completes once answered")
         .unwrap()
         .expect("probe result");
-    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+    // One connection per pool: the create, the activation and the answer.
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 3);
 }
 
 /// An awaiting create holds its admission until the instance finishes, which needs the

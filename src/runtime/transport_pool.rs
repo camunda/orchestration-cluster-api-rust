@@ -29,13 +29,23 @@
 //!   headers, version and extensions.
 //! - **Probe answers.** `answer_probe` is admitted through a second, small pool
 //!   ([`ANSWER_POOL_MAX_IN_FLIGHT`] calls and connections) with its own HTTP client, so an
-//!   answer always progresses even when pending `create_probe` calls fill the main pool
-//!   (also at a main cap of 1).
+//!   answer always progresses (also at a main cap of 1).
+//! - **Awaiting probe creations.** `create_probe` holds its admission until its probe is
+//!   answered, so it is admitted through the awaiting pool (below): the activation that
+//!   collects the probe goes through the main pool, which it never fills.
 //! - **Awaiting creates.** A REST `create_process_instance` with `await_completion` holds
 //!   its admission until the instance finishes, so it is admitted through a third pool,
 //!   sized like the main one, with its own HTTP client: the jobs it waits on are activated
 //!   and completed through the main pool, which it never fills. The client's total socket
 //!   limit is the sum of the three caps.
+//! - **Known limitation: terminal job commands under fail-fast.** A REST worker's
+//!   activation long poll and its job completions share the main pool. With
+//!   `CAMUNDA_SDK_HTTP_POOL_OVERFLOW=fail-fast` and a small cap, a completion issued while
+//!   the poll holds every slot is rejected locally with a backpressure error; the worker
+//!   logs it and the job is redelivered after its timeout. Use the default `block`
+//!   overflow or a cap above the number of concurrent long polls. The behaviour is
+//!   tracked in the shared contract:
+//!   <https://github.com/camunda/orchestration-cluster-api-ada/issues/124>.
 //! - **One origin.** The pools' HTTP clients do not follow a redirect to another origin:
 //!   the HTTP library keys idle connections by origin, so a socket to another one would go
 //!   uncounted. Such a call fails after its first hop was sent.
@@ -66,7 +76,7 @@ use super::errors::{CamundaError, Result};
 /// whether a connection closed.
 const RETURN_TURNS: u32 = 16;
 
-/// Streams per connection: the SDK speaks HTTP/1.1 (reqwest is built without `http2`).
+/// Streams per connection: the SDK speaks HTTP/1.1 (every client it builds is `http1_only`).
 const STREAMS_PER_CONNECTION: u32 = 1;
 
 /// The in-flight cap (and connection count) of the probe-answer pool. Answers are short,

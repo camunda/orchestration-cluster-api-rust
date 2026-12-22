@@ -329,8 +329,15 @@ def _render_tenant_ids_injector(op: dict, inj: dict, model_text: str) -> str:
     return "\n".join(lines)
 
 
+# Operations that hold their REST admission until other calls on the same client finish:
+# admitted through the awaiting pool (`guarded_awaiting`) so they cannot fill the main pool
+# that those calls need. `create_probe` waits for its probe to be activated and answered.
+AWAITING_OPS = {"create_probe"}
+
+
 def _render_method(op: dict, doc: dict | None, injector: str | None = None) -> str:
     module, fn, params, ret = op["module"], op["fn"], op["params"], op["ret"]
+    guard = "guarded_awaiting" if fn in AWAITING_OPS else "guarded"
     call_path = f"camunda_orchestration_api_client::apis::{module}::{fn}"
 
     lines: list[str] = []
@@ -351,7 +358,7 @@ def _render_method(op: dict, doc: dict | None, injector: str | None = None) -> s
         lines.append(f"    pub async fn {fn}(&self, params: {params_ty}) -> Result<{ret}> {{")
         if injector:
             lines.append(f"        let params = {injector}_{fn}(params, self.config());")
-        lines.append("        self.guarded(|| {")
+        lines.append(f"        self.{guard}(|| {{")
         lines.append("            let params = params.clone();")
         lines.append("            async move {")
         lines.append("                let cfg = self.configuration().await?;")
@@ -362,7 +369,7 @@ def _render_method(op: dict, doc: dict | None, injector: str | None = None) -> s
         lines.append("    }")
     else:
         lines.append(f"    pub async fn {fn}(&self) -> Result<{ret}> {{")
-        lines.append("        self.guarded(|| async {")
+        lines.append(f"        self.{guard}(|| async {{")
         lines.append("            let cfg = self.configuration().await?;")
         lines.append(f"            Ok({call_path}(&cfg).await?)")
         lines.append("        })")
@@ -382,6 +389,9 @@ def run(ctx: Context) -> None:
 
     doc_map = _build_doc_map(ctx)
     ops = _parse_operations(apis_dir)
+    missing = AWAITING_OPS - {o["fn"] for o in ops}
+    if missing:
+        raise SystemExit(f"hook 07: awaiting operation(s) not found: {sorted(missing)}")
 
     tenant_map = build_tenant_injection_map(ctx.spec, ctx.metadata)
     tenant_ids_map = build_tenant_ids_injection_map(ctx.spec, ctx.metadata)
