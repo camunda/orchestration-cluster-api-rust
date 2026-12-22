@@ -1615,11 +1615,9 @@ impl JobWorker {
             // A long poll cannot be abandoned (the server may activate jobs for it), so
             // bound it while a link may reconnect: the loop then sees the reconnect and
             // hands over before pushed jobs wait out a full request timeout unread.
-            // `0`/unset means the server default, which may be longer than the bound.
-            request.request_timeout = Some(match request.request_timeout {
-                Some(t) if t > 0 => t.min(FALLBACK_MAX_REQUEST_TIMEOUT_MS),
-                _ => FALLBACK_MAX_REQUEST_TIMEOUT_MS,
-            });
+            // `0`/unset means the server default, which may be longer than the bound; a
+            // negative value disables long polling and is kept as it is.
+            request.request_timeout = Some(fallback_request_timeout(request.request_timeout));
         }
         match self
             .client
@@ -1772,6 +1770,17 @@ impl JobWorker {
                 "falcon link reconnected; taking pushed jobs again",
             );
         }
+    }
+}
+
+/// The activation `requestTimeout` used while polling as a Falcon fallback: a positive
+/// value is capped at [`FALLBACK_MAX_REQUEST_TIMEOUT_MS`], `0`/unset (server default) is
+/// replaced by the cap, and a negative value (long polling disabled) is preserved.
+fn fallback_request_timeout(configured: Option<i64>) -> i64 {
+    match configured {
+        Some(t) if t < 0 => t,
+        Some(t) if t > 0 => t.min(FALLBACK_MAX_REQUEST_TIMEOUT_MS),
+        _ => FALLBACK_MAX_REQUEST_TIMEOUT_MS,
     }
 }
 
@@ -2561,6 +2570,17 @@ impl CamundaError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_request_timeout_preserves_disabled_long_polling_and_caps_the_rest() {
+        let cap = super::FALLBACK_MAX_REQUEST_TIMEOUT_MS;
+        assert_eq!(super::fallback_request_timeout(Some(-1)), -1);
+        assert_eq!(super::fallback_request_timeout(Some(-500)), -500);
+        assert_eq!(super::fallback_request_timeout(Some(0)), cap);
+        assert_eq!(super::fallback_request_timeout(None), cap);
+        assert_eq!(super::fallback_request_timeout(Some(cap + 1)), cap);
+        assert_eq!(super::fallback_request_timeout(Some(1)), 1);
+    }
+
     use super::super::random::Random;
     use super::*;
 
