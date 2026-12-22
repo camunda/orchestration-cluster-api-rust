@@ -1474,6 +1474,12 @@ impl FalconStreamWorker {
         out
     }
 
+    /// Force the link's REST-only flag (tests: simulate a give-up and a re-probe reconnect).
+    #[cfg(test)]
+    pub(crate) fn set_rest_only_for_test(&self, on: bool) {
+        self.link.inner.rest_only.store(on, Ordering::SeqCst);
+    }
+
     /// Number of job commands sent and not yet acknowledged (tests / observability).
     #[cfg(test)]
     pub(crate) fn unacknowledged(&self) -> usize {
