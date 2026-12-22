@@ -449,6 +449,11 @@ impl TransportPool {
                     }));
                 }
                 InitiationAdmission::Rejected => {
+                    if counted_wait {
+                        // A release may have woken this call just as its wait ran out: pass
+                        // that wake on, or a younger waiter sleeps while capacity is free.
+                        self.released.notify_one();
+                    }
                     self.counters.lock().unwrap().rejected += 1;
                     return Err(CamundaError::Backpressure(format!(
                         "transport pool full: {} REST calls in flight (CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT); \
@@ -608,13 +613,41 @@ where
                 return inner.call(req).await;
             }
             let granted = wait_for_grant(&pool, &lease).await?;
+            /// Reconciles a granted connect whose future is dropped before it finishes
+            /// (the call was cancelled, not moved to the background): the connection the
+            /// kernel counted for the grant never opens.
+            struct GrantGuard<'a>(Option<&'a TransportPool>);
+            impl Drop for GrantGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(pool) = self.0.take() {
+                        pool.connect_abandoned();
+                    }
+                }
+            }
+            let mut guard = GrantGuard(granted.then_some(&*pool));
             // Once granted (or let through as a replacement), the connect runs to its end
             // even if the HTTP library moves it to the background: the kernel already
             // counts that connection, so the socket it opens is the one it accounts for
             // and lands in the idle pool for the next call. Dropping it mid-connect would
             // waste a socket the server may already have accepted.
-            match inner.call(req).await {
+            let outcome = inner.call(req).await;
+            // The connect finished either way: the guard's job is done.
+            guard.0 = None;
+            match outcome {
                 Ok(conn) => {
+                    // A lease-bound retry whose cut-off passed while it connected is never
+                    // sent: by then another worker may hold the job. The opened socket is
+                    // dropped, so the connection counted for it is not open.
+                    if in_call(&lease)
+                        && lease
+                            .send_stop_ms()
+                            .is_some_and(|stop| stop <= wall_millis(pool.clock.as_ref()))
+                    {
+                        if granted {
+                            pool.connect_abandoned();
+                        }
+                        return Err(Box::new(PastSendCutoff));
+                    }
                     if !granted {
                         // The replacement for the idle connection found closed is open now.
                         pool.replacement_opened();

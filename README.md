@@ -326,8 +326,10 @@ A streaming download (`get_document`, `get_resource_content_binary`) stays admit
 its body is read to the end or the `reqwest::Response` is dropped, because the body still
 occupies its connection. `answer_probe` is admitted through a second, small pool (4 calls
 and connections) so an answer always progresses while pending `create_probe` calls fill
-the main pool, also at a cap of 1. The client's total socket limit is the sum of the two:
-`CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT + 4`.
+the main pool, also at a cap of 1. A `create_process_instance` that awaits completion is
+admitted through a third pool, sized like the main one, so it never fills the pool its
+workers activate and complete jobs through. The client's total socket limit is the sum of
+the three: `2 * CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT + 4` (516 by default).
 
 The same rule is specified for every Camunda SDK (decision `transport.pool-overflow`) and
 replayed here from the shared golden trace. With `CamundaOptions::with_http_client` the

@@ -225,8 +225,9 @@ pub struct TransportPoolConfig {
     ///
     /// `answer_probe` is admitted through a second pool of its own (4 calls and
     /// connections, the same overflow and wait), so a probe answer progresses while
-    /// pending probe creations fill this one. The client's total socket limit is the sum:
-    /// `max_in_flight + 4`. A streaming download (`get_document`,
+    /// pending probe creations fill this one. A `create_process_instance` that awaits
+    /// completion is admitted through a third pool sized like this one. The client's total
+    /// socket limit is the sum: `2 * max_in_flight + 4`. A streaming download (`get_document`,
     /// `get_resource_content_binary`) stays in flight until its body is read or dropped.
     pub max_in_flight: u32,
     /// What a call does when `max_in_flight` calls are already in flight
