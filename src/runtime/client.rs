@@ -2358,6 +2358,81 @@ fn settle_pending(
 
 #[cfg(test)]
 mod tests {
+    /// Decision `transport.pool-rejected-command`, end to end through the adapter: a REST
+    /// job command the saturated transport pool rejects locally (`fail-fast`) is never
+    /// sent, is retried within the job's lease, and is sent once capacity frees.
+    #[tokio::test]
+    async fn a_pool_rejected_rest_job_command_is_sent_once_capacity_frees() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let clock = Arc::new(super::clock::ManualClock::new());
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", "http://localhost:1")
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "off")
+                .with("CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", "1")
+                .with("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")
+                .with_clock(clock.clone()),
+        )
+        .unwrap();
+        let now_ms = i64::try_from(
+            clock
+                .now_wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+
+        // Saturate the pool; free the slot only after a rejection was observed.
+        let holder = {
+            let c = client.clone();
+            let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+            let h = tokio::spawn(async move {
+                let c2 = c.clone();
+                c.on_wire(async move {
+                    in_tx.send(()).unwrap();
+                    while c2.transport_pool_stats().rejected == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok::<(), super::CamundaError>(())
+                })
+                .await
+            });
+            in_rx.await.unwrap();
+            h
+        };
+
+        let sent = Arc::new(AtomicU32::new(0));
+        let policy = super::retry::JobCommandPolicy {
+            kind: super::retry::JobCommandKind::Complete,
+            fenced: true,
+            retry: client.config.job_command_retry,
+            deadline_ms: Some(now_ms + 600_000),
+        };
+        let s = sent.clone();
+        let outcome = client
+            .rest_job_command("7", policy, move |_| {
+                let s = s.clone();
+                async move {
+                    s.fetch_add(1, Ordering::SeqCst);
+                    Ok(super::retry::Attempt::Sent)
+                }
+            })
+            .await;
+        holder.await.unwrap().unwrap();
+
+        assert!(
+            matches!(outcome, super::retry::JobCommandOutcome::Done),
+            "{outcome:?}"
+        );
+        assert!(client.transport_pool_stats().rejected >= 1);
+        // Only the admitted attempt ran: rejected attempts never reached the wire.
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
     /// A lease-bound job-command retry admitted while the pool is at capacity waits for a
     /// connection; its cut-off passes before the kept-alive connection it waits for returns
     /// to the idle pool. The retry must never reach the server and ends as past its cut-off.
