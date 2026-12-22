@@ -54,6 +54,16 @@ const SOFT_DECREASE_INTERVAL: Duration = Duration::from_secs(1);
 const LOW_BACKPRESSURE_RATIO: f64 = 0.10;
 /// Minimum outcomes in a recovery window before its backpressure ratio is trusted.
 const MIN_RATIO_SAMPLES: u32 = 10;
+/// Decrements the waiter count when dropped, so a cancelled acquisition deregisters.
+struct WaiterGuard<'a>(&'a Mutex<Inner>);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiters = st.waiters.saturating_sub(1);
+    }
+}
+
 /// Maximum number of queued waiters before [`acquire`](BackpressureManager::acquire) fails fast.
 const MAX_WAITERS: u32 = 1000;
 /// Multiplicative growth factor applied during phase-2 (healthy) recovery.
@@ -303,12 +313,11 @@ impl BackpressureManager {
                 }
             }
 
+            // Deregister on every exit, including cancellation of this future while
+            // parked (e.g. a REST admission wait abandoned on reconnect); otherwise
+            // dropped waiters would leak and eventually exhaust MAX_WAITERS.
+            let _waiter = WaiterGuard(&self.inner);
             notified.await;
-
-            {
-                let mut st = self.inner.lock().unwrap();
-                st.waiters = st.waiters.saturating_sub(1);
-            }
             // Re-evaluate from the top (re-applies any backoff and re-checks permits).
         }
     }

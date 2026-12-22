@@ -873,6 +873,7 @@ CONFIGURATION_TYPES = [
     "WorkerDefaults",
     "ConsistencyOptions",
     "LogLevel",
+    "FalconLinkConfig",
 ]
 WORKER_TYPES = [
     "JobWorker",
