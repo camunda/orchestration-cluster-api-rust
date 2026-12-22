@@ -1,0 +1,536 @@
+//! The HTTP transport pool adapter (decision `transport.pool-overflow`, #401).
+//!
+//! The kernel ([`contract::TransportPool`]) decides; this module only carries out its
+//! answers:
+//!
+//! - **Admission.** Every REST call the SDK makes on its own HTTP client runs inside
+//!   [`TransportPool::admit`]. The kernel admits it, asks it to wait (`block`, up to the
+//!   configured deadline) or rejects it ([`CamundaError::Backpressure`]). Admitted calls
+//!   never exceed the wire capacity, so no call waits unseen in the HTTP library's queue.
+//! - **Connections.** The SDK's HTTP client is built with [`ConnectGateLayer`]: it opens a
+//!   connection only when the kernel granted one (`New_Connection`, i.e. every open
+//!   connection was busy). Otherwise the call reuses a kept-alive connection. Without the
+//!   gate, reqwest (hyper) starts a speculative connect whenever its idle pool is
+//!   momentarily empty, which is how a burst of 32 calls ended up on 36 sockets.
+//! - **Timing.** Each call's `queuedMs` (admission to bytes on the wire) and `serverMs`
+//!   (bytes on the wire to response) come from [`contract::split_timing`]; they are logged
+//!   at `debug` and the last ones are kept in [`TransportPoolStats`].
+//!
+//! The admission lease travels with the call as a task-local, so the connector (which
+//! reqwest polls inside the calling task) knows which call a connect is for.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use tokio::sync::Notify;
+
+use super::clock::Clock;
+use super::config::{PoolOverflow, TransportPoolConfig};
+use super::contract::{self, InitiationAdmission, InitiationOverflow};
+use super::errors::{CamundaError, Result};
+
+/// How long a connect the pool did not grant waits, while its call still waits for it, before
+/// it goes ahead.
+///
+/// The kernel said "reuse", but the HTTP library had no idle connection for the call. Either
+/// a finished call's connection is on its way back to the idle pool (it arrives within a
+/// scheduler tick, the library takes it, and this connect is dropped), or the kept-alive
+/// connection was closed while idle -- a close the connector cannot observe. After this
+/// bound the connect goes ahead and the kernel is told the connection was lost
+/// (`Pool_Connection_Closed`), so the next call is granted its replacement up front.
+const UNGRANTED_CONNECT_WAIT: Duration = Duration::from_millis(50);
+
+/// Streams per connection: the SDK speaks HTTP/1.1 (reqwest is built without `http2`).
+const STREAMS_PER_CONNECTION: u32 = 1;
+
+tokio::task_local! {
+    static CURRENT: Arc<Lease>;
+}
+
+/// One admitted call.
+#[derive(Debug)]
+pub(crate) struct Lease {
+    admitted_at: Instant,
+    sent_at: Mutex<Option<Instant>>,
+    done: AtomicBool,
+    finished: Notify,
+}
+
+impl Lease {
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
+/// Mark the current call (if it runs inside [`TransportPool::admit`]) as handed to the
+/// wire: it holds its request, its credentials and its admission. Returns whether a call
+/// is in scope, i.e. whether the SDK's pooled client must carry it.
+pub(crate) fn mark_sent(clock: &dyn Clock) -> bool {
+    CURRENT
+        .try_with(|lease| {
+            let mut sent = lease.sent_at.lock().unwrap();
+            if sent.is_none() {
+                *sent = Some(clock.now());
+            }
+        })
+        .is_ok()
+}
+
+/// A snapshot of a client's transport pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct TransportPoolStats {
+    /// The in-flight cap (`CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT`).
+    pub max_in_flight: u32,
+    /// The most connections the pool opens (sized from the cap).
+    pub max_connections: u32,
+    /// REST calls on the wire now.
+    pub in_flight: u32,
+    /// Connections the kernel counts as open.
+    pub open_connections: u32,
+    /// Connections opened to replace a lost one.
+    pub reconnects: u64,
+    /// Connects the kernel granted (a new connection for a call that found every open
+    /// connection busy).
+    pub connects_granted: u64,
+    /// Connects that went ahead without a grant (a kept-alive connection closed unseen).
+    pub connects_ungranted: u64,
+    /// Calls that waited for room (`block`).
+    pub waited: u64,
+    /// Calls rejected at the cap (`fail-fast`, or `block` past its deadline).
+    pub rejected: u64,
+    /// The last finished call's admission-to-wire time, in milliseconds.
+    pub last_queued_ms: u64,
+    /// The last finished call's wire-to-response time, in milliseconds.
+    pub last_server_ms: u64,
+}
+
+/// Connection grants shared by the pool and the connector.
+#[derive(Debug, Default)]
+pub(crate) struct Grants {
+    available: Mutex<u64>,
+    granted: Notify,
+    connects_granted: AtomicU64,
+    connects_ungranted: AtomicU64,
+}
+
+impl Grants {
+    fn grant(&self) {
+        *self.available.lock().unwrap() += 1;
+        self.connects_granted.fetch_add(1, Ordering::Relaxed);
+        self.granted.notify_one();
+    }
+
+    fn try_take(&self) -> bool {
+        let mut n = self.available.lock().unwrap();
+        if *n > 0 {
+            *n -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    waited: u64,
+    rejected: u64,
+    last: contract::CallTiming,
+}
+
+/// The per-client transport pool: the kernel plus its waiters.
+#[derive(Debug)]
+pub(crate) struct TransportPool {
+    kernel: Mutex<contract::TransportPool>,
+    counters: Mutex<Counters>,
+    released: Notify,
+    grants: Arc<Grants>,
+    clock: Arc<dyn Clock>,
+    origin: Instant,
+}
+
+impl TransportPool {
+    /// A pool sized from the configured in-flight cap (`Make_Transport_Pool`).
+    pub(crate) fn new(config: &TransportPoolConfig, clock: Arc<dyn Clock>) -> Self {
+        let overflow = match config.overflow {
+            PoolOverflow::Block => InitiationOverflow::Block,
+            PoolOverflow::FailFast => InitiationOverflow::FailFast,
+        };
+        let kernel = contract::TransportPool::new(
+            config.max_in_flight,
+            STREAMS_PER_CONNECTION,
+            overflow,
+            config.max_wait_ms,
+        );
+        let origin = clock.now();
+        TransportPool {
+            kernel: Mutex::new(kernel),
+            counters: Mutex::default(),
+            released: Notify::new(),
+            grants: Arc::default(),
+            clock,
+            origin,
+        }
+    }
+
+    /// The most connections the pool opens: also the HTTP client's idle-pool size.
+    pub(crate) fn max_connections(&self) -> u32 {
+        self.kernel.lock().unwrap().connections
+    }
+
+    /// The connector layer that opens only granted connections.
+    pub(crate) fn connect_gate(self: &Arc<Self>) -> ConnectGateLayer {
+        ConnectGateLayer { pool: self.clone() }
+    }
+
+    /// `Pool_Connection_Closed` for a kept-alive connection found closed while idle.
+    fn idle_connection_lost(&self) {
+        self.kernel.lock().unwrap().connection_closed(0);
+    }
+
+    pub(crate) fn stats(&self) -> TransportPoolStats {
+        let k = *self.kernel.lock().unwrap();
+        let c = self.counters.lock().unwrap();
+        TransportPoolStats {
+            max_in_flight: k.cap,
+            max_connections: k.connections,
+            in_flight: k.in_flight,
+            open_connections: k.open,
+            reconnects: k.reconnects,
+            connects_granted: self.grants.connects_granted.load(Ordering::Relaxed),
+            connects_ungranted: self.grants.connects_ungranted.load(Ordering::Relaxed),
+            waited: c.waited,
+            rejected: c.rejected,
+            last_queued_ms: c.last.queued_ms,
+            last_server_ms: c.last.server_ms,
+        }
+    }
+
+    fn ms(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.origin).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// `Pool_Acquire`, waiting while the kernel says `wait`.
+    async fn acquire(&self) -> Result<Arc<Lease>> {
+        let start = self.clock.now();
+        let mut counted_wait = false;
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let waited = self.ms(self.clock.now()) - self.ms(start);
+            let (admission, new_connection, max_wait_ms) = {
+                let mut k = self.kernel.lock().unwrap();
+                let (a, n) = k.acquire(waited);
+                (a, n, k.max_wait_ms)
+            };
+            match admission {
+                InitiationAdmission::Admitted => {
+                    if new_connection {
+                        self.grants.grant();
+                    }
+                    return Ok(Arc::new(Lease {
+                        admitted_at: self.clock.now(),
+                        sent_at: Mutex::new(None),
+                        done: AtomicBool::new(false),
+                        finished: Notify::new(),
+                    }));
+                }
+                InitiationAdmission::Rejected => {
+                    self.counters.lock().unwrap().rejected += 1;
+                    return Err(CamundaError::Backpressure(format!(
+                        "transport pool full: {} REST calls in flight (CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT); \
+                         waited {waited}ms",
+                        self.kernel.lock().unwrap().cap
+                    )));
+                }
+                InitiationAdmission::Wait => {
+                    if !counted_wait {
+                        counted_wait = true;
+                        self.counters.lock().unwrap().waited += 1;
+                    }
+                    let remaining = Duration::from_millis(max_wait_ms.saturating_sub(waited));
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = self.clock.sleep(remaining) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn release(&self, lease: &Lease) {
+        self.kernel.lock().unwrap().release(false);
+        lease.done.store(true, Ordering::Release);
+        lease.finished.notify_waiters();
+        self.released.notify_one();
+        let responded_at = self.clock.now();
+        let sent_at = lease.sent_at.lock().unwrap().unwrap_or(lease.admitted_at);
+        let timing = contract::split_timing(
+            self.ms(lease.admitted_at),
+            self.ms(sent_at),
+            self.ms(responded_at),
+        );
+        tracing::debug!(
+            queued_ms = timing.queued_ms,
+            server_ms = timing.server_ms,
+            "REST call finished"
+        );
+        self.counters.lock().unwrap().last = timing;
+    }
+
+    /// Run one REST call (one attempt) under the pool: admit it, run `call` with its lease
+    /// in scope, and release it when `call` finishes or is dropped. A call already inside
+    /// an admitted scope runs as part of that call.
+    pub(crate) async fn admit<Fut: Future>(&self, call: Fut) -> Result<Fut::Output> {
+        if CURRENT.try_with(|_| ()).is_ok() {
+            return Ok(call.await);
+        }
+        let lease = self.acquire().await?;
+        struct Release<'a>(&'a TransportPool, Arc<Lease>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release(&self.1);
+            }
+        }
+        let _release = Release(self, lease.clone());
+        Ok(CURRENT.scope(lease, call).await)
+    }
+}
+
+/// A connector layer that opens a connection only when the transport pool granted one.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectGateLayer {
+    pool: Arc<TransportPool>,
+}
+
+impl<S> tower_layer::Layer<S> for ConnectGateLayer {
+    type Service = ConnectGate<S>;
+
+    fn layer(&self, inner: S) -> ConnectGate<S> {
+        ConnectGate {
+            inner,
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+/// See [`ConnectGateLayer`].
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectGate<S> {
+    inner: S,
+    pool: Arc<TransportPool>,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The call this connect was started for no longer waits for it: it got a kept-alive
+/// connection (the HTTP library moved the connect to the background) or it finished.
+#[derive(Debug)]
+struct NotNeeded;
+
+impl std::fmt::Display for NotNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connect not needed: the call got a kept-alive connection")
+    }
+}
+
+impl std::error::Error for NotNeeded {}
+
+impl<S, R> tower_service::Service<R> for ConnectGate<S>
+where
+    S: tower_service::Service<R, Error = BoxError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    R: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<S::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), BoxError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: R) -> Self::Future {
+        // Use the service that was polled ready; leave a fresh clone in its place.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        // reqwest polls the connector inside the calling task, so the call's lease is in
+        // scope here. A connect outside any admitted call is not the pool's to gate.
+        let lease = CURRENT.try_with(|l| l.clone()).ok();
+        let pool = self.pool.clone();
+        Box::pin(async move {
+            if let Some(lease) = lease {
+                wait_for_grant(&pool, &lease).await?;
+            }
+            inner.call(req).await
+        })
+    }
+}
+
+/// Whether the future being polled is still part of `lease`'s call. The HTTP library moves a
+/// connect it no longer needs to a background task, where the call's task-local is absent.
+fn in_call(lease: &Arc<Lease>) -> bool {
+    CURRENT
+        .try_with(|current| Arc::ptr_eq(current, lease))
+        .unwrap_or(false)
+}
+
+/// Wait until the pool grants this connect. Fails with [`NotNeeded`] once the call no
+/// longer waits for it, so an ungranted connect never opens a socket in the background.
+async fn wait_for_grant(
+    pool: &TransportPool,
+    lease: &Arc<Lease>,
+) -> std::result::Result<(), BoxError> {
+    let grants = &pool.grants;
+    let waiting = async {
+        loop {
+            let granted = grants.granted.notified();
+            tokio::pin!(granted);
+            granted.as_mut().enable();
+            if !in_call(lease) || lease.is_done() {
+                return Err::<(), BoxError>(Box::new(NotNeeded));
+            }
+            if grants.try_take() {
+                return Ok(());
+            }
+            // A move to the background re-polls this future from the new task, where the
+            // check above ends it. A grant wakes it too.
+            granted.await;
+        }
+    };
+    match tokio::time::timeout(UNGRANTED_CONNECT_WAIT, waiting).await {
+        Ok(result) => result,
+        Err(_) if in_call(lease) && !lease.is_done() => {
+            grants.connects_ungranted.fetch_add(1, Ordering::Relaxed);
+            pool.idle_connection_lost();
+            tracing::debug!("kept-alive connection closed while idle: opening its replacement");
+            Ok(())
+        }
+        Err(_) => Err(Box::new(NotNeeded)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(max_in_flight: u32, overflow: PoolOverflow, max_wait_ms: u64) -> Arc<TransportPool> {
+        Arc::new(TransportPool::new(
+            &TransportPoolConfig {
+                max_in_flight,
+                overflow,
+                max_wait_ms,
+            },
+            crate::runtime::clock::live_clock(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn fail_fast_rejects_at_the_cap_and_admits_after_release() {
+        let p = pool(1, PoolOverflow::FailFast, 0);
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+        let p2 = p.clone();
+        let first = tokio::spawn(async move {
+            p2.admit(async move {
+                in_tx.send(()).unwrap();
+                hold_rx.await.unwrap();
+            })
+            .await
+        });
+        in_rx.await.unwrap();
+        assert_eq!(p.stats().in_flight, 1);
+        let err = p.admit(async {}).await.unwrap_err();
+        assert!(matches!(err, CamundaError::Backpressure(_)), "{err:?}");
+        assert_eq!(p.stats().rejected, 1);
+        hold_tx.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        p.admit(async {}).await.unwrap();
+        let s = p.stats();
+        assert_eq!(s.in_flight, 0);
+        // One connection carried both calls: the second reused it.
+        assert_eq!(s.open_connections, 1);
+        assert_eq!(s.connects_granted, 1);
+    }
+
+    #[tokio::test]
+    async fn block_waits_for_a_release() {
+        let p = pool(1, PoolOverflow::Block, 600_000);
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+        let p2 = p.clone();
+        let first = tokio::spawn(async move {
+            p2.admit(async move {
+                in_tx.send(()).unwrap();
+                hold_rx.await.unwrap();
+            })
+            .await
+        });
+        in_rx.await.unwrap();
+        let p3 = p.clone();
+        let second = tokio::spawn(async move { p3.admit(async { 7 }).await });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+        hold_tx.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        assert_eq!(second.await.unwrap().unwrap(), 7);
+        assert_eq!(p.stats().waited, 1);
+        assert_eq!(p.stats().max_connections, 1);
+    }
+
+    #[tokio::test]
+    async fn nested_admission_is_one_call() {
+        let p = pool(1, PoolOverflow::FailFast, 0);
+        let p2 = p.clone();
+        let v = p
+            .admit(async move { p2.admit(async { 3 }).await.unwrap() })
+            .await
+            .unwrap();
+        assert_eq!(v, 3);
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_sized_from_the_cap() {
+        let p = pool(32, PoolOverflow::Block, 1_000);
+        assert_eq!(p.max_connections(), 32);
+        assert_eq!(p.stats().max_in_flight, 32);
+    }
+
+    #[tokio::test]
+    async fn a_connect_goes_only_with_a_grant_or_for_a_stalled_call() {
+        let p = pool(2, PoolOverflow::Block, 1_000);
+        let lease = p.acquire().await.unwrap();
+        // The admission granted one connect: it goes at once.
+        CURRENT
+            .scope(lease.clone(), wait_for_grant(&p, &lease))
+            .await
+            .unwrap();
+        // A connect moved out of its call (the library got a kept-alive connection) never
+        // opens a socket.
+        assert!(wait_for_grant(&p, &lease).await.is_err());
+        assert_eq!(p.stats().open_connections, 1);
+        // A connect its call still waits for, with no grant, means the kept-alive
+        // connection was closed while idle: it goes ahead and the kernel learns the loss.
+        CURRENT
+            .scope(lease.clone(), wait_for_grant(&p, &lease))
+            .await
+            .unwrap();
+        let s = p.stats();
+        assert_eq!(s.connects_ungranted, 1);
+        assert_eq!(s.open_connections, 0);
+        p.release(&lease);
+        // The next call is granted the replacement, counted as a reconnect.
+        let next = p.acquire().await.unwrap();
+        assert_eq!(p.stats().reconnects, 1);
+        p.release(&next);
+    }
+}

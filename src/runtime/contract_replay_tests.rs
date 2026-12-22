@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const TRACES: [(&str, &str); 11] = [
+const TRACES: [(&str, &str); 12] = [
     (
         "slots.json",
         include_str!("../../tests/contract/traces/slots.json"),
@@ -54,6 +54,10 @@ const TRACES: [(&str, &str); 11] = [
     (
         "auth.json",
         include_str!("../../tests/contract/traces/auth.json"),
+    ),
+    (
+        "transport_pool.json",
+        include_str!("../../tests/contract/traces/transport_pool.json"),
     ),
 ];
 
@@ -613,6 +617,89 @@ impl Machine for AuthBackoff {
     }
 }
 
+fn overflow_of(name: &str) -> InitiationOverflow {
+    match name {
+        "failFast" => InitiationOverflow::FailFast,
+        "block" => InitiationOverflow::Block,
+        other => panic!("unknown overflow {other}"),
+    }
+}
+
+fn admission_name(a: InitiationAdmission) -> &'static str {
+    match a {
+        InitiationAdmission::Admitted => "admitted",
+        InitiationAdmission::Wait => "wait",
+        InitiationAdmission::Rejected => "rejected",
+    }
+}
+
+fn transport_pool_from(init: &Value) -> TransportPool {
+    let overflow = overflow_of(s(init, "overflow"));
+    match s(init, "sizing") {
+        "fromCap" => TransportPool::new(
+            u32_(init, "cap"),
+            u32_(init, "streamsPerConnection"),
+            overflow,
+            u(init, "maxWaitMs"),
+        ),
+        "boundedToPool" => TransportPool::bounded(
+            u32_(init, "connections"),
+            u32_(init, "streamsPerConnection"),
+            u32_(init, "cap"),
+            overflow,
+            u(init, "maxWaitMs"),
+        ),
+        other => panic!("unknown sizing {other}"),
+    }
+}
+
+impl Machine for TransportPool {
+    fn apply(&mut self, e: &Value) -> Value {
+        match s(e, "type") {
+            "acquire" => {
+                let (admission, new_connection) = self.acquire(u(e, "waitedMs"));
+                json!({ "admission": admission_name(admission), "newConnection": new_connection })
+            }
+            "release" => {
+                self.release(b(e, "onClosedConnection"));
+                json!({})
+            }
+            "connectionClosed" => {
+                self.connection_closed(u32_(e, "callsOnConnection"));
+                json!({})
+            }
+            "timing" => {
+                let t = split_timing(
+                    u(e, "admittedAtMs"),
+                    u(e, "sentAtMs"),
+                    u(e, "respondedAtMs"),
+                );
+                json!({ "queuedMs": t.queued_ms, "serverMs": t.server_ms })
+            }
+            t => panic!("unknown transportPool event {t}"),
+        }
+    }
+    fn state(&self) -> Value {
+        json!({
+            "connections": self.connections,
+            "streamsPerConnection": self.streams,
+            "wireCapacity": self.wire_capacity(),
+            "cap": self.cap,
+            "overflow": match self.overflow {
+                InitiationOverflow::FailFast => "failFast",
+                InitiationOverflow::Block => "block",
+            },
+            "maxWaitMs": self.max_wait_ms,
+            "inFlight": self.in_flight,
+            "openConnections": self.open,
+            "lostConnections": self.lost,
+            "orphanedCalls": self.orphaned,
+            "idleStreams": self.idle_streams(),
+            "reconnects": self.reconnects,
+        })
+    }
+}
+
 fn aimd_from(init: &Value) -> Aimd {
     Aimd::new(
         u32_(init, "minLimit"),
@@ -651,6 +738,7 @@ fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
             },
             u(init, "ackTimeoutMs"),
         )),
+        "transportPool" => Box::new(transport_pool_from(init)),
         other => panic!("unknown machine {other}"),
     }
 }

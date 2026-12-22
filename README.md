@@ -286,6 +286,9 @@ default header on that client.
 | `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `on`/`true` retries initiating calls (`create_process_instance`, `deploy_resources` / `create_deployment`, `publish_message`, `broadcast_signal`) on `429`/`503` with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget; default `false`: sent once, fail with `CamundaError::ServerBackpressure`. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `true` resends non-idempotent calls (`create_process_instance`) after an unknown outcome (500/502/504, reset after send); default `false`: fail with `CamundaError::OutcomeUnknown`. |
 | `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` / `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | Full-jitter backoff bounds for HTTP retry (defaults `250` / `5000`). |
+| `CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT` | Most REST calls a client puts on the wire at once (default `256`, `1`–`10000`). The connection pool is sized from it: one kept-alive HTTP/1.1 connection per call, at most this many. See [HTTP transport pool](#http-transport-pool). |
+| `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | What a call does when the cap is reached: `block` (default) waits for room, `fail-fast` fails at once with `CamundaError::Backpressure`. |
+| `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS` | How long a `block` call waits for room before it fails with `CamundaError::Backpressure` (default `30000`, at most `600000`). |
 | `CAMUNDA_MTLS_CERT` / `CAMUNDA_MTLS_CERT_PATH` | Client certificate (inline PEM or file path) for mutual TLS. |
 | `CAMUNDA_MTLS_KEY` / `CAMUNDA_MTLS_KEY_PATH` | Client private key (inline PEM or file path) for mutual TLS. |
 | `CAMUNDA_MTLS_CA` / `CAMUNDA_MTLS_CA_PATH` | Additional CA root (inline PEM or file path) to trust. |
@@ -296,6 +299,26 @@ default header on that client.
 | `CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS` | Max random startup delay before a worker's first poll, to spread activation stampedes. |
 | `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` | `off` (default) \| `within-lease`: whether an unfenced `failJob` / `throwError` is retried after an unknown outcome. See [Job-command retry](#job-command-retry). |
 | `CAMUNDA_JOB_COMMAND_RETRY_LEASE_MARGIN_MS` | With `within-lease`, stop retrying this long before the job's deadline (default `2000`). |
+
+## HTTP transport pool
+
+Every REST call the SDK makes is admitted through one transport pool per client (shared by
+its clones; keep one client per process). At most `CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT` calls
+are on the wire at once, so no call waits unseen in the HTTP library's own queue. A call
+over the cap waits for room (`block`, up to `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`) or fails at
+once (`fail-fast`), with `CamundaError::Backpressure` either way.
+
+The connection pool is sized from the same cap, never from a library default. Connections
+are kept alive and reused: a new one is opened only when every open connection is busy, and
+one that replaces a lost connection counts as a reconnect. Each call's `queued_ms`
+(admission to the wire) and `server_ms` (wire to response) are logged at `debug`.
+`CamundaClient::transport_pool_stats()` returns the cap, calls and connections in use,
+reconnects and the last call's timing.
+
+The same rule is specified for every Camunda SDK (decision `transport.pool-overflow`) and
+replayed here from the shared golden trace. With `CamundaOptions::with_http_client` the
+calls are still admitted through the pool, but the supplied client manages its own
+connections. A `Configuration` from `CamundaClient::configuration()` is not admitted.
 
 ## Backpressure
 

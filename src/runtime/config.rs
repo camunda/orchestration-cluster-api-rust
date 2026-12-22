@@ -175,6 +175,71 @@ pub struct CamundaConfig {
     /// advertises it (`CAMUNDA_FALCON`, default on). When off, the SDK
     /// stays on pure REST even against a nanobpmn gateway.
     pub falcon: bool,
+    /// HTTP transport pool: how many REST calls the client puts on the wire at once, and
+    /// what a call does when that many are already in flight (`CAMUNDA_SDK_HTTP_*`).
+    pub transport_pool: TransportPoolConfig,
+}
+
+/// What a REST call does when the transport pool's in-flight cap is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoolOverflow {
+    /// Wait for an in-flight call to finish, up to
+    /// [`max_wait_ms`](TransportPoolConfig::max_wait_ms), then fail with
+    /// [`CamundaError::Backpressure`].
+    #[default]
+    Block,
+    /// Fail at once with [`CamundaError::Backpressure`].
+    FailFast,
+}
+
+impl std::str::FromStr for PoolOverflow {
+    type Err = CamundaError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "block" | "" => Ok(PoolOverflow::Block),
+            "failfast" => Ok(PoolOverflow::FailFast),
+            other => Err(CamundaError::config(format!(
+                "unknown CAMUNDA_SDK_HTTP_POOL_OVERFLOW {other:?} (expected block/fail-fast)"
+            ))),
+        }
+    }
+}
+
+/// The HTTP transport pool (decision `transport.pool-overflow`).
+///
+/// Every REST call the SDK sends on its own HTTP client is admitted through one pool per
+/// client: at most [`max_in_flight`](Self::max_in_flight) calls are on the wire at once,
+/// so no call waits unseen in the HTTP library's queue. The connection pool is sized from
+/// that cap (one HTTP/1.1 connection per in-flight call), and a new connection is opened
+/// only when every open one is busy; idle connections are kept alive and reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportPoolConfig {
+    /// Maximum REST calls in flight at once (`CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT`, default
+    /// `256`, bounded to `1..=10_000`). Also the maximum number of open connections.
+    pub max_in_flight: u32,
+    /// What a call does when `max_in_flight` calls are already in flight
+    /// (`CAMUNDA_SDK_HTTP_POOL_OVERFLOW`: `block` (default) or `fail-fast`).
+    pub overflow: PoolOverflow,
+    /// How long a `block` call waits for room before it fails, in milliseconds
+    /// (`CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS`, default `30000`, bounded to `0..=600_000`;
+    /// `0` fails at once).
+    pub max_wait_ms: u64,
+}
+
+impl Default for TransportPoolConfig {
+    fn default() -> Self {
+        TransportPoolConfig {
+            max_in_flight: 256,
+            overflow: PoolOverflow::Block,
+            max_wait_ms: 30_000,
+        }
+    }
 }
 
 impl std::fmt::Debug for CamundaConfig {
@@ -208,6 +273,7 @@ impl std::fmt::Debug for CamundaConfig {
             .field("tls", &self.tls)
             .field("worker_defaults", &self.worker_defaults)
             .field("falcon", &self.falcon)
+            .field("transport_pool", &self.transport_pool)
             .finish()
     }
 }
@@ -572,6 +638,16 @@ impl CamundaConfig {
                     "0" | "off" | "false" | "no"
                 ),
                 None => true,
+            },
+            transport_pool: TransportPoolConfig {
+                max_in_flight: parse_u64(&get, "CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", 256)?
+                    .clamp(1, 10_000) as u32,
+                overflow: match get("CAMUNDA_SDK_HTTP_POOL_OVERFLOW") {
+                    Some(v) => v.parse()?,
+                    None => PoolOverflow::Block,
+                },
+                max_wait_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS", 30_000)?
+                    .min(600_000),
             },
         };
 

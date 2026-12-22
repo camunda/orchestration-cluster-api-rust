@@ -19,6 +19,7 @@ use super::eventual::ConsistencyOptions;
 use super::falcon::{FalconCaps, FalconProducer};
 use super::job_worker::{Job, JobAction, JobWorker, JobWorkerConfig, JobWorkerHandle};
 use super::random::{self, Random};
+use super::transport_pool::{self, TransportPool, TransportPoolStats};
 use super::{retry, tls};
 
 /// Lazily-resolved nanobpmn command-stream state, shared across client clones.
@@ -245,7 +246,16 @@ impl AuthBackoffGate {
 pub struct CamundaClient {
     config: CamundaConfig,
     auth: Authentication,
+    /// The HTTP client handed out by [`configuration`](Self::configuration) and used for
+    /// token requests: not admitted through the transport pool.
     http: reqwest::Client,
+    /// The HTTP client the SDK's own REST calls use, inside [`TransportPool::admit`]: it
+    /// opens a connection only when the pool grants one. The same as `http` for a
+    /// caller-supplied client.
+    wire_http: reqwest::Client,
+    /// The transport pool (decision `transport.pool-overflow`): one per client, shared by
+    /// its clones.
+    pool: Arc<TransportPool>,
     user_agent: String,
     bp: Arc<BackpressureManager>,
     workers: Arc<std::sync::Mutex<Vec<JobWorkerHandle>>>,
@@ -298,40 +308,52 @@ impl CamundaClient {
             config.retry_initiation_backpressure = retry;
         }
         let observes_redirects = options.http_client.is_none();
+        let clock = options.clock.unwrap_or_else(clock::live_clock);
+        let pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
         // The Falcon command-stream connector must apply the same TLS policy as REST, so
         // it is built here from the material the REST client was built from (read once:
         // a later rotation of the files cannot split the two transports). A
         // caller-supplied client carries a TLS policy the SDK cannot see, so it gets no
         // `wss://` connector and an `https://` gateway stays on REST.
-        let (http, falcon_tls) = match options.http_client {
+        let (http, wire_http, falcon_tls) = match options.http_client {
             Some(client) => {
                 let falcon_tls = super::falcon::FalconTls::for_address(
                     &config.rest_address,
                     &tls::TlsMaterial::default(),
                 )
                 .filter(|t| !t.is_tls());
-                (client, falcon_tls)
+                // Calls are still admitted through the pool; the caller's client decides
+                // its own connections.
+                (client.clone(), client, falcon_tls)
             }
             None => {
                 let material = tls::TlsMaterial::resolve(&config.tls)?;
-                let http = tls::apply_material(
-                    bearer_default_headers(
-                        reqwest::Client::builder().redirect(observed_redirect_policy()),
-                        &config,
-                    )?,
-                    &material,
-                )?
-                .build()
-                .map_err(CamundaError::Network)?;
+                let builder = || -> Result<reqwest::ClientBuilder> {
+                    tls::apply_material(
+                        bearer_default_headers(
+                            reqwest::Client::builder().redirect(observed_redirect_policy()),
+                            &config,
+                        )?,
+                        &material,
+                    )
+                };
+                let http = builder()?.build().map_err(CamundaError::Network)?;
+                // Sized from the in-flight cap (one HTTP/1.1 connection per call on the
+                // wire), never from a library default; idle connections are kept alive
+                // and reused, and a new one opens only when the pool grants it.
+                let wire_http = builder()?
+                    .pool_max_idle_per_host(pool.max_connections() as usize)
+                    .connector_layer(pool.connect_gate())
+                    .build()
+                    .map_err(CamundaError::Network)?;
                 let falcon_tls = if config.falcon {
                     super::falcon::FalconTls::for_address(&config.rest_address, &material)
                 } else {
                     None
                 };
-                (http, falcon_tls)
+                (http, wire_http, falcon_tls)
             }
         };
-        let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
         let auth_backoff = Arc::new(AuthBackoffGate::new(clock.now()));
         let bp = Arc::new(BackpressureManager::new(
@@ -342,6 +364,8 @@ impl CamundaClient {
             config,
             auth,
             http,
+            wire_http,
+            pool,
             user_agent: format!(
                 "camunda-orchestration-sdk-rust/{}",
                 env!("CARGO_PKG_VERSION")
@@ -445,7 +469,7 @@ impl CamundaClient {
             &self.config.retry,
             self.clock.as_ref(),
             self.random.as_ref(),
-            &op,
+            &|| self.on_wire(op()),
         )
         .await;
         match &result {
@@ -474,7 +498,7 @@ impl CamundaClient {
             self.clock.as_ref(),
             self.random.as_ref(),
             self.config.retry_initiation_backpressure,
-            &op,
+            &|| self.on_wire(op()),
         )
         .await;
         match &result {
@@ -501,7 +525,7 @@ impl CamundaClient {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let _permit = self.bp.acquire_guard().await?;
-        let result = op.await;
+        let result = self.on_wire(op).await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -557,7 +581,7 @@ impl CamundaClient {
                 });
             }
         }
-        let result = op.await;
+        let result = self.on_wire(op).await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -590,7 +614,7 @@ impl CamundaClient {
         &self,
         job_key: &str,
         policy: retry::JobCommandPolicy,
-        op: F,
+        mut op: F,
     ) -> retry::JobCommandOutcome
     where
         F: FnMut(retry::SendCutoff) -> Fut,
@@ -602,7 +626,7 @@ impl CamundaClient {
             self.random.as_ref(),
             job_key,
             policy,
-            op,
+            |cutoff| self.on_wire(op(cutoff)),
         )
         .await
     }
@@ -646,7 +670,26 @@ impl CamundaClient {
             api_key: None,
         };
         self.auth.apply(&mut cfg).await?;
+        // Inside an admitted call the request is ready for the wire now: it goes on the
+        // pooled client, and its queued time ends here.
+        if transport_pool::mark_sent(self.clock.as_ref()) {
+            cfg.client = self.wire_http.clone();
+        }
         Ok(cfg)
+    }
+
+    /// A snapshot of this client's HTTP transport pool: the in-flight cap, calls and
+    /// connections in use, reconnects, and the last call's `queued_ms` / `server_ms`.
+    pub fn transport_pool_stats(&self) -> TransportPoolStats {
+        self.pool.stats()
+    }
+
+    /// Run one REST call (one attempt) under the transport pool.
+    async fn on_wire<T, Fut>(&self, call: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.pool.admit(call).await?
     }
 
     // --- Ergonomic operation wrappers ---------------------------------------
@@ -787,23 +830,28 @@ impl CamundaClient {
                         }
                     }
                     let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
-                    // Preparing (e.g. fetching an OAuth token) never sends the create.
-                    let cfg = self.configuration().await.map_err(F::NotSent)?;
-                    let params = process_instance_api::CreateProcessInstanceParams {
-                        process_instance_creation_instruction: instruction,
-                    };
-                    let (result, redirected) = observe_redirects(
-                        process_instance_api::create_process_instance(&cfg, params),
-                    )
-                    .await;
-                    result.map_err(|e| F::Dispatched {
-                        err: e.into(),
-                        pre_dispatch_known: self.observes_redirects && !redirected,
-                        // A caller-supplied client cannot report redirects, so a
-                        // not-applied status may have come from a redirect target after the
-                        // POST was sent: fail closed and treat it as redirected.
-                        redirected: redirected || !self.observes_redirects,
-                    })
+                    self.pool
+                        .admit(async {
+                            // Preparing (e.g. fetching an OAuth token) never sends the create.
+                            let cfg = self.configuration().await.map_err(F::NotSent)?;
+                            let params = process_instance_api::CreateProcessInstanceParams {
+                                process_instance_creation_instruction: instruction,
+                            };
+                            let (result, redirected) = observe_redirects(
+                                process_instance_api::create_process_instance(&cfg, params),
+                            )
+                            .await;
+                            result.map_err(|e| F::Dispatched {
+                                err: e.into(),
+                                pre_dispatch_known: self.observes_redirects && !redirected,
+                                // A caller-supplied client cannot report redirects, so a
+                                // not-applied status may have come from a redirect target after the
+                                // POST was sent: fail closed and treat it as redirected.
+                                redirected: redirected || !self.observes_redirects,
+                            })
+                        })
+                        .await
+                        .map_err(F::NotSent)?
                 }
             },
         )
@@ -960,11 +1008,15 @@ impl CamundaClient {
         &self,
         process_instance_key: &str,
     ) -> Result<models::ProcessInstanceResult> {
-        let cfg = self.configuration().await?;
-        let params = process_instance_api::GetProcessInstanceParams {
-            process_instance_key: process_instance_key.to_string(),
-        };
-        let out = process_instance_api::get_process_instance(&cfg, params).await?;
+        let out = self
+            .on_wire(async {
+                let cfg = self.configuration().await?;
+                let params = process_instance_api::GetProcessInstanceParams {
+                    process_instance_key: process_instance_key.to_string(),
+                };
+                Ok(process_instance_api::get_process_instance(&cfg, params).await?)
+            })
+            .await?;
         self.record_request_ok();
         Ok(out)
     }
@@ -1593,8 +1645,11 @@ impl CamundaClient {
     /// creations and activation long polls hold permits; queued behind them, an answer could
     /// miss its probe's deadline and be rejected with a 404.
     pub async fn answer_probe(&self, params: probe_api::AnswerProbeParams) -> Result<()> {
-        let cfg = self.configuration().await?;
-        probe_api::answer_probe(&cfg, params).await?;
+        self.on_wire(async {
+            let cfg = self.configuration().await?;
+            Ok(probe_api::answer_probe(&cfg, params).await?)
+        })
+        .await?;
         self.record_request_ok();
         Ok(())
     }

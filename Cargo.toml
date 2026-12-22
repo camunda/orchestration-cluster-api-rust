@@ -28,6 +28,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 url = "2"
 # Nano-aware command-stream transport (opt-in upgrade for nanobpmn gateways).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+tower-layer = "0.3"
+tower-service = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Names the generated models' date type in the `UserTaskCorrections` date setters.
 chrono = { version = "0.4", default-features = false }

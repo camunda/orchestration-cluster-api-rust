@@ -210,6 +210,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "url",

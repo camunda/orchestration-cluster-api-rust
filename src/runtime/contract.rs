@@ -18,6 +18,9 @@
 //! 3. Worker slots ([`SlotState`]) and the HTTP permit gate ([`HttpGate`]) never share a
 //!    counter. Completing, failing or throwing a job does not go through the HTTP gate.
 //! 4. Adapters mutate kernel state only through these functions.
+//! 5. Every REST call the SDK makes on its own HTTP client is admitted through the
+//!    [`TransportPool`] (`transport_pool`), and a connection is opened only when the pool
+//!    granted one (`New_Connection`).
 
 // Some machines (lease, rpc gate, handler, settle) are not wired into the worker yet; each
 // unwired item carries its own `allow(dead_code)` so new dead code in this module is still caught.
@@ -509,7 +512,6 @@ pub(crate) fn route_outcome(class: SignalClass) -> OutcomeRoute {
 pub(crate) const DEFAULT_INITIATION_CAP: u32 = 256;
 
 /// `Initiation_Overflow`: what an admission does when the cap is reached.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitiationOverflow {
     FailFast,
@@ -517,7 +519,6 @@ pub(crate) enum InitiationOverflow {
 }
 
 /// `Initiation_Admission`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitiationAdmission {
     Admitted,
@@ -595,7 +596,6 @@ impl InitiationLimiter {
 /// `Gate_Ms'Last`: the gate clock wraps after this many milliseconds.
 pub(crate) const GATE_MS_LAST: u64 = 1_000_000_000;
 /// `Positive_Slots'Last` / `Slot_Count'Last`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) const SLOTS_LAST: u32 = 10_000;
 /// `Gate_Generation'Last`.
 #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
@@ -1480,6 +1480,200 @@ impl AuthBackoff {
             out.wait_ms = self.window_ms.saturating_sub(e);
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transport pool (`transport_pool.json`, decision `transport.pool-overflow`)
+// ---------------------------------------------------------------------------------------
+
+/// `Pool_Streams'Last`.
+const POOL_STREAMS_LAST: u32 = 1_000;
+/// `Pool_Connections'Last`.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+const POOL_CONNECTIONS_LAST: u32 = 10_000;
+/// `Reconnect_Count'Last`.
+const RECONNECTS_LAST: u64 = 1_000_000_000;
+/// `Initiation_Wait_Ms'Last`.
+pub(crate) const POOL_WAIT_MS_LAST: u64 = 600_000;
+
+/// `Wire_Capacity`: connections x streams per connection.
+#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+pub(crate) fn wire_capacity(connections: u32, streams: u32) -> u32 {
+    connections * streams
+}
+
+/// `Pool_Size_For`: the connections needed to carry `cap` concurrent requests
+/// (`ceil(cap / streams)`).
+pub(crate) fn pool_size_for(cap: u32, streams: u32) -> u32 {
+    cap.div_ceil(streams)
+}
+
+/// `Transport_Pool_State`: the layer between "the kernel admitted this call" and "the
+/// bytes are on the wire" (decision `transport.pool-overflow`).
+///
+/// Admitted in-flight never exceeds the wire capacity (`connections x streams`), so no
+/// call waits in the HTTP library's own queue; overflow is decided here (fail fast, or
+/// block to a deadline); a new connection is opened only when every open one is busy, and
+/// reconnects are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransportPool {
+    pub connections: u32,
+    pub streams: u32,
+    pub cap: u32,
+    pub overflow: InitiationOverflow,
+    pub max_wait_ms: u64,
+    pub in_flight: u32,
+    pub open: u32,
+    pub lost: u32,
+    pub orphaned: u32,
+    pub reconnects: u64,
+}
+
+impl TransportPool {
+    /// `Make_Transport_Pool`: the pool sized from the admission cap (the default).
+    pub fn new(cap: u32, streams: u32, overflow: InitiationOverflow, max_wait_ms: u64) -> Self {
+        let cap = cap.clamp(1, SLOTS_LAST);
+        let streams = streams.clamp(1, POOL_STREAMS_LAST);
+        TransportPool {
+            connections: pool_size_for(cap, streams),
+            streams,
+            cap,
+            overflow,
+            max_wait_ms: max_wait_ms.min(POOL_WAIT_MS_LAST),
+            in_flight: 0,
+            open: 0,
+            lost: 0,
+            orphaned: 0,
+            reconnects: 0,
+        }
+    }
+
+    /// `Make_Bounded_Transport_Pool`: admission bounded to a fixed pool.
+    #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+    pub fn bounded(
+        connections: u32,
+        streams: u32,
+        cap: u32,
+        overflow: InitiationOverflow,
+        max_wait_ms: u64,
+    ) -> Self {
+        let connections = connections.clamp(1, POOL_CONNECTIONS_LAST);
+        let streams = streams.clamp(1, POOL_STREAMS_LAST);
+        TransportPool {
+            connections,
+            streams,
+            cap: cap
+                .clamp(1, SLOTS_LAST)
+                .min(wire_capacity(connections, streams)),
+            overflow,
+            max_wait_ms: max_wait_ms.min(POOL_WAIT_MS_LAST),
+            in_flight: 0,
+            open: 0,
+            lost: 0,
+            orphaned: 0,
+            reconnects: 0,
+        }
+    }
+
+    /// `Wire_Capacity` of this pool.
+    #[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
+    pub fn wire_capacity(&self) -> u32 {
+        wire_capacity(self.connections, self.streams)
+    }
+
+    /// `Live_In_Flight`: calls in flight on connections that are still open.
+    pub fn live_in_flight(&self) -> u32 {
+        self.in_flight - self.orphaned
+    }
+
+    /// `Idle_Streams`: free streams on the connections that are open now.
+    pub fn idle_streams(&self) -> u32 {
+        (self.open * self.streams).saturating_sub(self.live_in_flight())
+    }
+
+    /// `Closed_Orphans`: the calls orphaned when one open connection closes.
+    fn closed_orphans(&self, calls: u32) -> u32 {
+        let live = self.live_in_flight();
+        let remaining = (self.open - 1) * self.streams;
+        calls
+            .min(self.streams.min(live))
+            .max(live.saturating_sub(remaining))
+    }
+
+    /// `Pool_Acquire`: ask to put one call on the wire. `waited_ms` is how long it has
+    /// already waited. Returns the admission and `New_Connection` (the adapter opens one
+    /// more connection for this call; otherwise it reuses an open one).
+    pub fn acquire(&mut self, waited_ms: u64) -> (InitiationAdmission, bool) {
+        if self.overflow == InitiationOverflow::Block
+            && waited_ms > 0
+            && waited_ms >= self.max_wait_ms
+        {
+            (InitiationAdmission::Rejected, false)
+        } else if self.in_flight < self.cap {
+            let new_connection = self.idle_streams() == 0;
+            if new_connection {
+                // Every open stream is busy and in_flight < cap <= wire capacity, so a
+                // connection slot is free.
+                debug_assert!(self.open < self.connections);
+                self.open += 1;
+                if self.lost > 0 {
+                    self.lost -= 1;
+                    self.reconnects = (self.reconnects + 1).min(RECONNECTS_LAST);
+                }
+            }
+            self.in_flight += 1;
+            (InitiationAdmission::Admitted, new_connection)
+        } else if self.overflow == InitiationOverflow::Block && waited_ms < self.max_wait_ms {
+            (InitiationAdmission::Wait, false)
+        } else {
+            (InitiationAdmission::Rejected, false)
+        }
+    }
+
+    /// `Pool_Release`: a call is done (response, error or timeout). Its connection stays
+    /// open (keep-alive). `on_closed_connection`: the call's connection closed while it
+    /// was in flight, so its release frees no stream. Clamps at 0.
+    pub fn release(&mut self, on_closed_connection: bool) {
+        if on_closed_connection && self.orphaned > 0 {
+            self.orphaned -= 1;
+            self.in_flight -= 1;
+        } else if self.in_flight > 0 {
+            self.in_flight -= 1;
+            self.orphaned = self.orphaned.min(self.in_flight);
+        }
+    }
+
+    /// `Pool_Connection_Closed`: an open connection closed with `calls` calls in flight
+    /// on it. No-op when none is open.
+    #[allow(dead_code)] // the reqwest connector cannot observe a close; replayed by the golden traces
+    pub fn connection_closed(&mut self, calls: u32) {
+        if self.open > 0 {
+            self.orphaned += self.closed_orphans(calls);
+            self.open -= 1;
+            self.lost += 1;
+        }
+    }
+}
+
+/// `Call_Timing`: same definition in every SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CallTiming {
+    /// Admission to bytes on the wire.
+    pub queued_ms: u64,
+    /// Bytes on the wire to response.
+    pub server_ms: u64,
+}
+
+/// `Split_Timing`: requires `admitted_at <= sent_at <= responded_at` (monotonic ms).
+pub(crate) fn split_timing(
+    admitted_at_ms: u64,
+    sent_at_ms: u64,
+    responded_at_ms: u64,
+) -> CallTiming {
+    CallTiming {
+        queued_ms: sent_at_ms.saturating_sub(admitted_at_ms),
+        server_ms: responded_at_ms.saturating_sub(sent_at_ms),
     }
 }
 
