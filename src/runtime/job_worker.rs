@@ -1813,6 +1813,7 @@ async fn run_job_falcon(
     let _settle = SettleOnDrop(worker.clone());
     let key = job.key().to_string();
     let deadline_ms = job.inner.deadline;
+    let lease_token = job.lease_token().map(str::to_owned);
     let activation = client.command_ledger().register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(activation, &action) {
@@ -1820,7 +1821,16 @@ async fn run_job_falcon(
         // No frame is sent; `_settle` replenishes the consumed delivery credit.
         return;
     }
-    let outcome = apply_action_falcon(client, &worker, &key, Some(deadline_ms), ctx, action).await;
+    let outcome = apply_action_falcon_or_rest(
+        client,
+        &worker,
+        &key,
+        Some(deadline_ms),
+        lease_token.as_deref(),
+        ctx,
+        action,
+    )
+    .await;
     match outcome {
         JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
         JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
@@ -1861,9 +1871,8 @@ pub(crate) const FALCON_FAILURE_VARIABLES_UNSUPPORTED: &str = "failure variables
 set: they cannot be sent over the Falcon command stream; set CAMUNDA_FORCE_REST=true to use \
 the REST transport";
 
-/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
-/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
-/// the delivery credit: the caller does, once the returned outcome is known.
+/// [`apply_action_falcon_or_rest`] without a lease token (tests).
+#[cfg(test)]
 async fn apply_action_falcon(
     client: &CamundaClient,
     worker: &super::falcon::FalconStreamWorker,
@@ -1871,6 +1880,68 @@ async fn apply_action_falcon(
     deadline_ms: Option<i64>,
     ctx: FalconCommandCtx,
     action: JobAction,
+) -> JobCommandOutcome {
+    apply_action_falcon_or_rest(client, worker, job_key, deadline_ms, None, ctx, action).await
+}
+
+/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
+/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
+/// the delivery credit: the caller does, once the returned outcome is known.
+///
+/// While the link is REST-only (it gave up reconnecting), the command is sent over REST
+/// instead -- but only while it is *definitely unsent*: once any command-stream attempt
+/// had an unknown outcome, it stays on the command stream under the usual retry rule, so
+/// a command that may have been applied is never re-sent on a second transport.
+async fn apply_action_falcon_or_rest(
+    client: &CamundaClient,
+    worker: &super::falcon::FalconStreamWorker,
+    job_key: &str,
+    deadline_ms: Option<i64>,
+    lease_token: Option<&str>,
+    ctx: FalconCommandCtx,
+    action: JobAction,
+) -> JobCommandOutcome {
+    use std::sync::atomic::AtomicBool;
+    let rest_ctx = CommandContext {
+        lease_token,
+        deadline_ms,
+        retry: ctx.retry,
+    };
+    if worker.is_rest_only() {
+        return apply_action(client, job_key, rest_ctx, action).await;
+    }
+    let rest_action = action.clone();
+    // Set when an attempt found the link REST-only before anything was sent.
+    let hand_over = AtomicBool::new(false);
+    // Set once any attempt's outcome was unknown: the command may have been applied.
+    let maybe_applied = AtomicBool::new(false);
+    let outcome = apply_action_falcon_frames(
+        client,
+        worker,
+        job_key,
+        deadline_ms,
+        ctx,
+        action,
+        &hand_over,
+        &maybe_applied,
+    )
+    .await;
+    if hand_over.load(Ordering::SeqCst) {
+        return apply_action(client, job_key, rest_ctx, rest_action).await;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_action_falcon_frames(
+    client: &CamundaClient,
+    worker: &super::falcon::FalconStreamWorker,
+    job_key: &str,
+    deadline_ms: Option<i64>,
+    ctx: FalconCommandCtx,
+    action: JobAction,
+    hand_over: &std::sync::atomic::AtomicBool,
+    maybe_applied: &std::sync::atomic::AtomicBool,
 ) -> JobCommandOutcome {
     use super::falcon::{complete_frame, fail_frame, throw_error_frame};
     let (kind, frame) = match action {
@@ -1952,7 +2023,38 @@ async fn apply_action_falcon(
                 if cutoff.passed(client.clock().as_ref()) {
                     return Ok(super::retry::Attempt::PastCutoff);
                 }
-                worker.send_command(frame, ctx.ack_timeout).await
+                let definitely_unsent = !maybe_applied.load(Ordering::SeqCst);
+                if definitely_unsent && worker.is_rest_only() {
+                    // Nothing was sent: stop here and send it over REST instead.
+                    hand_over.store(true, Ordering::SeqCst);
+                    return Err(CamundaError::Config(
+                        "falcon link is REST-only; job command handed over to REST".into(),
+                    ));
+                }
+                let result = worker.send_command(frame, ctx.ack_timeout).await;
+                match &result {
+                    Ok(super::retry::Attempt::Unknown(_)) => {
+                        maybe_applied.store(true, Ordering::SeqCst)
+                    }
+                    // Not sent (synthetic 503 from the link): hand over if now REST-only.
+                    Err(CamundaError::Api { status: 503, body })
+                        if definitely_unsent
+                            && body
+                                .as_deref()
+                                .is_some_and(|b| b.ends_with("job command not sent"))
+                            && worker.is_rest_only() =>
+                    {
+                        hand_over.store(true, Ordering::SeqCst);
+                        return Err(CamundaError::Config(
+                            "falcon link is REST-only; job command handed over to REST".into(),
+                        ));
+                    }
+                    Err(e) if super::retry::is_unknown_outcome(e) => {
+                        maybe_applied.store(true, Ordering::SeqCst)
+                    }
+                    _ => {}
+                }
+                result
             }
         })
         .await
@@ -3782,6 +3884,25 @@ mod tests {
         action: JobAction,
     ) -> JobCommandOutcome {
         apply_action_falcon(client, worker, key, None, falcon_ctx(), action).await
+    }
+
+    /// A pushed job that finishes while the link is REST-only sends its (definitely unsent)
+    /// command over REST, not on the dead command stream.
+    #[tokio::test]
+    async fn rest_only_link_sends_pushed_job_commands_over_rest() {
+        let (client, mut rest) = recording_rest_server().await;
+        let (worker, _frames) = falcon_worker().await;
+        worker.set_rest_only_for_test(true);
+
+        let outcome = falcon_apply(&client, &worker, "77", JobAction::complete()).await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+        let outcome = falcon_apply(&client, &worker, "78", JobAction::fail("boom")).await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+
+        let (path, _) = bounded("the REST completion", rest.recv()).await.unwrap();
+        assert!(path.contains("/jobs/77/completion"), "{path}");
+        let (path, _) = bounded("the REST failure", rest.recv()).await.unwrap();
+        assert!(path.contains("/jobs/78/failure"), "{path}");
     }
 
     #[tokio::test]
