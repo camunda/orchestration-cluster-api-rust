@@ -34,8 +34,23 @@ fetch() { # <owner/repo> <dest>
   gh api "repos/$1/tarball/main" | tar xz -C "$2" --strip-components 1
 }
 
+# Fetch the contract into a scratch dir and copy its spec/ into CONTRACT_DIR, so
+# the traces land there whatever the directory is called.
+fetch_contract() {
+  local tmp
+  tmp="$(mktemp -d)"
+  if fetch camunda/orchestration-cluster-api-ada "$tmp" && [ -f "$tmp/spec/decisions.json" ]; then
+    cp -R "$tmp/spec/." "$CONTRACT_DIR/"
+    rm -rf "$tmp"
+  else
+    rm -rf "$tmp"
+    echo "could not fetch the Ada contract's spec/ into $CONTRACT_DIR" >&2
+    return 1
+  fi
+}
+
 [ -f "$CONFORMANCE_DIR/package.json" ] || fetch camunda/camunda-sdk-conformance-test "$CONFORMANCE_DIR"
-[ -f "$CONTRACT_DIR/decisions.json" ] || fetch camunda/orchestration-cluster-api-ada "$(dirname "$CONTRACT_DIR")"
+[ -f "$CONTRACT_DIR/decisions.json" ] || fetch_contract
 
 (cd "$ROOT" && cargo build)
 
