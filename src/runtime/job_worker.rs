@@ -1253,7 +1253,24 @@ impl JobWorker {
             // over-fetches beyond the in-flight cap. The batch is capped at
             // `MAX_ACTIVATE_BATCH` so a huge configured `max_jobs_to_activate` cannot
             // request an unbounded batch — the full window fills over successive polls.
-            slots.wait_free(threshold as u32).await;
+            // With a link, wake periodically while parked so a reconnect hands over to
+            // push dispatch at once instead of waiting for a REST job to free a slot.
+            match falcon {
+                Some(w) => {
+                    let wait = Duration::from_millis(self.config.poll_interval_ms.clamp(10, 500));
+                    if tokio::time::timeout(wait, slots.wait_free(threshold as u32))
+                        .await
+                        .is_err()
+                    {
+                        if !w.is_rest_only() {
+                            Self::reap_finished(tasks);
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                None => slots.wait_free(threshold as u32).await,
+            }
             // Shutdown may have been requested while we were parked waiting for a slot.
             // Recheck before building an activation request so we never activate and
             // dispatch a fresh job after `shutdown()` was called.
