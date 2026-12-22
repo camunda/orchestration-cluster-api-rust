@@ -181,7 +181,10 @@ pub(crate) async fn until_send_cutoff<F: Future>(
     type Timer<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
     let mut timer: Option<(i64, Option<Timer<'_>>)> = None;
     std::future::poll_fn(|cx| {
-        if let Some(stop) = lease.send_stop_ms() {
+        // Loop so the cut-off is re-checked after the timer fires: polling the timer can
+        // itself move the clock past the cut-off (a clock whose sleep advances time), and
+        // `send` must not be polled on a reading taken before that.
+        while let Some(stop) = lease.send_stop_ms() {
             let now = wall_millis(clock.as_ref());
             if stop <= now && lease.connecting.load(Ordering::Acquire) {
                 lease.connecting.store(false, Ordering::Release);
@@ -193,12 +196,20 @@ pub(crate) async fn until_send_cutoff<F: Future>(
                 );
                 timer = Some((stop, Some(clock.sleep(wait))));
             }
-            if let Some((_, slot)) = timer.as_mut() {
-                if let Some(t) = slot.as_mut() {
-                    if t.as_mut().poll(cx).is_ready() {
+            let fired = match timer.as_mut() {
+                Some((_, slot @ Some(_))) => {
+                    let ready = slot
+                        .as_mut()
+                        .is_some_and(|t| t.as_mut().poll(cx).is_ready());
+                    if ready {
                         *slot = None;
                     }
+                    ready
                 }
+                _ => false,
+            };
+            if !fired {
+                break;
             }
         }
         lease.connecting.store(false, Ordering::Release);
@@ -1118,6 +1129,50 @@ mod tests {
             .scope(lease.clone(), wait_for_grant(&p, &lease))
             .await
             .unwrap());
+        p.release(&lease);
+    }
+
+    /// The cut-off timer runs on the pool's clock; a clock whose sleep advances time
+    /// crosses the cut-off while the timer is polled. The cut-off must be re-checked then,
+    /// before `send` is polled, so a send whose connect is pending never runs.
+    #[tokio::test]
+    async fn the_cutoff_is_rechecked_after_its_timer_advances_the_clock() {
+        let clock = Arc::new(crate::runtime::clock::ManualClock::new());
+        let p = Arc::new(TransportPool::new(
+            &TransportPoolConfig {
+                max_in_flight: 2,
+                overflow: PoolOverflow::Block,
+                max_wait_ms: 1_000,
+            },
+            clock.clone(),
+        ));
+        let lease = p.acquire().await.unwrap();
+        let sent = Arc::new(AtomicBool::new(false));
+        let out = CURRENT
+            .scope(lease.clone(), {
+                let (lease, sent, clock) = (lease.clone(), sent.clone(), clock.clone());
+                async move {
+                    let now = wall_millis(clock.as_ref());
+                    bind_send_cutoff(now + 50);
+                    let mut polls = 0;
+                    until_send_cutoff(std::future::poll_fn(move |cx| {
+                        polls += 1;
+                        if polls == 1 {
+                            // Waiting on its connect, as when no connection is free (the
+                            // connector marks it on each pending poll).
+                            lease.connecting.store(true, Ordering::Release);
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        sent.store(true, Ordering::SeqCst);
+                        Poll::Ready(())
+                    }))
+                    .await
+                }
+            })
+            .await;
+        assert!(out.is_err(), "the send ran past its cut-off");
+        assert!(!sent.load(Ordering::SeqCst));
         p.release(&lease);
     }
 }
