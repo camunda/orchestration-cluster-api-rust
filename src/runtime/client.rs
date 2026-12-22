@@ -823,8 +823,20 @@ impl CamundaClient {
         F: FnMut(retry::SendCutoff) -> Fut,
         Fut: std::future::Future<Output = Result<retry::Attempt>>,
     {
-        self.job_command(job_key, policy, |cutoff| self.on_wire(op(cutoff)))
-            .await
+        // A lease-bound retry must never go out past its cut-off, also not on a kept-alive
+        // connection returned to the idle pool after it: the send is dropped there.
+        self.job_command(job_key, policy, |cutoff| {
+            // Boxed: the attempt future is large, and nesting it inline overflows the stack
+            // of a debug-build worker task.
+            let attempt = Box::pin(op(cutoff));
+            self.on_wire(async move {
+                match transport_pool::until_send_cutoff(attempt).await {
+                    Ok(attempt) => attempt,
+                    Err(transport_pool::PastSendCutoff) => Ok(retry::Attempt::PastCutoff),
+                }
+            })
+        })
+        .await
     }
 
     /// The retry policy for a job command issued directly through the client, where the
@@ -2251,6 +2263,158 @@ fn settle_pending(
 
 #[cfg(test)]
 mod tests {
+    /// A lease-bound job-command retry admitted while the pool is at capacity waits for a
+    /// connection; its cut-off passes before the kept-alive connection it waits for returns
+    /// to the idle pool. The retry must never reach the server and ends as past its cut-off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_bound_retry_is_never_sent_on_a_connection_returned_after_its_cutoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let retried = Arc::new(AtomicUsize::new(0));
+        let r = retried.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        buf.drain(..end);
+                        let path = head
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.rsplit('/').next())
+                            .map(|p| format!("/{p}"))
+                            .unwrap_or_default();
+                        if path == "/retry" {
+                            r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let (delay, close) = match path.as_str() {
+                            "/close" => (100, true),
+                            "/slow" => (400, false),
+                            _ => (100, false),
+                        };
+                        // The stub server stands in for engine latency, not SDK cadence.
+                        #[allow(clippy::disallowed_methods)]
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        let conn = if close { "close" } else { "keep-alive" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() || close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", &base)
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "off")
+                .with("CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", "2")
+                .with("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", "1")
+                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "1"),
+        )
+        .unwrap();
+        let get = |client: super::CamundaClient, path: &'static str| async move {
+            let url = format!("{}{path}", client.config.rest_address.trim_end_matches('/'));
+            client
+                .on_wire(async {
+                    let cfg = client.configuration().await?;
+                    cfg.client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map(|_| ())
+                        .map_err(super::CamundaError::Network)
+                })
+                .await
+        };
+        // Two connections: the pool counts both, but one closes after its response.
+        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/ok"));
+        a.unwrap();
+        b.unwrap();
+        // A long call holds the live connection: the pool is at capacity on the wire.
+        let long = tokio::spawn(get(client.clone(), "/slow"));
+        while client.transport_pool_stats().in_flight == 0 {
+            tokio::task::yield_now().await;
+        }
+        let policy = super::retry::JobCommandPolicy {
+            kind: super::retry::JobCommandKind::Fail,
+            fenced: false,
+            retry: super::JobCommandRetryConfig {
+                unfenced_fail_and_error: super::UnfencedFailAndError::WithinLease,
+                lease_margin_ms: 0,
+            },
+            deadline_ms: Some(wall_now_ms() + 60_000),
+        };
+        let attempts = AtomicUsize::new(0);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.rest_job_command("1", policy, |_cutoff| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                let client = client.clone();
+                async move {
+                    if n == 0 {
+                        // The first attempt's outcome is unknown: the next is lease-bound.
+                        return Ok(super::retry::Attempt::Unknown(
+                            super::CamundaError::Validation("unknown".into()),
+                        ));
+                    }
+                    // The retry's cut-off falls ~50ms ahead, long before the slow call
+                    // returns its kept-alive connection to the idle pool.
+                    super::transport_pool::bind_send_cutoff(wall_now_ms() + 50);
+                    let cfg = client.configuration().await?;
+                    let url = format!("{}/retry", client.config.rest_address.trim_end_matches('/'));
+                    cfg.client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(super::CamundaError::Network)?;
+                    Ok(super::retry::Attempt::Sent)
+                }
+            }),
+        )
+        .await
+        .expect("the cut-off ends the retry");
+        assert!(
+            matches!(outcome, super::retry::JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+        long.await.unwrap().unwrap();
+        // Give a late send every chance to land before checking.
+        get(client.clone(), "/ok").await.unwrap();
+        assert_eq!(retried.load(Ordering::SeqCst), 0, "the retry was sent");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    fn wall_now_ms() -> i64 {
+        i64::try_from(
+            super::clock::live_clock()
+                .now_wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
     /// A failed streaming call (`Result<reqwest::Response>` that is an `Err`) must come back
     /// to the caller as its error, not panic while the response is wrapped.
     #[tokio::test]

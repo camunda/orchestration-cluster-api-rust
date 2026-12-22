@@ -107,6 +107,10 @@ pub(crate) struct Lease {
     /// stream (`Pool_Release` on a closed connection), so the orphan count never lands on
     /// another active call.
     orphaned: AtomicBool,
+    /// The call's last poll left its gated connect pending in the call's task: no
+    /// connection has been handed to the request yet. [`until_send_cutoff`] clears it before
+    /// each poll; the connect gate sets it when it stays pending.
+    connecting: AtomicBool,
 }
 
 impl Lease {
@@ -144,8 +148,63 @@ pub(crate) fn wire_client(clock: &dyn Clock) -> Option<reqwest::Client> {
 /// Bind a lease-bound retry's send cut-off (epoch millis) to the current admitted call, so
 /// time spent waiting for a connection cannot carry the request past it: the call's
 /// connect fails with [`PastSendCutoff`] instead. A no-op outside an admitted call.
+///
+/// The connect gate alone does not cover a kept-alive connection: the HTTP library races
+/// its idle-pool checkout against the gated connect, so a connection returned just after
+/// the cut-off could carry the request out before the gated connect observes it. The call
+/// is therefore also run under [`until_send_cutoff`], which drops the whole send once the
+/// cut-off passes while no connection has been handed over yet.
 pub(crate) fn bind_send_cutoff(stop_ms: i64) {
     let _ = CURRENT.try_with(|lease| lease.send_stop_ms.store(stop_ms, Ordering::Release));
+}
+
+/// Run `send` (one REST attempt inside an admitted call) so that it never goes out past
+/// the call's send cut-off ([`bind_send_cutoff`]), whether on a new connection or a
+/// kept-alive one from the idle pool.
+///
+/// Before each poll of `send`, if the cut-off has passed and the previous poll left the
+/// call's connect pending (so no connection was handed to the request), `send` is dropped
+/// and [`PastSendCutoff`] returned: the checkout and the hand-over to the connection both
+/// happen while `send` is polled, so nothing can carry the request out after that. A
+/// timer wakes the call at the cut-off. Once a connection was handed over the request is
+/// on the wire, and `send` runs to its end. Outside an admitted call, or with no cut-off
+/// bound, it is `send` unchanged.
+pub(crate) async fn until_send_cutoff<F: Future>(
+    send: F,
+) -> std::result::Result<F::Output, PastSendCutoff> {
+    let Ok(lease) = CURRENT.try_with(|l| l.clone()) else {
+        return Ok(send.await);
+    };
+    let clock = lease.pool.clock.clone();
+    tokio::pin!(send);
+    // The timer for the cut-off it was made for; `None` once it fired.
+    type Timer<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    let mut timer: Option<(i64, Option<Timer<'_>>)> = None;
+    std::future::poll_fn(|cx| {
+        if let Some(stop) = lease.send_stop_ms() {
+            let now = wall_millis(clock.as_ref());
+            if stop <= now && lease.connecting.load(Ordering::Acquire) {
+                lease.connecting.store(false, Ordering::Release);
+                return Poll::Ready(Err(PastSendCutoff));
+            }
+            if timer.as_ref().map(|t| t.0) != Some(stop) {
+                let wait = std::time::Duration::from_millis(
+                    u64::try_from(stop.saturating_sub(now)).unwrap_or(0),
+                );
+                timer = Some((stop, Some(clock.sleep(wait))));
+            }
+            if let Some((_, slot)) = timer.as_mut() {
+                if let Some(t) = slot.as_mut() {
+                    if t.as_mut().poll(cx).is_ready() {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        lease.connecting.store(false, Ordering::Release);
+        send.as_mut().poll(cx).map(Ok)
+    })
+    .await
 }
 
 /// The clock's wall time in epoch milliseconds.
@@ -470,6 +529,7 @@ impl TransportPool {
                         finished: Notify::new(),
                         send_stop_ms: AtomicI64::new(i64::MAX),
                         orphaned: AtomicBool::new(false),
+                        connecting: AtomicBool::new(false),
                     }));
                 }
                 InitiationAdmission::Rejected => {
@@ -630,7 +690,12 @@ where
         // scope here. A connect outside any admitted call is not the pool's to gate.
         let lease = CURRENT.try_with(|l| l.clone()).ok();
         let pool = self.pool.upgrade();
-        Box::pin(async move {
+        // Marks the call as still waiting for a connection while this connect stays
+        // pending in the call's task (see `until_send_cutoff`).
+        let marker = lease
+            .clone()
+            .filter(|l| pool.as_ref().is_some_and(|p| Arc::ptr_eq(&l.pool, p)));
+        let mut connect = Box::pin(async move {
             let (Some(lease), Some(pool)) = (lease, pool) else {
                 return inner.call(req).await;
             };
@@ -696,7 +761,16 @@ where
                     Err(e)
                 }
             }
-        })
+        });
+        Box::pin(std::future::poll_fn(move |cx| {
+            let out = connect.as_mut().poll(cx);
+            if out.is_pending() {
+                if let Some(lease) = marker.as_ref().filter(|l| in_call(l)) {
+                    lease.connecting.store(true, Ordering::Release);
+                }
+            }
+            out
+        }))
     }
 }
 
