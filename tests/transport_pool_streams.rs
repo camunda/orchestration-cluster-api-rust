@@ -15,6 +15,10 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Server {
+    /// Connections that carried a request from the SDK. A bare accept is not counted: the
+    /// listener sits on an ephemeral loopback port, where other software on the host (e.g.
+    /// a port-forwarding daemon probing `GET /`) can connect, so counting every accept made
+    /// the connection-reuse assertions flaky.
     accepted: AtomicUsize,
     answered: Notify,
 }
@@ -30,12 +34,12 @@ async fn serve(release_body: Arc<Notify>) -> (String, Arc<Server>) {
     tokio::spawn(async move {
         loop {
             let (mut sock, _) = listener.accept().await.unwrap();
-            s.accepted.fetch_add(1, Ordering::SeqCst);
             let s = s.clone();
             let release_body = release_body.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
+                let mut counted = false;
                 loop {
                     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
                         match sock.read(&mut chunk).await {
@@ -45,6 +49,10 @@ async fn serve(release_body: Arc<Notify>) -> (String, Arc<Server>) {
                     }
                     let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                     let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    if !counted && head.contains("camunda-orchestration-sdk-rust") {
+                        counted = true;
+                        s.accepted.fetch_add(1, Ordering::SeqCst);
+                    }
                     let length = head
                         .lines()
                         .find_map(|l| {
@@ -138,7 +146,14 @@ fn document(id: &str) -> document_api::GetDocumentParams {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Single-threaded on purpose: the first body frees its admission when its last frame is
+// read, and the HTTP library puts the connection back in its idle pool from a task of its
+// own shortly after. The second call's connect yields `RETURN_TURNS` scheduler turns for
+// that return before it treats the kept-alive connection as lost. On a multi-thread
+// runtime those turns run on one worker while the returning task may wait on another, so
+// whether the connection lands in time depends on thread scheduling. On one thread the
+// return runs within those turns.
+#[tokio::test(flavor = "current_thread")]
 async fn a_streaming_download_holds_its_admission_until_the_body_is_read() {
     let release = Arc::new(Notify::new());
     let (base, server) = serve(release.clone()).await;
