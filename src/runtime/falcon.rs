@@ -61,21 +61,25 @@ pub struct FalconCaps {
 /// "use plain REST even if the gateway advertises Falcon", intended for
 /// environments where WebSockets are blocked (corporate proxies etc.).
 pub fn command_stream_enabled() -> bool {
+    command_stream_enabled_from(
+        std::env::var("CAMUNDA_FALCON").ok().as_deref(),
+        std::env::var("CAMUNDA_FORCE_REST").ok().as_deref(),
+    )
+}
+
+/// Pure decision behind [`command_stream_enabled`], given the values of
+/// `CAMUNDA_FALCON` and `CAMUNDA_FORCE_REST` (`None` when unset).
+fn command_stream_enabled_from(falcon: Option<&str>, force_rest: Option<&str>) -> bool {
     fn is_truthy(v: &str) -> bool {
         !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "" | "0" | "off" | "false" | "no"
         )
     }
-    if let Ok(v) = std::env::var("CAMUNDA_FORCE_REST") {
-        if is_truthy(&v) {
-            return false;
-        }
+    if force_rest.is_some_and(is_truthy) {
+        return false;
     }
-    match std::env::var("CAMUNDA_FALCON") {
-        Ok(v) => is_truthy(&v),
-        Err(_) => true,
-    }
+    falcon.is_none_or(is_truthy)
 }
 
 /// Probe a gateway's `/v2/topology` for the `nano` advertisement.
@@ -984,40 +988,31 @@ mod tests {
         );
     }
 
+    // These tests exercise the pure decision function so they never touch
+    // the process environment (parallel tests mutating env vars race).
     #[test]
     fn command_stream_flag_defaults_on() {
-        std::env::remove_var("CAMUNDA_FALCON");
-        std::env::remove_var("CAMUNDA_FORCE_REST");
-        assert!(command_stream_enabled());
-        std::env::set_var("CAMUNDA_FALCON", "off");
-        assert!(!command_stream_enabled());
-        std::env::set_var("CAMUNDA_FALCON", "1");
-        assert!(command_stream_enabled());
-        std::env::remove_var("CAMUNDA_FALCON");
+        assert!(command_stream_enabled_from(None, None));
+        assert!(!command_stream_enabled_from(Some("off"), None));
+        assert!(command_stream_enabled_from(Some("1"), None));
     }
 
     #[test]
     fn force_rest_env_disables_falcon() {
-        // Guard: this test mutates process env; keep it serial-friendly by
-        // cleaning up on both entry and exit.
-        std::env::remove_var("CAMUNDA_FALCON");
-        std::env::remove_var("CAMUNDA_FORCE_REST");
-        assert!(command_stream_enabled());
         for truthy in ["1", "true", "TRUE", "yes", "on"] {
-            std::env::set_var("CAMUNDA_FORCE_REST", truthy);
             assert!(
-                !command_stream_enabled(),
+                !command_stream_enabled_from(None, Some(truthy)),
                 "CAMUNDA_FORCE_REST={truthy} should disable falcon",
             );
+            assert!(!command_stream_enabled_from(Some("1"), Some(truthy)));
         }
         for falsy in ["0", "off", "false", "no", ""] {
-            std::env::set_var("CAMUNDA_FORCE_REST", falsy);
             assert!(
-                command_stream_enabled(),
+                command_stream_enabled_from(None, Some(falsy)),
                 "CAMUNDA_FORCE_REST={falsy:?} should not disable falcon",
             );
+            assert!(!command_stream_enabled_from(Some("off"), Some(falsy)));
         }
-        std::env::remove_var("CAMUNDA_FORCE_REST");
     }
 
     #[test]
