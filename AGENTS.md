@@ -55,7 +55,7 @@ Upstream dependencies — fix at the source when they misbehave, not by working 
 | `scripts/generate.sh` | Pipeline orchestrator: bundle → preprocess → generate → post-process → build. |
 | `scripts/preprocess.py` | Derives the generator input spec from the bundle (rewrites `x-clearable` date-times the generator cannot type). |
 | `scripts/postprocess.py` | Orchestrates the numbered post-processing hooks (`scripts/hooks/`). |
-| `scripts/hooks/` | Numbered hooks: `01` Domain Type System, `02` semantic field types, `03` module-path/`Object` fixes, `04` regex dep, `05` lint silencing, `06` cleanup, `07` full-surface SDK facade, … `19` clearable date-times. Primary edit surface for fixing generated output. |
+| `scripts/hooks/` | Numbered hooks: `01` Domain Type System, `02` semantic field types, `03` module-path/`Object` fixes, `04` regex dep, `05` lint silencing, `06` cleanup, `07` full-surface SDK facade, `08` version-skew tolerance (response fields listed in `x-properties-added-in-version` get `#[serde(default)]` plus a Rustdoc note, so older servers that omit them still deserialize), … `19` clearable date-times. Primary edit surface for fixing generated output. |
 | `openapi-generator-config.yaml` | openapi-generator configuration. |
 | `external-spec/bundled/` | Bundled spec (`rest-api.bundle.json`) + `spec-metadata.json`. A faithful copy of upstream; generator inputs. |
 | `external-spec/generator/` | Transient generator input derived by `scripts/preprocess.py`. **Never commit** (gitignored). |
