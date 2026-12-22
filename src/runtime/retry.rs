@@ -195,11 +195,17 @@ where
     // any retryable error) must land before `stop_at_ms`: the first may still apply.
     let mut lease_bound = false;
     let mut last_err: Option<CamundaError> = None;
+    // Once a pool rejection is retried, every later attempt must be sent before the job's
+    // lease deadline: a late send of an unfenced command could hit a re-activated job.
+    let mut pool_deadline_ms: Option<i64> = None;
     loop {
         // A lease-bound retry carries the cut-off, so the send path can re-check it after
         // work that may take time (an OAuth refresh) and right before the request goes out.
         let cutoff = SendCutoff {
-            stop_ms: if lease_bound { stop_at_ms } else { None },
+            stop_ms: earliest(
+                if lease_bound { stop_at_ms } else { None },
+                pool_deadline_ms,
+            ),
         };
         let (err, status) = match op(cutoff).await {
             Ok(Attempt::Sent) => return JobCommandOutcome::Done,
@@ -247,8 +253,13 @@ where
                     error = %err,
                     "transport pool full: retrying job command"
                 );
+                pool_deadline_ms = policy.deadline_ms;
                 clock.sleep(delay).await;
-                if lease_bound && stop_at_ms.is_some_and(|stop| wall_millis(clock) >= stop) {
+                let stop = earliest(
+                    if lease_bound { stop_at_ms } else { None },
+                    pool_deadline_ms,
+                );
+                if stop.is_some_and(|stop| wall_millis(clock) >= stop) {
                     log_exhausted(job_key, command, attempt, &err);
                     return JobCommandOutcome::Exhausted(err);
                 }
@@ -376,6 +387,14 @@ pub(crate) enum Attempt {
     /// The transport pool rejected the attempt locally: nothing was sent. Decided by
     /// `Pool_Rejection_Step` (decision `transport.pool-rejected-command`).
     PoolRejected(CamundaError),
+}
+
+/// The stricter (earlier) of two optional cut-offs.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.
@@ -1320,6 +1339,51 @@ mod tests {
                 async { Ok(Attempt::PoolRejected(pool_full())) }
             },
         )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+    }
+
+    /// A pool-rejection retry carries the lease deadline as its send cut-off, and a late
+    /// wake-up past the deadline gives up without sending.
+    #[tokio::test]
+    async fn pool_rejected_retry_is_bound_by_the_lease_deadline() {
+        let manual = super::super::clock::ManualClock::new();
+        let now = wall_millis(&manual);
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.deadline_ms = Some(now + 5_500);
+        let cutoffs = std::sync::Mutex::new(Vec::new());
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg(), &manual, &Fixed(1.0), "7", p, |c| {
+            cutoffs.lock().unwrap().push(c.stop_ms);
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Ok(Attempt::PoolRejected(pool_full()))
+                } else {
+                    Ok(Attempt::Sent)
+                }
+            }
+        })
+        .await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+        assert_eq!(*cutoffs.lock().unwrap(), vec![None, Some(now + 5_500)]);
+
+        let late = LateClock {
+            inner: super::super::clock::ManualClock::new(),
+            extra: Duration::from_millis(10_000),
+        };
+        let now = wall_millis(&late);
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.deadline_ms = Some(now + 5_500);
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg(), &late, &Fixed(1.0), "7", p, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Attempt::PoolRejected(pool_full())) }
+        })
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(

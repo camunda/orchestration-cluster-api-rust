@@ -2027,6 +2027,9 @@ pub(crate) fn pool_rejection_step(
     if kind == PoolCallKind::Ordinary {
         return give_up(GiveUpReason::Terminal);
     }
+    // Bound the delays as `step` does, so both paths honour `RetryConfig`'s documented range.
+    let max_delay_ms = max_delay_ms.clamp(1, MAX_DELAY_MS);
+    let base_ms = base_ms.clamp(1, max_delay_ms);
     let delay = retry_delay_ms(attempt, base_ms, max_delay_ms);
     if deadline_ms > now_ms && delay < deadline_ms - now_ms {
         RetryDecision {
@@ -2176,5 +2179,22 @@ impl TransportPool {
             self.open -= 1;
             self.lost += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_rejection_bounds_tests {
+    use super::*;
+
+    /// `pool_rejection_step` bounds its delays like `step`: a base above the cap is
+    /// capped, and a zero base still backs off.
+    #[test]
+    fn pool_rejection_step_normalizes_delays() {
+        let d = pool_rejection_step(PoolCallKind::JobCommand, 1, 0, 2_500, 3_000, 2_000);
+        assert_eq!(d.action, RetryAction::Retry);
+        assert!(d.delay_ms <= 2_000, "{d:?}");
+        let d = pool_rejection_step(PoolCallKind::JobCommand, 3, 0, 60_000, 0, 1_000);
+        assert_eq!(d.action, RetryAction::Retry);
+        assert!(d.delay_ms > 0, "{d:?}");
     }
 }
