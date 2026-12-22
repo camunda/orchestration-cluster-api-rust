@@ -2230,7 +2230,7 @@ impl CamundaClient {
         params: camunda_orchestration_api_client::apis::probe_api::CreateProbeParams,
     ) -> Result<models::ProbeResult> {
         let params = inject_default_tenant_create_probe(params, self.config());
-        self.guarded(|| {
+        self.guarded_awaiting(|| {
             let params = params.clone();
             async move {
                 let cfg = self.configuration().await?;

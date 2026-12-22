@@ -19,6 +19,7 @@ use super::eventual::ConsistencyOptions;
 use super::falcon::{FalconCaps, FalconLinkConfig, FalconProducer};
 use super::job_worker::{Job, JobAction, JobWorker, JobWorkerConfig, JobWorkerHandle};
 use super::random::{self, Random};
+use super::transport_pool::{self, TransportPool, TransportPoolStats};
 use super::{retry, tls};
 
 /// Lazily-resolved nanobpmn command-stream state, shared across client clones.
@@ -259,7 +260,20 @@ impl AuthBackoffGate {
 pub struct CamundaClient {
     config: CamundaConfig,
     auth: Authentication,
+    /// The HTTP client handed out by [`configuration`](Self::configuration) and used for
+    /// token requests: not admitted through the transport pool.
     http: reqwest::Client,
+    /// The transport pool (decision `transport.pool-overflow`): one per client, shared by
+    /// its clones.
+    pool: Arc<TransportPool>,
+    /// The probe-answer pool: a second, small pool with its own connections, so an
+    /// answer always progresses while pending probe creations fill `pool`.
+    answer_pool: Arc<TransportPool>,
+    /// The awaiting-create pool, sized like `pool` with its own connections: a REST
+    /// `create_process_instance` with `await_completion` holds its admission until the
+    /// instance finishes, while the same client's workers need `pool` to activate and
+    /// complete the jobs it waits on.
+    await_pool: Arc<TransportPool>,
     user_agent: String,
     bp: Arc<BackpressureManager>,
     workers: Arc<std::sync::Mutex<Vec<JobWorkerHandle>>>,
@@ -362,6 +376,16 @@ impl CamundaClient {
             config.retry_initiation_backpressure = retry;
         }
         let observes_redirects = options.http_client.is_none();
+        let clock = options.clock.unwrap_or_else(clock::live_clock);
+        let pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
+        let await_pool = Arc::new(TransportPool::new(&config.transport_pool, clock.clone()));
+        let answer_pool = Arc::new(TransportPool::new(
+            &super::config::TransportPoolConfig {
+                max_in_flight: transport_pool::ANSWER_POOL_MAX_IN_FLIGHT,
+                ..config.transport_pool
+            },
+            clock.clone(),
+        ));
         // The Falcon command-stream connector must apply the same TLS policy as REST, so
         // it is built here from the material the REST client was built from (read once:
         // a later rotation of the files cannot split the two transports). A
@@ -374,19 +398,46 @@ impl CamundaClient {
                     &tls::TlsMaterial::default(),
                 )
                 .filter(|t| !t.is_tls());
+                // Calls are still admitted through the pools; the caller's client decides
+                // its own connections.
+                pool.set_wire_client(client.clone());
+                answer_pool.set_wire_client(client.clone());
+                await_pool.set_wire_client(client.clone());
                 (client, falcon_tls)
             }
             None => {
                 let material = tls::TlsMaterial::resolve(&config.tls)?;
-                let http = tls::apply_material(
-                    bearer_default_headers(
-                        reqwest::Client::builder().redirect(observed_redirect_policy()),
-                        &config,
-                    )?,
-                    &material,
-                )?
-                .build()
-                .map_err(CamundaError::Network)?;
+                let builder = |same_origin_only: bool| -> Result<reqwest::ClientBuilder> {
+                    tls::apply_material(
+                        bearer_default_headers(
+                            // HTTP/1.1 only: the transport pool counts one call per
+                            // connection, so another crate in the build enabling reqwest's
+                            // `http2` feature must not multiplex calls onto one socket.
+                            reqwest::Client::builder()
+                                .http1_only()
+                                .redirect(observed_redirect_policy(same_origin_only)),
+                            &config,
+                        )?,
+                        &material,
+                    )
+                };
+                let http = builder(false)?.build().map_err(CamundaError::Network)?;
+                // Sized from the in-flight cap (one HTTP/1.1 connection per call on the
+                // wire), never from a library default; idle connections are kept alive
+                // and reused, and a new one opens only when the pool grants it.
+                for p in [&pool, &answer_pool, &await_pool] {
+                    // Same-origin redirects only: the pool counts this client's connections
+                    // to one origin, and the HTTP library keys its idle connections by
+                    // origin, so a socket to another origin would go uncounted (or wait for
+                    // a connection that can never serve it).
+                    p.set_wire_client(
+                        builder(true)?
+                            .pool_max_idle_per_host(p.max_connections() as usize)
+                            .connector_layer(p.connect_gate())
+                            .build()
+                            .map_err(CamundaError::Network)?,
+                    );
+                }
                 let falcon_tls = if config.falcon {
                     super::falcon::FalconTls::for_address(&config.rest_address, &material)
                 } else {
@@ -395,7 +446,6 @@ impl CamundaClient {
                 (http, falcon_tls)
             }
         };
-        let clock = options.clock.unwrap_or_else(clock::live_clock);
         let auth = Authentication::from_config(&config, http.clone(), clock.clone());
         let auth_backoff = Arc::new(AuthBackoffGate::new(clock.now()));
         let initiation_limit =
@@ -412,6 +462,9 @@ impl CamundaClient {
             config,
             auth,
             http,
+            pool,
+            answer_pool,
+            await_pool,
             user_agent: format!(
                 "camunda-orchestration-sdk-rust/{}",
                 env!("CARGO_PKG_VERSION")
@@ -513,7 +566,27 @@ impl CamundaClient {
     ///
     /// Drain operations (job completion / failure / BPMN error) bypass this gate so that
     /// in-flight work can always be drained even while the cluster is shedding new load.
-    pub(crate) async fn guarded<T, F, Fut>(&self, op: F) -> Result<T>
+    pub(crate) async fn guarded<T: 'static, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.guarded_on(&self.pool, op).await
+    }
+
+    /// [`Self::guarded`] for a call that holds its admission until other calls on this
+    /// client finish (`create_probe` waits for its probe to be activated and answered):
+    /// it is admitted through the awaiting pool, so it cannot fill the main pool those
+    /// calls need, also at a cap of 1.
+    pub(crate) async fn guarded_awaiting<T: 'static, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.guarded_on(&self.await_pool, op).await
+    }
+
+    async fn guarded_on<T: 'static, F, Fut>(&self, pool: &Arc<TransportPool>, op: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -523,7 +596,7 @@ impl CamundaClient {
             &self.config.retry,
             self.clock.as_ref(),
             self.random.as_ref(),
-            &op,
+            &|| Self::admit_on(pool, op()),
         )
         .await;
         match &result {
@@ -541,7 +614,7 @@ impl CamundaClient {
     /// the adaptive backpressure gate and [`retry::with_retry_initiating`]: a 429 / 503 is
     /// sent once and fails with [`CamundaError::ServerBackpressure`] unless
     /// [`CamundaConfig::retry_initiation_backpressure`] is on.
-    pub(crate) async fn guarded_initiating<T, F, Fut>(&self, op: F) -> Result<T>
+    pub(crate) async fn guarded_initiating<T: 'static, F, Fut>(&self, op: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -553,7 +626,7 @@ impl CamundaClient {
             self.clock.as_ref(),
             self.random.as_ref(),
             self.config.retry_initiation_backpressure,
-            &op,
+            &|| self.on_wire(op()),
         )
         .await;
         match &result {
@@ -644,12 +717,12 @@ impl CamundaClient {
     /// retry after a lost 5xx/network response would apply the effect twice. Backpressure
     /// accounting and auth/backpressure error classification are preserved; only the retry
     /// loop is skipped.
-    pub(crate) async fn guarded_once<T, Fut>(&self, op: Fut) -> Result<T>
+    pub(crate) async fn guarded_once<T: 'static, Fut>(&self, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
         let _permit = self.bp.acquire_guard().await?;
-        let result = op.await;
+        let result = self.on_wire(op).await;
         match &result {
             Ok(_) => {
                 self.record_request_ok();
@@ -666,7 +739,7 @@ impl CamundaClient {
     /// poll loop has already waited its own `activate.error-backoff` delay.
     /// Without `skip_backoff` it behaves exactly like `guarded_once`.
     #[cfg(test)]
-    async fn guarded_activation<T, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
+    async fn guarded_activation<T: 'static, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
@@ -689,7 +762,7 @@ impl CamundaClient {
     /// permit never dispatches on admission that went stale while it waited. A denied
     /// probe releases the permit and returns [`Activation::AuthHeld`] without running `op`.
     #[cfg(test)]
-    async fn admitted_activation<T, Fut>(
+    async fn admitted_activation<T: 'static, Fut>(
         &self,
         skip_backoff: bool,
         auth_probe: bool,
@@ -704,9 +777,10 @@ impl CamundaClient {
 
     /// [`admitted_activation`](Self::admitted_activation) whose permit wait ends early
     /// when `abandon` resolves first, returning [`Activation::Abandoned`] without sending.
-    /// Only the wait *before* the request is sent races `abandon`: once admitted, `op`
-    /// always runs to completion, since a sent activation may already have activated jobs.
-    async fn admitted_activation_or_abandon<T, Fut, A>(
+    /// Only the waits *before* the request starts (the backpressure permit and the transport
+    /// admission) race `abandon`: once the request starts, it always runs to completion,
+    /// since a sent activation may already have activated jobs.
+    async fn admitted_activation_or_abandon<T: 'static, Fut, A>(
         &self,
         skip_backoff: bool,
         auth_probe: bool,
@@ -724,45 +798,71 @@ impl CamundaClient {
                 self.bp.acquire_guard().await
             }
         };
+        tokio::pin!(abandon);
         // `biased`: a permit that is already available wins over an abandon signal.
         let permit = tokio::select! {
             biased;
             permit = acquire => permit?,
-            () = abandon => return Ok(Activation::Abandoned),
+            () = abandon.as_mut() => return Ok(Activation::Abandoned),
         };
-        if auth_probe {
-            let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
-            if !probe.probe_allowed {
-                drop(permit);
-                return Ok(Activation::AuthHeld {
-                    wait_ms: probe.wait_ms,
-                });
+        // Set once the request itself starts (its transport admission was granted): from
+        // then on it runs to completion, since a sent activation may have activated jobs.
+        let started = std::sync::atomic::AtomicBool::new(false);
+        // The auth probe and the rejection bookkeeping run inside the transport lease: an
+        // activation queued for transport admission checks the auth window current at
+        // dispatch, and a 401/403 closes the window before the transport slot is freed.
+        let wire = self.on_wire(async {
+            started.store(true, std::sync::atomic::Ordering::Release);
+            if auth_probe {
+                let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
+                if !probe.probe_allowed {
+                    return Ok(Activation::AuthHeld {
+                        wait_ms: probe.wait_ms,
+                    });
+                }
             }
-        }
-        let result = op.await;
-        match &result {
-            Ok(_) => {
+            match op.await {
+                Ok(v) => Ok(Activation::Ran(v)),
+                Err(error)
+                    if auth_probe
+                        && super::job_worker::classify_poll_error(&error)
+                            == super::contract::ActivateErrorClass::Auth =>
+                {
+                    let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
+                    Ok(Activation::Rejected { error, auth })
+                }
+                Err(e) => Err(e),
+            }
+        });
+        tokio::pin!(wire);
+        // The wait for transport admission stays abandonable; the race stops only when the
+        // request itself starts, so a started request is never dropped.
+        let outcome = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(out) = std::future::Future::poll(wire.as_mut(), cx) {
+                return std::task::Poll::Ready(Some(out));
+            }
+            if !started.load(std::sync::atomic::Ordering::Acquire)
+                && std::future::Future::poll(abandon.as_mut(), cx).is_ready()
+            {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let Some(outcome) = outcome else {
+            drop(permit);
+            return Ok(Activation::Abandoned);
+        };
+        match &outcome {
+            Ok(Activation::Ran(_)) => {
                 self.record_request_ok();
                 self.bp.record_healthy_hint();
             }
             Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
+            _ => {}
         }
-        match result {
-            Ok(v) => Ok(Activation::Ran(v)),
-            Err(error)
-                if auth_probe
-                    && super::job_worker::classify_poll_error(&error)
-                        == super::contract::ActivateErrorClass::Auth =>
-            {
-                // Record the rejection while still holding the permit, so no activation
-                // queued behind it can be admitted on the stale (open) window.
-                let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
-                drop(permit);
-                Ok(Activation::Rejected { error, auth })
-            }
-            Err(e) => Err(e),
-        }
+        drop(permit);
+        outcome
     }
 
     /// Run a job command (complete / fail / throw error) under the job-command retry rule
@@ -786,6 +886,35 @@ impl CamundaClient {
             policy,
             op,
         )
+        .await
+    }
+
+    /// [`job_command`](Self::job_command) for a REST command: each attempt is admitted
+    /// through the transport pool. Command-stream (WebSocket) commands use
+    /// `job_command` directly and never take a REST slot.
+    pub(crate) async fn rest_job_command<F, Fut>(
+        &self,
+        job_key: &str,
+        policy: retry::JobCommandPolicy,
+        mut op: F,
+    ) -> retry::JobCommandOutcome
+    where
+        F: FnMut(retry::SendCutoff) -> Fut,
+        Fut: std::future::Future<Output = Result<retry::Attempt>>,
+    {
+        // A lease-bound retry must never go out past its cut-off, also not on a kept-alive
+        // connection returned to the idle pool after it: the send is dropped there.
+        self.job_command(job_key, policy, |cutoff| {
+            // Boxed: the attempt future is large, and nesting it inline overflows the stack
+            // of a debug-build worker task.
+            let attempt = Box::pin(op(cutoff));
+            self.on_wire(async move {
+                match transport_pool::until_send_cutoff(attempt).await {
+                    Ok(attempt) => attempt,
+                    Err(transport_pool::PastSendCutoff) => Ok(retry::Attempt::PastCutoff),
+                }
+            })
+        })
         .await
     }
 
@@ -828,7 +957,46 @@ impl CamundaClient {
             api_key: None,
         };
         self.auth.apply(&mut cfg).await?;
+        // Inside an admitted call the request is ready for the wire now: it goes on the
+        // pooled client, and its queued time ends here.
+        if let Some(client) = transport_pool::wire_client(self.clock.as_ref()) {
+            cfg.client = client;
+        }
         Ok(cfg)
+    }
+
+    /// A snapshot of this client's HTTP transport pool: the in-flight cap, calls and
+    /// connections in use, reconnects, and the last call's `queued_ms` / `server_ms`.
+    pub fn transport_pool_stats(&self) -> TransportPoolStats {
+        self.pool.stats()
+    }
+
+    /// Run one REST call (one attempt) under the transport pool. A call that returns a
+    /// streaming [`reqwest::Response`] keeps its admission until the body is done.
+    async fn on_wire<T: 'static, Fut>(&self, call: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        Self::admit_on(&self.pool, call).await
+    }
+
+    async fn admit_on<T: 'static, Fut>(pool: &Arc<TransportPool>, call: Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        pool.admit(async {
+            let mut out = Some(call.await);
+            if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+                .downcast_mut::<Option<Result<reqwest::Response>>>()
+            {
+                *slot = match slot.take() {
+                    Some(Ok(response)) => Some(Ok(transport_pool::hold_until_body_done(response))),
+                    other => other,
+                };
+            }
+            out.expect("the call's result is put back")
+        })
+        .await?
     }
 
     // --- Ergonomic operation wrappers ---------------------------------------
@@ -870,19 +1038,27 @@ impl CamundaClient {
         if !self.config.falcon {
             return None;
         }
+        // Discovery is a REST call (`GET /topology`): it goes through the transport pool
+        // on the pooled client like any other. A rejection at the cap is not cached, so a
+        // later call probes again.
         self.falcon
             .caps
-            .get_or_init(|| async {
-                super::falcon::detect(
-                    &self.config.rest_address,
-                    self.config.rest_address_exact,
-                    &self.http,
-                    self.auth.static_bearer_token(),
-                    self.falcon_tls.clone(),
-                )
-                .await
+            .get_or_try_init(|| {
+                self.pool.admit(async {
+                    let client = transport_pool::wire_client(self.clock.as_ref())
+                        .unwrap_or_else(|| self.http.clone());
+                    super::falcon::detect(
+                        &self.config.rest_address,
+                        self.config.rest_address_exact,
+                        &client,
+                        self.auth.static_bearer_token(),
+                        self.falcon_tls.clone(),
+                    )
+                    .await
+                })
             })
             .await
+            .ok()?
             .as_ref()
     }
 
@@ -946,6 +1122,14 @@ impl CamundaClient {
             .retry_initiation_backpressure
             .unwrap_or(self.config.retry_initiation_backpressure);
         let instruction = self.inject_instance_tenant(instruction);
+        // An awaiting create holds its REST admission until the instance finishes, so it is
+        // admitted through its own pool: the jobs it waits on are activated and completed
+        // through `pool`, which it must not fill (also at a cap of 1).
+        let rest_pool = if awaits_completion(&instruction) {
+            &self.await_pool
+        } else {
+            &self.pool
+        };
         let _slot = self.admit_initiation().await?;
 
         // Each attempt goes over the Falcon command stream when the gateway advertises it,
@@ -971,23 +1155,28 @@ impl CamundaClient {
                         }
                     }
                     let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
-                    // Preparing (e.g. fetching an OAuth token) never sends the create.
-                    let cfg = self.configuration().await.map_err(F::NotSent)?;
-                    let params = process_instance_api::CreateProcessInstanceParams {
-                        process_instance_creation_instruction: instruction,
-                    };
-                    let (result, redirected) = observe_redirects(
-                        process_instance_api::create_process_instance(&cfg, params),
-                    )
-                    .await;
-                    result.map_err(|e| F::Dispatched {
-                        err: e.into(),
-                        pre_dispatch_known: self.observes_redirects && !redirected,
-                        // A caller-supplied client cannot report redirects, so a
-                        // not-applied status may have come from a redirect target after the
-                        // POST was sent: fail closed and treat it as redirected.
-                        redirected: redirected || !self.observes_redirects,
-                    })
+                    rest_pool
+                        .admit(async {
+                            // Preparing (e.g. fetching an OAuth token) never sends the create.
+                            let cfg = self.configuration().await.map_err(F::NotSent)?;
+                            let params = process_instance_api::CreateProcessInstanceParams {
+                                process_instance_creation_instruction: instruction,
+                            };
+                            let (result, redirected) = observe_redirects(
+                                process_instance_api::create_process_instance(&cfg, params),
+                            )
+                            .await;
+                            result.map_err(|e| F::Dispatched {
+                                err: e.into(),
+                                pre_dispatch_known: self.observes_redirects && !redirected,
+                                // A caller-supplied client cannot report redirects, so a
+                                // not-applied status may have come from a redirect target after the
+                                // POST was sent: fail closed and treat it as redirected.
+                                redirected: redirected || !self.observes_redirects,
+                            })
+                        })
+                        .await
+                        .map_err(F::NotSent)?
                 }
             },
         )
@@ -1144,11 +1333,15 @@ impl CamundaClient {
         &self,
         process_instance_key: &str,
     ) -> Result<models::ProcessInstanceResult> {
-        let cfg = self.configuration().await?;
-        let params = process_instance_api::GetProcessInstanceParams {
-            process_instance_key: process_instance_key.to_string(),
-        };
-        let out = process_instance_api::get_process_instance(&cfg, params).await?;
+        let out = self
+            .on_wire(async {
+                let cfg = self.configuration().await?;
+                let params = process_instance_api::GetProcessInstanceParams {
+                    process_instance_key: process_instance_key.to_string(),
+                };
+                Ok(process_instance_api::get_process_instance(&cfg, params).await?)
+            })
+            .await?;
         self.record_request_ok();
         Ok(out)
     }
@@ -1607,7 +1800,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1673,7 +1866,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1740,7 +1933,7 @@ impl CamundaClient {
         policy: retry::JobCommandPolicy,
         pending: Option<&super::command_ledger::PendingCommand>,
     ) -> retry::JobCommandOutcome {
-        self.job_command(job_key, policy, |cutoff| {
+        self.rest_job_command(job_key, policy, |cutoff| {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1781,8 +1974,13 @@ impl CamundaClient {
     /// creations and activation long polls hold permits; queued behind them, an answer could
     /// miss its probe's deadline and be rejected with a 404.
     pub async fn answer_probe(&self, params: probe_api::AnswerProbeParams) -> Result<()> {
-        let cfg = self.configuration().await?;
-        probe_api::answer_probe(&cfg, params).await?;
+        // Admitted through the answer pool: pending `create_probe` calls holding every
+        // slot of the main pool wait for these answers.
+        Self::admit_on(&self.answer_pool, async {
+            let cfg = self.configuration().await?;
+            Ok(probe_api::answer_probe(&cfg, params).await?)
+        })
+        .await?;
         self.record_request_ok();
         Ok(())
     }
@@ -1949,16 +2147,35 @@ tokio::task_local! {
 }
 
 /// reqwest's default redirect policy (at most 10 hops), which also reports each followed
-/// redirect to the running [`observe_redirects`] scope.
-fn observed_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+/// redirect to the running [`observe_redirects`] scope. With `same_origin_only` (the
+/// transport pool's clients), a redirect to another scheme, host or port is not followed:
+/// the request fails instead, after its first hop was sent.
+fn observed_redirect_policy(same_origin_only: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         let _ = REDIRECTED.try_with(|r| r.set(true));
-        if attempt.previous().len() > 10 {
+        let cross_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() != attempt.url().origin());
+        if same_origin_only && cross_origin {
+            attempt.error("cross-origin redirect not followed by the transport pool's client")
+        } else if attempt.previous().len() > 10 {
             attempt.error("too many redirects")
         } else {
             attempt.follow()
         }
     })
+}
+
+/// Whether a create waits for the process instance to finish before it answers.
+fn awaits_completion(instruction: &models::ProcessInstanceCreationInstruction) -> bool {
+    use models::ProcessInstanceCreationInstruction as I;
+    match instruction {
+        I::ProcessInstanceCreationInstructionById(b) => b.await_completion,
+        I::ProcessInstanceCreationInstructionByKey(b) => b.await_completion,
+        I::ProcessInstanceCreationInstructionByVersionTag(b) => b.await_completion,
+    }
+    .unwrap_or(false)
 }
 
 /// Run `fut` (one request), returning its output and whether a redirect was followed.
@@ -2130,6 +2347,239 @@ fn settle_pending(
 
 #[cfg(test)]
 mod tests {
+    /// A lease-bound job-command retry admitted while the pool is at capacity waits for a
+    /// connection; its cut-off passes before the kept-alive connection it waits for returns
+    /// to the idle pool. The retry must never reach the server and ends as past its cut-off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_bound_retry_is_never_sent_on_a_connection_returned_after_its_cutoff() {
+        // Deterministic: no real sleeps. The server holds each response until the test lets
+        // it go, and the client runs on a manual clock, so the cut-off passes exactly when
+        // the retry waits for a connection, never because the host was slow.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let retried = Arc::new(AtomicUsize::new(0));
+        // The two setup calls are answered only once both arrived: two connections open.
+        let setup = Arc::new(tokio::sync::Barrier::new(2));
+        // `/slow` is answered only once released, after the retry's outcome is known.
+        let slow_seen = Arc::new(tokio::sync::Notify::new());
+        let (release_slow, slow_released) = tokio::sync::watch::channel(false);
+        let (r, setup2, seen2) = (retried.clone(), setup.clone(), slow_seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (r, setup, seen) = (r.clone(), setup2.clone(), seen2.clone());
+                let mut released = slow_released.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        buf.drain(..end);
+                        let path = head
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.rsplit('/').next())
+                            .map(|p| format!("/{p}"))
+                            .unwrap_or_default();
+                        match path.as_str() {
+                            "/retry" => {
+                                r.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "/close" | "/open" => {
+                                setup.wait().await;
+                            }
+                            "/slow" => {
+                                seen.notify_one();
+                                let _ = released.wait_for(|r| *r).await;
+                            }
+                            _ => {}
+                        }
+                        let close = path == "/close";
+                        let conn = if close { "close" } else { "keep-alive" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() || close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let clock = Arc::new(super::clock::ManualClock::new());
+        let client = super::CamundaClient::new(
+            super::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", &base)
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "off")
+                .with("CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", "2")
+                .with("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", "1")
+                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "1")
+                .with_clock(clock.clone()),
+        )
+        .unwrap();
+        let wall_ms = {
+            let clock = clock.clone();
+            move || {
+                i64::try_from(
+                    clock
+                        .now_wall()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap()
+            }
+        };
+        let get = |client: super::CamundaClient, path: &'static str| async move {
+            let url = format!("{}{path}", client.config.rest_address.trim_end_matches('/'));
+            client
+                .on_wire(async {
+                    let cfg = client.configuration().await?;
+                    cfg.client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map(|_| ())
+                        .map_err(super::CamundaError::Network)
+                })
+                .await
+        };
+        // Two connections: the pool counts both, but one closes after its response.
+        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/open"));
+        a.unwrap();
+        b.unwrap();
+        // A long call holds the live connection: the pool is at capacity on the wire. Wait
+        // until the server has it, so the retry cannot take that connection first.
+        let seen = slow_seen.notified();
+        let long = tokio::spawn(get(client.clone(), "/slow"));
+        seen.await;
+        let policy = super::retry::JobCommandPolicy {
+            kind: super::retry::JobCommandKind::Fail,
+            fenced: false,
+            retry: super::JobCommandRetryConfig {
+                unfenced_fail_and_error: super::UnfencedFailAndError::WithinLease,
+                lease_margin_ms: 0,
+            },
+            deadline_ms: Some(wall_ms() + 60_000),
+        };
+        let attempts = AtomicUsize::new(0);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.rest_job_command("1", policy, |_cutoff| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                let (client, wall_ms) = (client.clone(), wall_ms.clone());
+                async move {
+                    if n == 0 {
+                        // The first attempt's outcome is unknown: the next is lease-bound.
+                        return Ok(super::retry::Attempt::Unknown(
+                            super::CamundaError::Validation("unknown".into()),
+                        ));
+                    }
+                    // The retry's cut-off falls 50ms ahead on the manual clock; the slow
+                    // call returns its kept-alive connection only after the outcome.
+                    super::transport_pool::bind_send_cutoff(wall_ms() + 50);
+                    let cfg = client.configuration().await?;
+                    let url = format!("{}/retry", client.config.rest_address.trim_end_matches('/'));
+                    cfg.client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(super::CamundaError::Network)?;
+                    Ok(super::retry::Attempt::Sent)
+                }
+            }),
+        )
+        .await
+        .expect("the cut-off ends the retry");
+        assert!(
+            matches!(outcome, super::retry::JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+        // Now return the kept-alive connection to the idle pool, after the cut-off.
+        release_slow.send(true).unwrap();
+        long.await.unwrap().unwrap();
+        // A later call goes out on that connection; the retry never does.
+        get(client.clone(), "/ok").await.unwrap();
+        assert_eq!(retried.load(Ordering::SeqCst), 0, "the retry was sent");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A failed streaming call (`Result<reqwest::Response>` that is an `Err`) must come back
+    /// to the caller as its error, not panic while the response is wrapped.
+    #[tokio::test]
+    async fn admit_on_returns_a_failed_streaming_call_as_its_error() {
+        let pool = std::sync::Arc::new(super::TransportPool::new(
+            &super::super::config::TransportPoolConfig {
+                max_in_flight: 1,
+                overflow: super::super::config::PoolOverflow::FailFast,
+                max_wait_ms: 0,
+            },
+            super::clock::live_clock(),
+        ));
+        let out: super::Result<reqwest::Response> = super::CamundaClient::admit_on(&pool, async {
+            Err(crate::runtime::errors::CamundaError::Validation(
+                "boom".into(),
+            ))
+        })
+        .await;
+        assert!(matches!(
+            out,
+            Err(crate::runtime::errors::CamundaError::Validation(m)) if m == "boom"
+        ));
+        assert_eq!(pool.stats().in_flight, 0);
+    }
+
+    /// A streaming call releases its admission once its body is read to the end, while the
+    /// caller still holds the response.
+    #[tokio::test]
+    async fn a_streaming_call_releases_its_admission_when_its_body_is_read_while_kept() {
+        let pool = std::sync::Arc::new(super::TransportPool::new(
+            &super::super::config::TransportPoolConfig {
+                max_in_flight: 1,
+                overflow: super::super::config::PoolOverflow::FailFast,
+                max_wait_ms: 0,
+            },
+            super::clock::live_clock(),
+        ));
+        let mut response: reqwest::Response = super::CamundaClient::admit_on(&pool, async {
+            Ok(reqwest::Response::from(http::Response::new(
+                reqwest::Body::from("payload"),
+            )))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pool.stats().in_flight,
+            1,
+            "the unread body holds the admission"
+        );
+        let mut read = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            read.extend_from_slice(&chunk);
+        }
+        assert_eq!(read, b"payload");
+        assert_eq!(
+            pool.stats().in_flight,
+            0,
+            "a fully read body released its admission"
+        );
+        drop(response);
+        assert_eq!(pool.stats().in_flight, 0);
+    }
+
     #[cfg(feature = "rustls")]
     fn self_signed_ca_pem() -> String {
         rcgen::generate_simple_self_signed(vec!["localhost".into()])
@@ -2838,6 +3288,102 @@ mod tests {
         .await
         .expect("the abandoned wait must not leak a permit");
         assert!(again.is_ok());
+    }
+
+    #[tokio::test]
+    async fn activation_transport_admission_wait_is_abandonable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let client = client_with_tenant(None);
+        // Fill the transport pool: the activation queues for transport admission.
+        let cap = client.transport_pool_stats().max_in_flight;
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let mut holders = Vec::new();
+        for _ in 0..cap {
+            let (c, mut rx) = (client.clone(), release_rx.clone());
+            holders.push(tokio::spawn(async move {
+                c.on_wire(async move {
+                    let _ = rx.wait_for(|r| *r).await;
+                    Ok::<(), CamundaError>(())
+                })
+                .await
+            }));
+        }
+        while client.transport_pool_stats().in_flight < cap {
+            tokio::task::yield_now().await;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let (c2, ran2) = (client.clone(), ran.clone());
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation_or_abandon(
+                true,
+                false,
+                async move {
+                    let _ = rx.await;
+                },
+                async move {
+                    ran2.store(true, Ordering::SeqCst);
+                    Ok::<u8, CamundaError>(7)
+                },
+            )
+            .await
+        });
+        while client.transport_pool_stats().waited == 0 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(()).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .expect("the abandon ends the transport admission wait")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::Abandoned));
+        assert!(!ran.load(Ordering::SeqCst));
+        release_tx.send(true).unwrap();
+        for h in holders {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(client.transport_pool_stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn a_started_activation_is_not_dropped_by_abandon() {
+        let client = client_with_tenant(None);
+        let (abandon_tx, abandon_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation_or_abandon(
+                true,
+                false,
+                async move {
+                    let _ = abandon_rx.await;
+                },
+                async move {
+                    // The request has started: the abandon fires while it runs.
+                    abandon_tx.send(()).unwrap();
+                    let _ = go_rx.await;
+                    Ok::<u8, CamundaError>(7)
+                },
+            )
+            .await
+        });
+        while client.transport_pool_stats().in_flight == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        go_tx.send(()).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(out, Activation::Ran(7)),
+            "a started request was dropped"
+        );
     }
 
     #[tokio::test]

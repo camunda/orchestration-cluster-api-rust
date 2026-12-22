@@ -20,3 +20,4 @@ mod present_when_generated;
 pub mod random;
 pub mod retry;
 pub mod tls;
+pub mod transport_pool;

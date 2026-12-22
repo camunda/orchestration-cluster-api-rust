@@ -18,6 +18,12 @@ added here without being replayed. `traces/defaults.json` has no steps: it is re
 SDK does not match yet listed in `DEFAULTS_EXCEPTIONS` (tracked in
 https://github.com/camunda/orchestration-cluster-api-rust/issues/403).
 
+Exception: `traces/transport_pool.json` is copied verbatim from the newer commit
+`e48c2eacecb70a3456a76e76c817c9a31686a2fd` (the transport pool machine, decision
+`transport.pool-overflow`, from
+[orchestration-cluster-api-ada#108](https://github.com/camunda/orchestration-cluster-api-ada/issues/108);
+[#401](https://github.com/camunda/orchestration-cluster-api-rust/issues/401)).
+
 To update: fetch the same paths at a newer upstream commit (the repo is private, e.g.
 `gh api -H "Accept: application/vnd.github.raw" repos/camunda/orchestration-cluster-api-ada/contents/spec/traces/<f>?ref=<sha>`),
 update the SHA above, and fix the kernel until the replay passes. Never edit the JSON by hand.

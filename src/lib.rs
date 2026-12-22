@@ -36,7 +36,8 @@ pub use runtime::client::{CamundaClient, CamundaOptions, CreateProcessInstanceOp
 pub use runtime::clock::{live_clock, Clock, ClockController, EngineClock, LiveClock};
 pub use runtime::config::{
     CamundaConfig, InitiationLimitConfig, InitiationOverflow, JobCommandRetryConfig, LogLevel,
-    RetryConfig, TlsConfig, UnfencedFailAndError, WorkerDefaults,
+    PoolOverflow, RetryConfig, TlsConfig, TransportPoolConfig, UnfencedFailAndError,
+    WorkerDefaults,
 };
 pub use runtime::errors::{CamundaError, Result};
 pub use runtime::eventual::ConsistencyOptions;
@@ -49,6 +50,7 @@ pub use runtime::job_worker::{
     JobWorkerConfig, JobWorkerHandle, ReadyCallback,
 };
 pub use runtime::random::{LiveRandom, Random, SeededRandom};
+pub use runtime::transport_pool::TransportPoolStats;
 
 /// Eventual-consistency polling helpers ([`ConsistencyOptions`]).
 pub use runtime::eventual;

@@ -300,8 +300,18 @@ pub(crate) struct SendCutoff {
 
 impl SendCutoff {
     /// Whether the cut-off has passed: the attempt must not be sent.
+    ///
+    /// When it has not, the cut-off is bound to the current admitted REST call, so a wait
+    /// for a connection after this check cannot carry the request past it either.
     pub(crate) fn passed(&self, clock: &dyn Clock) -> bool {
-        self.stop_ms.is_some_and(|stop| wall_millis(clock) >= stop)
+        let Some(stop) = self.stop_ms else {
+            return false;
+        };
+        if wall_millis(clock) >= stop {
+            return true;
+        }
+        super::transport_pool::bind_send_cutoff(stop);
+        false
     }
 }
 
