@@ -1195,6 +1195,11 @@ pub(crate) struct CreditHold {
 }
 
 impl CreditHold {
+    /// The number of credits this hold still covers.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
     /// Split one credit off this hold, for one dispatched job.
     pub(crate) fn split_one(&mut self) -> CreditHold {
         let one = self.count.min(1);
@@ -1441,11 +1446,14 @@ impl FalconStreamWorker {
     /// a REST job in flight is never doubled by a pushed one. Taken under the writer lock,
     /// so a concurrent (re)subscribe snapshot either counts it or precedes it.
     ///
+    /// The hold covers at most the credits not already outstanding, so it may be smaller
+    /// than `n` (even empty); the caller activates no more jobs than it holds.
+    ///
     /// Returns `None` (reserving nothing) when a re-probe has already reconnected: the
     /// subscribe snapshot then gave the gateway these credits, so REST must not activate
     /// against them. The caller releases its slots and hands back to push dispatch.
     pub(crate) fn try_hold_credits(&self, n: u32) -> Option<CreditHold> {
-        {
+        let n = {
             // A reconnect clears `rest_only` before it takes this lock to publish the writer
             // and snapshot the window, so seeing REST-only here means the snapshot follows
             // (and counts) this reservation.
@@ -1453,10 +1461,15 @@ impl FalconStreamWorker {
             if !self.link.is_rest_only() {
                 return None;
             }
+            // Bounded by the credits still free: a delivery buffered by a brief reconnect
+            // holds a credit (but no worker slot), so slots alone would over-reserve.
+            let free = u32::try_from(self.credits.subscribe_credits()).unwrap_or(u32::MAX);
+            let n = n.min(free);
             self.credits
                 .outstanding
                 .fetch_add(i64::from(n), Ordering::SeqCst);
-        }
+            n
+        };
         Some(self.adopt_credits(n))
     }
 
