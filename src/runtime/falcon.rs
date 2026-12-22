@@ -502,6 +502,34 @@ type ConnectHook = Box<dyn Fn(&mpsc::UnboundedSender<Message>) + Send + Sync>;
 /// Called on every disconnect — used to fail in-flight waiters promptly.
 type DisconnectHook = Box<dyn Fn() + Send + Sync>;
 
+/// Reconnect / failover policy of a Falcon link, fed to the `falconLink` kernel
+/// ([`crate::runtime::contract`]'s `FalconLink`). The defaults are the Ada contract's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FalconLinkConfig {
+    /// First reconnect backoff (doubles per failure).
+    pub reconnect_base_ms: u64,
+    /// Reconnect backoff ceiling.
+    pub reconnect_cap_ms: u64,
+    /// Consecutive failed reconnects before giving up on the link.
+    pub max_failures: u32,
+    /// After giving up, wait this long and probe again (0: never).
+    pub reprobe_ms: u64,
+    /// A link up this long counts as stable: the failure streak and backoff reset.
+    pub min_up_ms: u64,
+}
+
+impl Default for FalconLinkConfig {
+    fn default() -> Self {
+        FalconLinkConfig {
+            reconnect_base_ms: 250,
+            reconnect_cap_ms: 30_000,
+            max_failures: 6,
+            reprobe_ms: 30_000,
+            min_up_ms: 5_000,
+        }
+    }
+}
+
 /// Hooks the [`SupervisedLink`] supervisor invokes across the connection lifecycle.
 struct LinkHooks {
     on_frame: FrameHook,
@@ -525,6 +553,8 @@ struct LinkInner {
     bearer: Option<String>,
     /// TLS connector for `wss://` endpoints.
     tls: FalconTls,
+    /// Reconnect / give-up policy.
+    policy: FalconLinkConfig,
 }
 
 /// A command-stream link that transparently fails over across a directory of nodes.
@@ -558,6 +588,7 @@ impl SupervisedLink {
             random,
             bearer,
             tls,
+            policy: FalconLinkConfig::default(),
         });
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let sup = inner.clone();
@@ -616,6 +647,21 @@ fn pick_endpoint<'a>(endpoints: &'a [String], avoid: Option<&str>, u: f64) -> &'
 
 /// The reconnect loop. Runs until the process ends (the link lives for the client's life).
 async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::Sender<Result<()>>) {
+    use crate::runtime::contract::{FalconLink, LinkAction, LinkEvent};
+    // Falcon is deliberately still on real time (see the sleep below): the kernel's clock
+    // is milliseconds since the supervisor started.
+    #[allow(clippy::disallowed_methods)]
+    let t0 = std::time::Instant::now();
+    let now_ms = move || t0.elapsed().as_millis() as u64;
+    let p = inner.policy;
+    let mut kernel = FalconLink::new(
+        p.reconnect_base_ms,
+        p.reconnect_cap_ms,
+        p.max_failures,
+        p.reprobe_ms,
+        p.min_up_ms,
+        now_ms(),
+    );
     let mut idle = link_idle(DEFAULT_HEARTBEAT_MS);
     let mut last_failed: Option<String> = None;
     let mut ready_tx = Some(ready_tx);
@@ -627,8 +673,19 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
             inner.random.next_f64(),
         )
         .to_string();
-        match dial(&url, inner.bearer.as_deref(), &inner.tls).await {
+        let dialed = dial(&url, inner.bearer.as_deref(), &inner.tls).await;
+        let ok = dialed.is_ok();
+        // Probing (first dial or a re-probe after giving up) or Reconnecting.
+        let probing = kernel.phase == crate::runtime::contract::LinkPhase::Probing;
+        let event = match (probing, ok) {
+            (true, true) => LinkEvent::ProbeOk,
+            (true, false) => LinkEvent::ProbeRejected,
+            (false, true) => LinkEvent::ReconnectOk,
+            (false, false) => LinkEvent::ReconnectFailed,
+        };
+        match dialed {
             Ok((tx, mut frames)) => {
+                kernel.step(event, now_ms());
                 {
                     // Publish the writer and run `on_connect` under one writer lock, so a
                     // concurrent `send_settled` either lands before the subscribe snapshot
@@ -651,6 +708,8 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                 loop {
                     match tokio::time::timeout(idle, frames.recv()).await {
                         Ok(Some(frame)) => {
+                            // A link up for `min_up_ms` resets the failure streak.
+                            kernel.step(LinkEvent::Tick, now_ms());
                             match frame.get("type").and_then(Value::as_str) {
                                 // Liveness only: receiving it already reset the idle
                                 // timer above — do not surface it to the client hooks.
@@ -681,6 +740,8 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                 *inner.writer.lock().unwrap() = None;
                 (hooks.on_disconnect)();
                 last_failed = Some(url);
+                kernel.step(LinkEvent::Tick, now_ms());
+                kernel.step(LinkEvent::LinkLost, now_ms());
             }
             Err(e) => {
                 // First-ever connection failed: report so the client falls back to REST.
@@ -689,12 +750,36 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                     return;
                 }
                 last_failed = Some(url);
-                // Falcon is deliberately still on real time: this sleep shares `supervise`
-                // with five `tokio::time::timeout` I/O bounds, and injecting a clock here
-                // means threading one through `LinkInner` and both `start` signatures.
-                // Tracked as its own slice rather than half-converting the module.
-                #[allow(clippy::disallowed_methods)]
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let out = kernel.step(event, now_ms());
+                if out.log_give_up {
+                    tracing::warn!(
+                        failures = p.max_failures,
+                        reprobe_ms = p.reprobe_ms,
+                        "falcon link gave up reconnecting"
+                    );
+                }
+            }
+        }
+
+        // Wait out the kernel's backoff (jittered in [wait_min, wait_max]), then tick it
+        // until it asks to dial again. Rest-only without a re-probe ends the supervisor.
+        loop {
+            if kernel.phase == crate::runtime::contract::LinkPhase::RestOnly
+                && (!kernel.supported || p.reprobe_ms == 0)
+            {
+                return;
+            }
+            let (lo, hi) = (kernel.wait_min_ms, kernel.wait_max_ms);
+            let wait = lo + ((hi.saturating_sub(lo)) as f64 * inner.random.next_f64()) as u64;
+            let waited = now_ms().saturating_sub(kernel.since_ms);
+            // Falcon is deliberately still on real time: this sleep shares `supervise`
+            // with five `tokio::time::timeout` I/O bounds, and injecting a clock here
+            // means threading one through `LinkInner` and both `start` signatures.
+            // Tracked as its own slice rather than half-converting the module.
+            #[allow(clippy::disallowed_methods)]
+            tokio::time::sleep(Duration::from_millis(wait.saturating_sub(waited).max(1))).await;
+            if kernel.step(LinkEvent::Tick, now_ms()).action == LinkAction::Dial {
+                break;
             }
         }
     }
@@ -1550,6 +1635,7 @@ mod tests {
                 random: Arc::new(Fixed(0.0)),
                 bearer: None,
                 tls: FalconTls::plain(),
+                policy: FalconLinkConfig::default(),
             }),
         });
         let credits = Arc::new(DeliveryCredits {
