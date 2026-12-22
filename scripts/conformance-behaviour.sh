@@ -57,11 +57,7 @@ fetch_contract() {
 cd "$CONFORMANCE_DIR"
 [ -d node_modules ] || npm ci --no-audit --no-fund --ignore-scripts
 
-# The runner spawns adapters/rust/target/release/...; honour a redirected target dir.
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  (cd adapters/rust && cargo build --release)
-  mkdir -p adapters/rust/target/release
-  cp "$CARGO_TARGET_DIR/release/conformance-adapter-rust" adapters/rust/target/release/
-fi
-
-npm run conformance -- --rust-path "$ROOT" --phase behaviour --skip-build --contract-dir "$CONTRACT_DIR"
+# The runner symlinks adapters/.rust-sdk, generates the dispatch table, builds the
+# adapter and spawns adapters/rust/target/release/... itself. Unset CARGO_TARGET_DIR
+# (kept for the SDK build above) so that build lands where the runner looks.
+env -u CARGO_TARGET_DIR npm run conformance -- --rust-path "$ROOT" --phase behaviour --skip-build --contract-dir "$CONTRACT_DIR"

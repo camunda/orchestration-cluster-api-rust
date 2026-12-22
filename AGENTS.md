@@ -162,7 +162,8 @@ polling (`eventual_until`), never a sleep.
 behaviour phase against this checkout. It passes the Ada contract's `spec/` with
 `--contract-dir`: without the real traces the runner falls back to stand-ins and skips
 cases such as `poll:auth-rejection-holds-transient-streak`. It builds from the committed
-bundle (`--skip-build`), and copies the adapter binary when `CARGO_TARGET_DIR` is set.
+bundle (`--skip-build`), and runs the runner with `CARGO_TARGET_DIR` unset, so its own adapter build lands in
+`adapters/rust/target/release` where it looks for the binary.
 
 ### README examples are compiled (no drift)
 
