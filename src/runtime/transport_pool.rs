@@ -168,8 +168,9 @@ pub(crate) fn bind_send_cutoff(stop_ms: i64) {
 /// happen while `send` is polled, so nothing can carry the request out after that. A
 /// timer, armed only while the connect is pending, wakes the call at the cut-off. Once a
 /// connection was handed over (the request is ready for the wire and no connect is
-/// pending) the request is on the wire: the timer is dropped, so it never runs (or moves
-/// the clock) while the request awaits its response, and `send` runs to its end. Outside an admitted call, or with no cut-off
+/// pending) the timer is dropped, so it never runs (or moves the clock) while the request
+/// awaits its response. The check is never switched off: if a later poll leaves a connect
+/// pending again, the cut-off applies again. Outside an admitted call, or with no cut-off
 /// bound, it is `send` unchanged.
 pub(crate) async fn until_send_cutoff<F: Future>(
     send: F,
@@ -181,14 +182,11 @@ pub(crate) async fn until_send_cutoff<F: Future>(
     tokio::pin!(send);
     // The timer for the cut-off it was made for; `None` once it fired.
     let mut timer: Option<(i64, Option<Timer<'_>>)> = None;
-    // The request has its connection: the cut-off no longer applies, and its timer is
-    // dropped so it never runs (or moves the clock) while the request awaits its response.
-    let mut handed_over = false;
     std::future::poll_fn(|cx| {
-        if handed_over {
-            return send.as_mut().poll(cx).map(Ok);
-        }
         // The previous poll left the connect pending: drop the send if the cut-off passed.
+        // Checked before every poll, never latched off: a poll that returned pending with no
+        // connect marked (the request looked handed over) does not prove the next poll
+        // will not wait for a connection again.
         if past_cutoff(&lease, clock.as_ref(), cx, &mut timer) {
             lease.connecting.store(false, Ordering::Release);
             return Poll::Ready(Err(PastSendCutoff));
@@ -203,9 +201,10 @@ pub(crate) async fn until_send_cutoff<F: Future>(
                     lease.connecting.store(false, Ordering::Release);
                     return Poll::Ready(Err(PastSendCutoff));
                 }
-            } else if lease.sent_at.lock().unwrap().is_some() {
-                // Ready for the wire and no connect pending: the request has its connection.
-                handed_over = true;
+            } else {
+                // No connect pending: the request has its connection. Drop the timer so it
+                // never runs (or moves the clock) while the request awaits its response; it
+                // is re-armed if a later poll waits for a connection again.
                 timer = None;
             }
         }
@@ -293,6 +292,16 @@ struct GuardedBody {
     guard: Option<ReleaseGuard>,
 }
 
+impl GuardedBody {
+    /// Hold `lease`'s admission until `inner` is done; an already-ended body (e.g. an empty
+    /// one) frees it at once.
+    fn new(inner: reqwest::Body, lease: Arc<Lease>) -> Self {
+        let guard = ReleaseGuard { lease };
+        let guard = (!http_body::Body::is_end_stream(&inner)).then_some(guard);
+        GuardedBody { inner, guard }
+    }
+}
+
 impl http_body::Body for GuardedBody {
     type Data = bytes::Bytes;
     type Error = reqwest::Error;
@@ -302,8 +311,12 @@ impl http_body::Body for GuardedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            // The body is done with its connection: free the admission now.
+        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_))))
+            || (polled.is_ready() && self.inner.is_end_stream())
+        {
+            // The body is done with its connection (it ended, failed, or reports its end
+            // with its last frame): free the admission now, not on a later poll that a
+            // reader who stops at the known length never makes.
             self.guard = None;
         }
         polled
@@ -340,10 +353,7 @@ pub(crate) fn hold_until_body_done(response: reqwest::Response) -> reqwest::Resp
             .into_parts()
     };
     parts.extensions.extend(url_parts.extensions);
-    let body = GuardedBody {
-        inner: body,
-        guard: Some(ReleaseGuard { lease }),
-    };
+    let body = GuardedBody::new(body, lease);
     reqwest::Response::from(http::Response::from_parts(parts, reqwest::Body::wrap(body)))
 }
 
@@ -1266,6 +1276,95 @@ mod tests {
             at_response < start + 50,
             "the cut-off timer moved the clock while the request awaited its response"
         );
+        p.release(&lease);
+    }
+
+    /// A body that reports `is_end_stream` with its last frame frees the admission then:
+    /// a reader that stops at the known length never polls for the trailing `None`.
+    #[tokio::test]
+    async fn a_body_releases_its_admission_when_it_reports_its_end() {
+        use http_body::Body as _;
+        let p = Arc::new(TransportPool::new(
+            &TransportPoolConfig {
+                max_in_flight: 1,
+                overflow: PoolOverflow::Block,
+                max_wait_ms: 1_000,
+            },
+            Arc::new(crate::runtime::clock::ManualClock::new()),
+        ));
+        let lease = p.acquire().await.unwrap();
+        lease.held_by_body.store(true, Ordering::Release);
+        let mut body = GuardedBody::new(reqwest::Body::from("{}"), lease.clone());
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        assert!(frame.is_some_and(|f| f.is_ok()));
+        assert!(body.is_end_stream());
+        assert!(
+            lease.is_done(),
+            "the admission outlived the body's last frame"
+        );
+        assert_eq!(p.stats().in_flight, 0);
+
+        // An already-ended (empty) body holds nothing.
+        let lease = p.acquire().await.unwrap();
+        lease.held_by_body.store(true, Ordering::Release);
+        let body = GuardedBody::new(reqwest::Body::from(""), lease.clone());
+        assert!(lease.is_done(), "an empty body held its admission");
+        drop(body);
+        assert_eq!(p.stats().in_flight, 0);
+    }
+
+    /// A poll that leaves no connect pending (the request looks handed over) must not turn
+    /// the cut-off off: if a later poll waits for a connection again, a connection
+    /// returned after the cut-off must still never carry the send.
+    #[tokio::test]
+    async fn the_cutoff_still_applies_when_a_later_poll_waits_for_a_connection() {
+        let clock = Arc::new(crate::runtime::clock::ManualClock::new());
+        let p = Arc::new(TransportPool::new(
+            &TransportPoolConfig {
+                max_in_flight: 2,
+                overflow: PoolOverflow::Block,
+                max_wait_ms: 1_000,
+            },
+            clock.clone(),
+        ));
+        let lease = p.acquire().await.unwrap();
+        let sent = Arc::new(AtomicBool::new(false));
+        let start = wall_millis(clock.as_ref());
+        let out = CURRENT
+            .scope(lease.clone(), {
+                let (lease, sent, clock) = (lease.clone(), sent.clone(), clock.clone());
+                async move {
+                    bind_send_cutoff(start + 50);
+                    let mut polls = 0;
+                    until_send_cutoff(std::future::poll_fn(move |cx| {
+                        polls += 1;
+                        match polls {
+                            1 => {
+                                // Ready for the wire, no connect pending yet.
+                                lease.mark_sent(clock.as_ref(), false);
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                            2 => {
+                                // Now it waits for a connection; the cut-off passes.
+                                lease.connecting.store(true, Ordering::Release);
+                                clock.advance(std::time::Duration::from_millis(100));
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                            _ => {
+                                // A connection returned after the cut-off carries it.
+                                sent.store(true, Ordering::SeqCst);
+                                Poll::Ready(())
+                            }
+                        }
+                    }))
+                    .await
+                }
+            })
+            .await;
+        assert!(out.is_err(), "the send ran past its cut-off");
+        assert!(!sent.load(Ordering::SeqCst));
         p.release(&lease);
     }
 }

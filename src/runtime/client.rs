@@ -777,8 +777,9 @@ impl CamundaClient {
 
     /// [`admitted_activation`](Self::admitted_activation) whose permit wait ends early
     /// when `abandon` resolves first, returning [`Activation::Abandoned`] without sending.
-    /// Only the wait *before* the request is sent races `abandon`: once admitted, `op`
-    /// always runs to completion, since a sent activation may already have activated jobs.
+    /// Only the waits *before* the request starts (the backpressure permit and the transport
+    /// admission) race `abandon`: once the request starts, it always runs to completion,
+    /// since a sent activation may already have activated jobs.
     async fn admitted_activation_or_abandon<T: 'static, Fut, A>(
         &self,
         skip_backoff: bool,
@@ -797,39 +798,61 @@ impl CamundaClient {
                 self.bp.acquire_guard().await
             }
         };
+        tokio::pin!(abandon);
         // `biased`: a permit that is already available wins over an abandon signal.
         let permit = tokio::select! {
             biased;
             permit = acquire => permit?,
-            () = abandon => return Ok(Activation::Abandoned),
+            () = abandon.as_mut() => return Ok(Activation::Abandoned),
         };
+        // Set once the request itself starts (its transport admission was granted): from
+        // then on it runs to completion, since a sent activation may have activated jobs.
+        let started = std::sync::atomic::AtomicBool::new(false);
         // The auth probe and the rejection bookkeeping run inside the transport lease: an
         // activation queued for transport admission checks the auth window current at
         // dispatch, and a 401/403 closes the window before the transport slot is freed.
-        let outcome = self
-            .on_wire(async {
-                if auth_probe {
-                    let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
-                    if !probe.probe_allowed {
-                        return Ok(Activation::AuthHeld {
-                            wait_ms: probe.wait_ms,
-                        });
-                    }
+        let wire = self.on_wire(async {
+            started.store(true, std::sync::atomic::Ordering::Release);
+            if auth_probe {
+                let probe = self.auth_backoff_step(super::contract::AuthEvent::Probe);
+                if !probe.probe_allowed {
+                    return Ok(Activation::AuthHeld {
+                        wait_ms: probe.wait_ms,
+                    });
                 }
-                match op.await {
-                    Ok(v) => Ok(Activation::Ran(v)),
-                    Err(error)
-                        if auth_probe
-                            && super::job_worker::classify_poll_error(&error)
-                                == super::contract::ActivateErrorClass::Auth =>
-                    {
-                        let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
-                        Ok(Activation::Rejected { error, auth })
-                    }
-                    Err(e) => Err(e),
+            }
+            match op.await {
+                Ok(v) => Ok(Activation::Ran(v)),
+                Err(error)
+                    if auth_probe
+                        && super::job_worker::classify_poll_error(&error)
+                            == super::contract::ActivateErrorClass::Auth =>
+                {
+                    let auth = self.auth_backoff_step(super::contract::AuthEvent::Rejected);
+                    Ok(Activation::Rejected { error, auth })
                 }
-            })
-            .await;
+                Err(e) => Err(e),
+            }
+        });
+        tokio::pin!(wire);
+        // The wait for transport admission stays abandonable; the race stops only when the
+        // request itself starts, so a started request is never dropped.
+        let outcome = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(out) = std::future::Future::poll(wire.as_mut(), cx) {
+                return std::task::Poll::Ready(Some(out));
+            }
+            if !started.load(std::sync::atomic::Ordering::Acquire)
+                && std::future::Future::poll(abandon.as_mut(), cx).is_ready()
+            {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let Some(outcome) = outcome else {
+            drop(permit);
+            return Ok(Activation::Abandoned);
+        };
         match &outcome {
             Ok(Activation::Ran(_)) => {
                 self.record_request_ok();
@@ -2329,6 +2352,9 @@ mod tests {
     /// to the idle pool. The retry must never reach the server and ends as past its cut-off.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_bound_retry_is_never_sent_on_a_connection_returned_after_its_cutoff() {
+        // Deterministic: no real sleeps. The server holds each response until the test lets
+        // it go, and the client runs on a manual clock, so the cut-off passes exactly when
+        // the retry waits for a connection, never because the host was slow.
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2336,11 +2362,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let retried = Arc::new(AtomicUsize::new(0));
-        let r = retried.clone();
+        // The two setup calls are answered only once both arrived: two connections open.
+        let setup = Arc::new(tokio::sync::Barrier::new(2));
+        // `/slow` is answered only once released, after the retry's outcome is known.
+        let slow_seen = Arc::new(tokio::sync::Notify::new());
+        let (release_slow, slow_released) = tokio::sync::watch::channel(false);
+        let (r, setup2, seen2) = (retried.clone(), setup.clone(), slow_seen.clone());
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let r = r.clone();
+                let (r, setup, seen) = (r.clone(), setup2.clone(), seen2.clone());
+                let mut released = slow_released.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -2360,17 +2392,20 @@ mod tests {
                             .and_then(|p| p.rsplit('/').next())
                             .map(|p| format!("/{p}"))
                             .unwrap_or_default();
-                        if path == "/retry" {
-                            r.fetch_add(1, Ordering::SeqCst);
+                        match path.as_str() {
+                            "/retry" => {
+                                r.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "/close" | "/open" => {
+                                setup.wait().await;
+                            }
+                            "/slow" => {
+                                seen.notify_one();
+                                let _ = released.wait_for(|r| *r).await;
+                            }
+                            _ => {}
                         }
-                        let (delay, close) = match path.as_str() {
-                            "/close" => (100, true),
-                            "/slow" => (400, false),
-                            _ => (100, false),
-                        };
-                        // The stub server stands in for engine latency, not SDK cadence.
-                        #[allow(clippy::disallowed_methods)]
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        let close = path == "/close";
                         let conn = if close { "close" } else { "keep-alive" };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
@@ -2383,6 +2418,7 @@ mod tests {
             }
         });
 
+        let clock = Arc::new(super::clock::ManualClock::new());
         let client = super::CamundaClient::new(
             super::CamundaOptions::new()
                 .with("CAMUNDA_REST_ADDRESS", &base)
@@ -2390,9 +2426,23 @@ mod tests {
                 .with("CAMUNDA_FALCON", "off")
                 .with("CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT", "2")
                 .with("CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", "1")
-                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "1"),
+                .with("CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", "1")
+                .with_clock(clock.clone()),
         )
         .unwrap();
+        let wall_ms = {
+            let clock = clock.clone();
+            move || {
+                i64::try_from(
+                    clock
+                        .now_wall()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap()
+            }
+        };
         let get = |client: super::CamundaClient, path: &'static str| async move {
             let url = format!("{}{path}", client.config.rest_address.trim_end_matches('/'));
             client
@@ -2408,14 +2458,14 @@ mod tests {
                 .await
         };
         // Two connections: the pool counts both, but one closes after its response.
-        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/ok"));
+        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/open"));
         a.unwrap();
         b.unwrap();
-        // A long call holds the live connection: the pool is at capacity on the wire.
+        // A long call holds the live connection: the pool is at capacity on the wire. Wait
+        // until the server has it, so the retry cannot take that connection first.
+        let seen = slow_seen.notified();
         let long = tokio::spawn(get(client.clone(), "/slow"));
-        while client.transport_pool_stats().in_flight == 0 {
-            tokio::task::yield_now().await;
-        }
+        seen.await;
         let policy = super::retry::JobCommandPolicy {
             kind: super::retry::JobCommandKind::Fail,
             fenced: false,
@@ -2423,14 +2473,14 @@ mod tests {
                 unfenced_fail_and_error: super::UnfencedFailAndError::WithinLease,
                 lease_margin_ms: 0,
             },
-            deadline_ms: Some(wall_now_ms() + 60_000),
+            deadline_ms: Some(wall_ms() + 60_000),
         };
         let attempts = AtomicUsize::new(0);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             client.rest_job_command("1", policy, |_cutoff| {
                 let n = attempts.fetch_add(1, Ordering::SeqCst);
-                let client = client.clone();
+                let (client, wall_ms) = (client.clone(), wall_ms.clone());
                 async move {
                     if n == 0 {
                         // The first attempt's outcome is unknown: the next is lease-bound.
@@ -2438,9 +2488,9 @@ mod tests {
                             super::CamundaError::Validation("unknown".into()),
                         ));
                     }
-                    // The retry's cut-off falls ~50ms ahead, long before the slow call
-                    // returns its kept-alive connection to the idle pool.
-                    super::transport_pool::bind_send_cutoff(wall_now_ms() + 50);
+                    // The retry's cut-off falls 50ms ahead on the manual clock; the slow
+                    // call returns its kept-alive connection only after the outcome.
+                    super::transport_pool::bind_send_cutoff(wall_ms() + 50);
                     let cfg = client.configuration().await?;
                     let url = format!("{}/retry", client.config.rest_address.trim_end_matches('/'));
                     cfg.client
@@ -2458,22 +2508,13 @@ mod tests {
             matches!(outcome, super::retry::JobCommandOutcome::Exhausted(_)),
             "{outcome:?}"
         );
+        // Now return the kept-alive connection to the idle pool, after the cut-off.
+        release_slow.send(true).unwrap();
         long.await.unwrap().unwrap();
-        // Give a late send every chance to land before checking.
+        // A later call goes out on that connection; the retry never does.
         get(client.clone(), "/ok").await.unwrap();
         assert_eq!(retried.load(Ordering::SeqCst), 0, "the retry was sent");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    fn wall_now_ms() -> i64 {
-        i64::try_from(
-            super::clock::live_clock()
-                .now_wall()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .unwrap()
     }
 
     /// A failed streaming call (`Result<reqwest::Response>` that is an `Err`) must come back
@@ -3247,6 +3288,102 @@ mod tests {
         .await
         .expect("the abandoned wait must not leak a permit");
         assert!(again.is_ok());
+    }
+
+    #[tokio::test]
+    async fn activation_transport_admission_wait_is_abandonable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let client = client_with_tenant(None);
+        // Fill the transport pool: the activation queues for transport admission.
+        let cap = client.transport_pool_stats().max_in_flight;
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let mut holders = Vec::new();
+        for _ in 0..cap {
+            let (c, mut rx) = (client.clone(), release_rx.clone());
+            holders.push(tokio::spawn(async move {
+                c.on_wire(async move {
+                    let _ = rx.wait_for(|r| *r).await;
+                    Ok::<(), CamundaError>(())
+                })
+                .await
+            }));
+        }
+        while client.transport_pool_stats().in_flight < cap {
+            tokio::task::yield_now().await;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let (c2, ran2) = (client.clone(), ran.clone());
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation_or_abandon(
+                true,
+                false,
+                async move {
+                    let _ = rx.await;
+                },
+                async move {
+                    ran2.store(true, Ordering::SeqCst);
+                    Ok::<u8, CamundaError>(7)
+                },
+            )
+            .await
+        });
+        while client.transport_pool_stats().waited == 0 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(()).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .expect("the abandon ends the transport admission wait")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out, Activation::Abandoned));
+        assert!(!ran.load(Ordering::SeqCst));
+        release_tx.send(true).unwrap();
+        for h in holders {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(client.transport_pool_stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn a_started_activation_is_not_dropped_by_abandon() {
+        let client = client_with_tenant(None);
+        let (abandon_tx, abandon_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let c2 = client.clone();
+        let queued = tokio::spawn(async move {
+            c2.admitted_activation_or_abandon(
+                true,
+                false,
+                async move {
+                    let _ = abandon_rx.await;
+                },
+                async move {
+                    // The request has started: the abandon fires while it runs.
+                    abandon_tx.send(()).unwrap();
+                    let _ = go_rx.await;
+                    Ok::<u8, CamundaError>(7)
+                },
+            )
+            .await
+        });
+        while client.transport_pool_stats().in_flight == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        go_tx.send(()).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(out, Activation::Ran(7)),
+            "a started request was dropped"
+        );
     }
 
     #[tokio::test]
