@@ -1256,6 +1256,10 @@ impl JobWorker {
             // The kernel sizes the batch: `min(capacity - inFlight, MAX_ACTIVATE_BATCH)`.
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
             let want = permits.count() as i32;
+            // In REST-only mode the link's delivery window is shared with this loop: hold
+            // a credit per requested job (before the request goes out), so a re-probe that
+            // reconnects mid-activation never re-grants credits REST jobs still occupy.
+            let credit_hold = falcon.map(|w| w.hold_credits(permits.count()));
 
             // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
@@ -1416,8 +1420,10 @@ impl JobWorker {
             // Any surplus credits (fewer jobs returned than requested) are dropped here,
             // returning them to the window for the next poll.
             let mut permits = permits;
+            let mut credit_hold = credit_hold;
             for activated in jobs {
                 let permit = permits.split_one();
+                let credit = credit_hold.as_mut().map(|h| h.split_one());
                 let job = self.wrap_job(activated);
                 let client = self.client.clone();
                 let handler = handler.clone();
@@ -1428,6 +1434,7 @@ impl JobWorker {
                     // Hold the credit for the whole job lifetime; releasing it on drop
                     // frees the slot back to the poller.
                     let _permit = permit;
+                    let _credit = credit;
                     run_job(&client, job, handler, job_command_retry).await;
                 });
             }
@@ -1685,6 +1692,29 @@ async fn run_falcon_dispatch(
             let _permit = permit;
             run_job_falcon(&client, worker, job, handler, ctx).await;
         });
+    }
+    if end == FalconDispatchEnd::RestOnly {
+        // Hand buffered deliveries over to REST: run them now (commands over REST, since
+        // the link is down) rather than leaving them unread until a later re-probe would
+        // dispatch them past their activation deadline. Each keeps its delivery credit
+        // until it settles, and a slot, so the capacity bound still holds.
+        for (activated, credit) in worker.take_buffered() {
+            if !is_dispatchable(&activated) {
+                warn_undispatchable(&activated);
+                continue;
+            }
+            slots.wait_free(1).await;
+            let permit = slots.reserve_batch(1);
+            let job = wrap_job(client, activated);
+            let handler = handler.clone();
+            let client = client.clone();
+            let retry = ctx.retry;
+            tasks.spawn(async move {
+                let _permit = permit;
+                let _credit = credit;
+                run_job(&client, job, handler, retry).await;
+            });
+        }
     }
     slots.mark_stopped();
     JobWorker::drain_all(&mut tasks).await;
@@ -4099,6 +4129,44 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// REST-only mode shares the delivery window: credits held for REST activations are
+    /// not re-granted by a resubscribe, and dropping the hold returns them.
+    #[tokio::test]
+    async fn falcon_rest_credit_hold_shares_the_window() {
+        let (worker, _stub) = falcon_stub(3, StubAck::Hold).await;
+        let mut hold = worker.hold_credits(2);
+        assert_eq!(worker.subscribe_credits(), 1);
+        let one = hold.split_one();
+        drop(hold);
+        assert_eq!(worker.subscribe_credits(), 2, "unused credits returned");
+        drop(one);
+        assert_eq!(worker.subscribe_credits(), 3, "the job's credit returned");
+    }
+
+    /// Buffered pushed jobs are taken on handover with their credit held until dropped,
+    /// leaving nothing unread for a later re-probe.
+    #[tokio::test]
+    async fn falcon_take_buffered_drains_the_queue_and_holds_credits() {
+        let (worker, stub) = falcon_stub(2, StubAck::Hold).await;
+        for key in 1..=2 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the jobs to buffer", async {
+            while worker.subscribe_credits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let taken = worker.take_buffered();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(worker.subscribe_credits(), 0, "held while running");
+        assert!(worker.take_buffered().is_empty(), "queue drained");
+        drop(taken);
+        assert_eq!(worker.subscribe_credits(), 2);
     }
 
     /// Build an activation-response body whose single job carries one variable nested

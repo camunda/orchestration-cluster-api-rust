@@ -1182,6 +1182,50 @@ impl DeliveryCredits {
     }
 }
 
+/// Delivery credits held outside the push path (REST activations during REST-only mode,
+/// or buffered pushed jobs run over REST). Dropping it settles the credits and, when the
+/// link is connected, grants them back to the gateway (`jobCredits`); while disconnected
+/// it only settles, and the next subscribe snapshot covers it.
+#[must_use = "the credits are returned as soon as the hold is dropped"]
+pub(crate) struct CreditHold {
+    credits: Arc<DeliveryCredits>,
+    link: Arc<LinkInner>,
+    job_type: String,
+    count: u32,
+}
+
+impl CreditHold {
+    /// Split one credit off this hold, for one dispatched job.
+    pub(crate) fn split_one(&mut self) -> CreditHold {
+        let one = self.count.min(1);
+        self.count -= one;
+        CreditHold {
+            credits: self.credits.clone(),
+            link: self.link.clone(),
+            job_type: self.job_type.clone(),
+            count: one,
+        }
+    }
+}
+
+impl Drop for CreditHold {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let n = i64::from(self.count);
+        let frame = json!({"type": "jobCredits", "jobType": self.job_type, "n": n});
+        let credits = &self.credits;
+        let link = SupervisedLink {
+            inner: self.link.clone(),
+        };
+        let _ = link.send_settled(
+            || credits.settled(n),
+            Message::Text(frame.to_string().into()),
+        );
+    }
+}
+
 /// Removes a job command's correlation entry when its ack wait ends for any reason,
 /// including cancellation (an aborted worker task), so `pending` never leaks an entry.
 struct PendingGuard<'a> {
@@ -1389,6 +1433,45 @@ impl FalconStreamWorker {
                 ))))
             }
         }
+    }
+
+    /// Hold `n` delivery credits for jobs activated over REST while the link is in
+    /// REST-only mode, so a re-probe that reconnects re-subscribes with only the credits
+    /// not held by REST activations or jobs. The window is shared across both transports:
+    /// a REST job in flight is never doubled by a pushed one. Taken under the writer lock,
+    /// so a concurrent (re)subscribe snapshot either counts it or precedes it.
+    pub(crate) fn hold_credits(&self, n: u32) -> CreditHold {
+        {
+            let _writer = self.link.inner.writer.lock().unwrap();
+            self.credits
+                .outstanding
+                .fetch_add(i64::from(n), Ordering::SeqCst);
+        }
+        self.adopt_credits(n)
+    }
+
+    /// A [`CreditHold`] over `n` credits already counted as outstanding (delivered jobs).
+    fn adopt_credits(&self, n: u32) -> CreditHold {
+        CreditHold {
+            credits: self.credits.clone(),
+            link: self.link.inner.clone(),
+            job_type: self.job_type.clone(),
+            count: n,
+        }
+    }
+
+    /// Take every pushed job still buffered (not yet dispatched), each with a hold on its
+    /// delivery credit. Used on the handover to REST polling, so buffered deliveries are
+    /// run over REST now instead of sitting unread until a later re-probe hands them out
+    /// after their activation deadline.
+    pub(crate) fn take_buffered(&self) -> Vec<(models::ActivatedJobResult, CreditHold)> {
+        let mut out = Vec::new();
+        if let Ok(mut rx) = self.jobs.try_lock() {
+            while let Ok(job) = rx.try_recv() {
+                out.push((job, self.adopt_credits(1)));
+            }
+        }
+        out
     }
 
     /// Number of job commands sent and not yet acknowledged (tests / observability).
