@@ -232,6 +232,8 @@ where
             saw_unknown,
             // `within-lease` needs a known deadline: without one it behaves as `off`.
             within_cutoff: within_lease && stop_at_ms.is_some_and(|stop| wall_millis(clock) < stop),
+            idempotent: true,
+            retry_unknown_outcome: false,
         });
         saw_unknown |= unknown;
         lease_bound |= unknown && unknown_retry_bounded;
@@ -382,6 +384,8 @@ where
             fenced: false,
             saw_unknown: false,
             within_cutoff: false,
+            idempotent: true,
+            retry_unknown_outcome: false,
         });
         if decision.action != RetryAction::Retry {
             return Err(err);
