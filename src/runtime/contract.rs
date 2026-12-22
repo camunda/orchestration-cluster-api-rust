@@ -592,10 +592,8 @@ impl InitiationLimiter {
 /// `Gate_Ms'Last`: the gate clock wraps after this many milliseconds.
 pub(crate) const GATE_MS_LAST: u64 = 1_000_000_000;
 /// `Positive_Slots'Last` / `Slot_Count'Last`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) const SLOTS_LAST: u32 = 10_000;
 /// `Gate_Generation'Last`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 const GENERATION_LAST: u64 = 1_000_000_000;
 
 /// `Elapsed_Ms`: elapsed time on the wrapping gate clock.
@@ -609,7 +607,6 @@ fn elapsed_ms(now: u64, since: u64) -> u64 {
 
 /// `Gate_Severity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) enum Severity {
     Healthy,
     Soft,
@@ -618,7 +615,6 @@ pub(crate) enum Severity {
 
 /// `Permit_Token`: whether the acquisition counted, and in which generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct PermitToken {
     pub counted: bool,
     pub generation: u64,
@@ -626,7 +622,6 @@ pub(crate) struct PermitToken {
 
 /// The HTTP permit gate (`Http_Gate_State`), with the JS `BackpressureManager` knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct HttpGate {
     pub observe_only: bool,
     pub unlimited: bool,
@@ -673,7 +668,6 @@ const WINDOW_COUNT_LAST: u32 = 1_000_000;
 
 /// `Gate_Snapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 pub(crate) struct GateSnapshot {
     pub severity: Severity,
     /// 0 when unlimited.
@@ -684,20 +678,17 @@ pub(crate) struct GateSnapshot {
 }
 
 /// `Scale_Down`: `ceil(permits * num / den)`, within `1..=permits`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn scale_down(permits: u32, num: u32, den: u32) -> u32 {
     let raw = (permits * num).div_ceil(den);
     raw.clamp(1, permits)
 }
 
 /// `Scale_Up`: `ceil(permits * num / den)`, within `permits..=SLOTS_LAST`.
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 fn scale_up(permits: u32, num: u32, den: u32) -> u32 {
     let raw = (u64::from(permits) * u64::from(num)).div_ceil(u64::from(den));
     raw.clamp(u64::from(permits), u64::from(SLOTS_LAST)) as u32
 }
 
-#[allow(dead_code)] // not wired into an adapter yet; replayed by the golden traces
 impl HttpGate {
     /// `Default_Floor_Backoff_Base_Ms`.
     pub const FLOOR_BACKOFF_BASE_MS: u64 = 25;
