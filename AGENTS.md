@@ -108,7 +108,9 @@ and `agent-auto-merge.yml` merges it when its policy allows (`chore`, `fix` and 
 
 `scripts/generate.sh` runs:
 
-1. (`--bundle`) `camunda-schema-bundler --ref main` → `external-spec/bundled/*`.
+1. (`--bundle`) `camunda-schema-bundler --ref main` → `external-spec/bundled/*`. The bundler
+   version is pinned exactly (`SCHEMA_BUNDLER_VERSION` in `scripts/generate.sh`) so the same
+   ref bundles the same way on any day; bump it deliberately in its own PR.
 2. `scripts/preprocess.py` → `external-spec/generator/rest-api.json`, the spec
    `openapi-generator-config.yaml` reads. Fix a shape here only when the generator cannot
    emit usable code for it at all; otherwise fix the output in a hook.
