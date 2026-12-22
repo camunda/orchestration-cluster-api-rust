@@ -1162,6 +1162,7 @@ impl JobWorker {
             let caps = caps.clone();
             match self.try_run_falcon_stream(handler.clone(), caps).await {
                 Ok(()) => return Ok(()),
+                Err(FalconStartError::RestPollFailed(e)) => return Err(e),
                 Err(FalconStartError::SubscribeFailed(e)) => {
                     tracing::warn!(
                         job_type = %self.config.job_type,
@@ -1180,6 +1181,16 @@ impl JobWorker {
         // subscription handshake). Fires whether we're pure-REST or fell back from a
         // failed Falcon subscribe.
         self.fire_ready();
+        self.rest_poll_loop(handler, None).await
+    }
+
+    /// The REST poll loop. With `falcon`, it also ends (after draining its in-flight jobs)
+    /// once that stream worker's link has left REST-only mode.
+    async fn rest_poll_loop(
+        &self,
+        handler: JobHandler,
+        falcon: Option<&super::falcon::FalconStreamWorker>,
+    ) -> Result<()> {
         let poll_interval = Duration::from_millis(self.config.poll_interval_ms);
 
         // Credit-based dispatch: the contract kernel's activation slots, `capacity` =
@@ -1220,6 +1231,9 @@ impl JobWorker {
 
         loop {
             if self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if falcon.is_some_and(|w| !w.is_rest_only()) {
                 break;
             }
 
@@ -1557,6 +1571,7 @@ impl JobWorker {
                 random: self.client.random().clone(),
                 bearer: self.client.auth().static_bearer_token().map(str::to_owned),
                 tls: caps.tls.clone(),
+                policy: self.client.falcon_link(),
             },
         )
         .await
@@ -1576,12 +1591,50 @@ impl JobWorker {
             ack_timeout: falcon_ack_timeout(self.config.command_ack_timeout_ms),
         };
         let capacity = self.config.max_jobs_to_activate.max(1) as usize;
-        run_falcon_dispatch(&self.client, worker, handler, capacity, ctx, &self.stop).await;
-        Ok(())
+        loop {
+            let ended = run_falcon_dispatch(
+                &self.client,
+                worker.clone(),
+                handler.clone(),
+                capacity,
+                ctx,
+                &self.stop,
+            )
+            .await;
+            if ended == FalconDispatchEnd::Stopped {
+                return Ok(());
+            }
+            // The link gave up reconnecting: poll over REST while it re-probes, and go
+            // back to pushed jobs once a re-probe reconnects (the subscription is re-sent).
+            tracing::warn!(
+                job_type = %self.config.job_type,
+                "falcon link gave up reconnecting; polling jobs over REST",
+            );
+            self.rest_poll_loop(handler.clone(), Some(&worker))
+                .await
+                .map_err(FalconStartError::RestPollFailed)?;
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            tracing::info!(
+                job_type = %self.config.job_type,
+                "falcon link reconnected; taking pushed jobs again",
+            );
+        }
     }
 }
 
-/// The Falcon dispatch loop: take pushed jobs and run each on its own task until `stop`.
+/// Why [`run_falcon_dispatch`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FalconDispatchEnd {
+    /// The worker was stopped.
+    Stopped,
+    /// The link gave up reconnecting; jobs must be polled over REST.
+    RestOnly,
+}
+
+/// The Falcon dispatch loop: take pushed jobs and run each on its own task until `stop`,
+/// or until the link gives up reconnecting (in-flight jobs are drained first).
 ///
 /// One permit per job, held until the job's command is acknowledged (or the job is left),
 /// mirroring the REST path: jobs in flight plus unacknowledged commands never exceed
@@ -1593,14 +1646,19 @@ async fn run_falcon_dispatch(
     capacity: usize,
     ctx: FalconCommandCtx,
     stop: &AtomicBool,
-) {
+) -> FalconDispatchEnd {
     let slots = WorkerSlots::new(capacity.max(1));
+    let mut end = FalconDispatchEnd::Stopped;
     // In-flight jobs (handler + command + ack wait). Tracked so shutdown drains them
     // instead of returning while a command is still unsettled.
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         JobWorker::reap_finished(&mut tasks);
         if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if worker.is_rest_only() {
+            end = FalconDispatchEnd::RestOnly;
             break;
         }
         slots.wait_free(1).await;
@@ -1630,6 +1688,7 @@ async fn run_falcon_dispatch(
     }
     slots.mark_stopped();
     JobWorker::drain_all(&mut tasks).await;
+    end
 }
 
 /// Wrap an activated job for its handler, with the client's clock. The single place a
@@ -1706,6 +1765,8 @@ enum FalconStartError {
     /// The initial WebSocket subscribe/handshake failed. The caller falls back
     /// to REST polling.
     SubscribeFailed(CamundaError),
+    /// The REST poll loop run while the link was REST-only failed for good.
+    RestPollFailed(CamundaError),
 }
 
 /// The fail message for a result-bearing completion on the Falcon command stream.
@@ -3612,6 +3673,7 @@ mod tests {
                     random: Arc::new(super::super::random::LiveRandom),
                     bearer: None,
                     tls: super::super::falcon::FalconTls::plain(),
+                    policy: Default::default(),
                 },
             ),
         )

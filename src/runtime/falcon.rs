@@ -26,7 +26,7 @@
 //! a `native-tls`-only build stays on REST against a TLS gateway.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -535,6 +535,9 @@ struct LinkHooks {
     on_frame: FrameHook,
     on_connect: ConnectHook,
     on_disconnect: DisconnectHook,
+    /// Called when the link gives up reconnecting (REST-only until a re-probe succeeds):
+    /// used to wake waiters that would otherwise block on a link that is not coming back.
+    on_rest_only: DisconnectHook,
 }
 
 /// Shared, swappable state for a reconnecting command-stream link.
@@ -555,6 +558,9 @@ struct LinkInner {
     tls: FalconTls,
     /// Reconnect / give-up policy.
     policy: FalconLinkConfig,
+    /// Whether the link gave up reconnecting: consumers use REST until a re-probe
+    /// reconnects (or for good when the policy does not re-probe).
+    rest_only: AtomicBool,
 }
 
 /// A command-stream link that transparently fails over across a directory of nodes.
@@ -578,6 +584,7 @@ impl SupervisedLink {
         random: Arc<dyn Random>,
         bearer: Option<String>,
         tls: FalconTls,
+        policy: FalconLinkConfig,
     ) -> Result<SupervisedLink> {
         debug_assert!(!endpoints.is_empty());
         let inner = Arc::new(LinkInner {
@@ -588,7 +595,8 @@ impl SupervisedLink {
             random,
             bearer,
             tls,
-            policy: FalconLinkConfig::default(),
+            policy,
+            rest_only: AtomicBool::new(false),
         });
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let sup = inner.clone();
@@ -601,6 +609,11 @@ impl SupervisedLink {
             Ok(Err(e)) => Err(e),
             Err(_) => Err(CamundaError::Config("falcon link supervisor exited".into())),
         }
+    }
+
+    /// Whether the link gave up reconnecting and its consumers should use REST.
+    fn is_rest_only(&self) -> bool {
+        self.inner.rest_only.load(Ordering::SeqCst)
     }
 
     /// Send a frame on the current socket. Returns an error while disconnected.
@@ -686,6 +699,9 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
         match dialed {
             Ok((tx, mut frames)) => {
                 kernel.step(event, now_ms());
+                if inner.rest_only.swap(false, Ordering::SeqCst) {
+                    tracing::info!(endpoint = %url, "falcon link re-probe succeeded; leaving REST-only mode");
+                }
                 {
                     // Publish the writer and run `on_connect` under one writer lock, so a
                     // concurrent `send_settled` either lands before the subscribe snapshot
@@ -757,6 +773,13 @@ async fn supervise(inner: Arc<LinkInner>, hooks: LinkHooks, ready_tx: oneshot::S
                         reprobe_ms = p.reprobe_ms,
                         "falcon link gave up reconnecting"
                     );
+                }
+                // `UseRest` (give-up, or a rejected re-probe): consumers switch to REST
+                // until a re-probe reconnects.
+                if kernel.phase == crate::runtime::contract::LinkPhase::RestOnly
+                    && !inner.rest_only.swap(true, Ordering::SeqCst)
+                {
+                    (hooks.on_rest_only)();
                 }
             }
         }
@@ -903,6 +926,7 @@ impl FalconProducer {
         random: Arc<dyn Random>,
         bearer: Option<String>,
         tls: FalconTls,
+        policy: FalconLinkConfig,
     ) -> Result<Arc<FalconProducer>> {
         let shared = Arc::new(ProducerShared {
             credits: AtomicI64::new(0),
@@ -913,14 +937,17 @@ impl FalconProducer {
 
         let frame_shared = shared.clone();
         let disc_shared = shared.clone();
+        let rest_shared = shared.clone();
         let hooks = LinkHooks {
             on_frame: Box::new(move |frame| frame_shared.on_frame(frame)),
             // The producer needs no re-handshake: each new connection's `Welcome` re-grants
             // a fresh submission-credit window.
             on_connect: Box::new(|_tx| {}),
             on_disconnect: Box::new(move || disc_shared.on_disconnect()),
+            // Wake every create parked on the credit window so it falls back to REST.
+            on_rest_only: Box::new(move || rest_shared.credit_ready.notify_waiters()),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls, policy).await?;
 
         Ok(Arc::new(FalconProducer {
             link,
@@ -930,7 +957,8 @@ impl FalconProducer {
     }
 
     /// Take one submission credit, waiting for the gateway to replenish when exhausted.
-    async fn acquire_credit(&self) {
+    /// Fails (nothing sent) once the link gives up reconnecting, so the caller uses REST.
+    async fn acquire_credit(&self) -> Result<()> {
         let credits = &self.shared.credits;
         let credit_ready = &self.shared.credit_ready;
         loop {
@@ -942,6 +970,11 @@ impl FalconProducer {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if self.link.is_rest_only() {
+                return Err(CamundaError::Config(
+                    "falcon link gave up reconnecting; using REST".into(),
+                ));
+            }
             let mut cur = credits.load(Ordering::SeqCst);
             while cur > 0 {
                 match credits.compare_exchange_weak(
@@ -950,7 +983,7 @@ impl FalconProducer {
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return Ok(()),
                     Err(actual) => cur = actual,
                 }
             }
@@ -972,7 +1005,7 @@ impl FalconProducer {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
     ) -> Result<CreateOutcome> {
-        self.acquire_credit().await;
+        self.acquire_credit().await?;
         let corr = self.next_corr.fetch_add(1, Ordering::SeqCst);
 
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -1173,6 +1206,8 @@ pub struct LinkSettings {
     pub bearer: Option<String>,
     /// TLS connector for `wss://` endpoints ([`FalconCaps::tls`]).
     pub tls: FalconTls,
+    /// Reconnect / give-up policy.
+    pub policy: FalconLinkConfig,
 }
 
 impl FalconStreamWorker {
@@ -1192,6 +1227,7 @@ impl FalconStreamWorker {
             random,
             bearer,
             tls,
+            policy,
         } = link;
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<models::ActivatedJobResult>();
         let commands = Arc::new(WorkerCommands::default());
@@ -1245,8 +1281,10 @@ impl FalconStreamWorker {
             on_frame: Box::new(on_frame),
             on_connect: Box::new(on_connect),
             on_disconnect: Box::new(move || disc_commands.on_disconnect()),
+            // The dispatch loop polls `is_rest_only` and switches to REST polling itself.
+            on_rest_only: Box::new(|| {}),
         };
-        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls).await?;
+        let link = SupervisedLink::start(endpoints, hooks, random, bearer, tls, policy).await?;
 
         Ok(FalconStreamWorker {
             link,
@@ -1256,6 +1294,12 @@ impl FalconStreamWorker {
             commands,
             credits,
         })
+    }
+
+    /// Whether the link gave up reconnecting: jobs must be polled over REST until a
+    /// re-probe reconnects (the subscription is then re-sent automatically).
+    pub fn is_rest_only(&self) -> bool {
+        self.link.is_rest_only()
     }
 
     /// Await the next pushed job, or `None` if no job arrives within `wait`.
@@ -1636,6 +1680,7 @@ mod tests {
                 bearer: None,
                 tls: FalconTls::plain(),
                 policy: FalconLinkConfig::default(),
+                rest_only: AtomicBool::new(false),
             }),
         });
         let credits = Arc::new(DeliveryCredits {
@@ -1688,17 +1733,91 @@ mod tests {
         let eps = vec!["ws://127.0.0.1:1/falcon".to_string(), live];
 
         assert!(
-            FalconProducer::start(eps.clone(), Arc::new(Fixed(0.9)), None, FalconTls::plain())
-                .await
-                .is_ok(),
+            FalconProducer::start(
+                eps.clone(),
+                Arc::new(Fixed(0.9)),
+                None,
+                FalconTls::plain(),
+                FalconLinkConfig::default()
+            )
+            .await
+            .is_ok(),
             "a draw selecting the live node should connect"
         );
         assert!(
-            FalconProducer::start(eps, Arc::new(Fixed(0.1)), None, FalconTls::plain())
-                .await
-                .is_err(),
+            FalconProducer::start(
+                eps,
+                Arc::new(Fixed(0.1)),
+                None,
+                FalconTls::plain(),
+                FalconLinkConfig::default()
+            )
+            .await
+            .is_err(),
             "a draw selecting the dead node should fail the first dial"
         );
+    }
+
+    /// After the link gives up reconnecting (`UseRest`), a create parked on the credit
+    /// window wakes and fails as not-sent (so the client falls back to REST), later
+    /// creates fail the same way at once, and the link reports REST-only mode.
+    #[tokio::test]
+    async fn give_up_wakes_parked_creates_and_reports_rest_only() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/falcon", listener.local_addr().unwrap());
+        let (drop_tx, drop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // Accept exactly one connection (no `welcome`, so no credits), then close it
+            // and the listener once told to, so every reconnect is refused.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            drop(listener);
+            let _ = drop_rx.await;
+            let _ = ws.close(None).await;
+            while ws.next().await.is_some() {}
+        });
+        let policy = FalconLinkConfig {
+            reconnect_base_ms: 1,
+            reconnect_cap_ms: 5,
+            max_failures: 1,
+            reprobe_ms: 0,
+            min_up_ms: 60_000,
+        };
+        let producer = FalconProducer::start(
+            vec![url],
+            Arc::new(Fixed(0.5)),
+            None,
+            FalconTls::plain(),
+            policy,
+        )
+        .await
+        .unwrap();
+        assert!(!producer.link.is_rest_only());
+
+        let parked = {
+            let p = producer.clone();
+            tokio::spawn(async move { p.create(Some("p"), None, None, false, None, None).await })
+        };
+        tokio::task::yield_now().await;
+        drop_tx.send(()).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(10), parked)
+            .await
+            .expect("a parked create must wake when the link gives up")
+            .unwrap();
+        assert!(
+            matches!(res, Err(CamundaError::Config(_))),
+            "not sent, so the client falls back to REST"
+        );
+        assert!(producer.link.is_rest_only());
+        let again = tokio::time::timeout(
+            Duration::from_secs(1),
+            producer.create(Some("p"), None, None, false, None, None),
+        )
+        .await
+        .expect("a create in REST-only mode must not block");
+        assert!(matches!(again, Err(CamundaError::Config(_))));
     }
 
     #[test]
@@ -1885,6 +2004,7 @@ mod tests {
             Arc::new(Fixed(0.5)),
             Some("ws-token".to_string()),
             FalconTls::plain(),
+            FalconLinkConfig::default(),
         )
         .await
         .expect("connects");
@@ -2161,6 +2281,7 @@ mod tls_tests {
                 Arc::new(super::tests_support::Half),
                 None,
                 caps.tls,
+                FalconLinkConfig::default(),
             ),
         )
         .await

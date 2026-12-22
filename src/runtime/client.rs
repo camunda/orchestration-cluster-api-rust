@@ -16,7 +16,7 @@ use super::clock::{self, Clock};
 use super::config::{CamundaConfig, JobCommandRetryConfig, UnfencedFailAndError};
 use super::errors::{CamundaError, Result};
 use super::eventual::ConsistencyOptions;
-use super::falcon::{FalconCaps, FalconProducer};
+use super::falcon::{FalconCaps, FalconLinkConfig, FalconProducer};
 use super::job_worker::{Job, JobAction, JobWorker, JobWorkerConfig, JobWorkerHandle};
 use super::random::{self, Random};
 use super::{retry, tls};
@@ -65,6 +65,9 @@ pub struct CamundaOptions {
     /// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`; a per-call
     /// [`CreateProcessInstanceOptions::retry_initiation_backpressure`] overrides it.
     pub retry_initiation_backpressure: Option<bool>,
+    /// Reconnect / give-up policy of the FALCON command-stream links (the create producer
+    /// and every stream worker). When `None`, [`FalconLinkConfig::default`] applies.
+    pub falcon_link: Option<FalconLinkConfig>,
 }
 
 impl CamundaOptions {
@@ -123,6 +126,14 @@ impl CamundaOptions {
     /// `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE`.
     pub fn with_retry_initiation_backpressure(mut self, retry: bool) -> Self {
         self.retry_initiation_backpressure = Some(retry);
+        self
+    }
+
+    /// Set the reconnect / give-up policy of the FALCON command-stream links (backoff,
+    /// failure limit, re-probe interval, stable-link threshold). `reprobe_ms: 0` stops a
+    /// link from re-probing once it gives up.
+    pub fn with_falcon_link(mut self, policy: FalconLinkConfig) -> Self {
+        self.falcon_link = Some(policy);
         self
     }
 }
@@ -253,6 +264,8 @@ pub struct CamundaClient {
     /// The command-stream connector, fixed at construction ([`CamundaClient::new`]);
     /// `None` keeps the client on REST.
     falcon_tls: Option<super::falcon::FalconTls>,
+    /// Reconnect / give-up policy of every command-stream link this client opens.
+    falcon_link: FalconLinkConfig,
     clock: Arc<dyn Clock>,
     random: Arc<dyn Random>,
     ledger: super::command_ledger::CommandLedger,
@@ -404,6 +417,7 @@ impl CamundaClient {
             workers: Arc::new(std::sync::Mutex::new(Vec::new())),
             falcon: FalconState::default(),
             falcon_tls,
+            falcon_link: options.falcon_link.unwrap_or_default(),
             clock,
             random: options.random.unwrap_or_else(random::live_random),
             ledger: Default::default(),
@@ -448,6 +462,11 @@ impl CamundaClient {
     /// The clock this client's cadence resolves through.
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    /// The reconnect / give-up policy of this client's command-stream links.
+    pub(crate) fn falcon_link(&self) -> FalconLinkConfig {
+        self.falcon_link
     }
 
     /// The source this client draws jitter from.
@@ -843,6 +862,7 @@ impl CamundaClient {
                     self.random.clone(),
                     self.auth.static_bearer_token().map(str::to_owned),
                     tls,
+                    self.falcon_link,
                 )
                 .await
             })
