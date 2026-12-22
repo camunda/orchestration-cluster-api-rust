@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const TRACES: [(&str, &str); 12] = [
+const TRACES: [(&str, &str); 14] = [
     (
         "slots.json",
         include_str!("../../tests/contract/traces/slots.json"),
@@ -56,8 +56,16 @@ const TRACES: [(&str, &str); 12] = [
         include_str!("../../tests/contract/traces/auth.json"),
     ),
     (
+        "falcon_link.json",
+        include_str!("../../tests/contract/traces/falcon_link.json"),
+    ),
+    (
         "transport_pool.json",
         include_str!("../../tests/contract/traces/transport_pool.json"),
+    ),
+    (
+        "defaults.json",
+        include_str!("../../tests/contract/traces/defaults.json"),
     ),
 ];
 
@@ -190,6 +198,8 @@ impl Machine for Retry {
                 json!({
                     "isRetryable": is_retryable_status(status),
                     "isBackpressure": is_backpressure_status(status),
+                    "notApplied": is_not_applied_status(status),
+                    "outcomeUnknown": is_outcome_unknown_status(status),
                 })
             }
             "classifyJobCommand" => {
@@ -225,6 +235,8 @@ impl Machine for Retry {
                     fenced: b(e, "fenced"),
                     saw_unknown: b(e, "sawUnknown"),
                     within_cutoff: b(e, "withinCutoff"),
+                    idempotent: e.get("idempotent").and_then(Value::as_bool).unwrap_or(true),
+                    retry_unknown_outcome: opt_b(e, "retryUnknownOutcome"),
                 });
                 decision_json(d)
             }
@@ -409,6 +421,13 @@ impl Machine for HttpGate {
                 self.on_healthy(u(e, "nowMs"));
                 json!({})
             }
+            "floorBackoff" => {
+                let (min_ms, max_ms) = self.floor_backoff(
+                    HttpGate::FLOOR_BACKOFF_BASE_MS,
+                    HttpGate::FLOOR_BACKOFF_CAP_MS,
+                );
+                json!({ "atFloor": self.at_floor(), "minMs": min_ms, "maxMs": max_ms })
+            }
             t => panic!("unknown httpGate event {t}"),
         }
     }
@@ -428,6 +447,10 @@ impl Machine for HttpGate {
             "healthySinceMs": self.healthy_since_ms,
             "hasHealthySince": self.has_healthy_since,
             "generation": self.generation,
+            "windowBackpressure": self.window_backpressure,
+            "windowHealthy": self.window_healthy,
+            "lastOutcomeMs": self.last_outcome_ms,
+            "hasLastOutcome": self.has_last_outcome,
         })
     }
 }
@@ -617,39 +640,135 @@ impl Machine for AuthBackoff {
     }
 }
 
-fn overflow_of(name: &str) -> InitiationOverflow {
+fn settle_event_name(e: SettleEvent) -> &'static str {
+    match e {
+        SettleEvent::Send => "send",
+        SettleEvent::AckOk => "ackOk",
+        SettleEvent::AckRejected => "ackRejected",
+        SettleEvent::AckNotApplied => "ackNotApplied",
+        SettleEvent::ErrorBeforeSend => "errorBeforeSend",
+        SettleEvent::ErrorAfterSend => "errorAfterSend",
+        SettleEvent::DuplicateAck => "duplicateAck",
+        SettleEvent::AckForUnknownCommand => "ackForUnknownCommand",
+        SettleEvent::FallbackToRest => "fallbackToRest",
+        SettleEvent::Abandon => "abandon",
+        SettleEvent::Tick { .. } => "tick",
+    }
+}
+
+impl Machine for FalconLink {
+    fn apply(&mut self, e: &Value) -> Value {
+        let event = match s(e, "type") {
+            "mapFrame" => {
+                let frame = match s(e, "frame") {
+                    "commandResult" => FalconFrame::CommandResult,
+                    "createResult" => FalconFrame::CreateResult,
+                    "activationResponse" => FalconFrame::ActivationResponse,
+                    "activationError" => FalconFrame::ActivationError,
+                    "protocolError" => FalconFrame::ProtocolError,
+                    other => panic!("unknown frame {other}"),
+                };
+                let r = map_frame(frame, i(e, "status"));
+                return json!({
+                    "class": match r.class {
+                        SignalClass::Activation => "activation",
+                        SignalClass::Initiation => "initiation",
+                        SignalClass::Exempt => "exempt",
+                    },
+                    "route": match route_outcome(r.class) {
+                        OutcomeRoute::HttpGate => "httpGate",
+                        OutcomeRoute::Caller => "caller",
+                        OutcomeRoute::None => "nowhere",
+                    },
+                    "hasSettle": r.settle.is_some(),
+                    "settle": r.settle.map(settle_event_name),
+                    "fallback": r.fallback,
+                    "status": r.status,
+                    "loseLink": r.lose_link,
+                });
+            }
+            "settleOnLinkLoss" => {
+                let kind = match s(e, "kind") {
+                    "complete" => SettleKind::Complete,
+                    "fail" => SettleKind::Fail,
+                    "throw" => SettleKind::Throw,
+                    other => panic!("unknown kind {other}"),
+                };
+                let mut c = CommandSettle::new(SettleTransport::Falcon, 0);
+                match s(e, "commandPhase") {
+                    "pending" => {}
+                    "sent" => {
+                        c.step(SettleEvent::Send);
+                    }
+                    other => panic!("unknown commandPhase {other}"),
+                }
+                let out = c.settle_on_link_loss();
+                return json!({
+                    "phase": match c.phase {
+                        SettlePhase::Pending => "pending",
+                        SettlePhase::Sent => "sent",
+                        SettlePhase::Confirmed => "confirmed",
+                        SettlePhase::Rejected => "rejected",
+                        SettlePhase::Unknown => "unknown",
+                    },
+                    "transport": match c.transport {
+                        SettleTransport::Rest => "rest",
+                        SettleTransport::Falcon => "falcon",
+                    },
+                    "releaseSlot": out.release_slot,
+                    "countCompleted": out.count_completed,
+                    "restResendSafe": rest_resend_safe(kind, b(e, "hasJobKey")),
+                });
+            }
+            "probeOk" => LinkEvent::ProbeOk,
+            "probeRejected" => LinkEvent::ProbeRejected,
+            "probeUnsupported" => LinkEvent::ProbeUnsupported,
+            "linkLost" => LinkEvent::LinkLost,
+            "reconnectOk" => LinkEvent::ReconnectOk,
+            "reconnectFailed" => LinkEvent::ReconnectFailed,
+            "tick" => LinkEvent::Tick,
+            other => panic!("unknown falconLink event {other}"),
+        };
+        let out = self.step(event, u(e, "nowMs"));
+        json!({
+            "action": match out.action {
+                LinkAction::None => "none",
+                LinkAction::Dial => "dial",
+                LinkAction::UseFalcon => "useFalcon",
+                LinkAction::UseRest => "useRest",
+            },
+            "failInFlight": out.fail_in_flight,
+            "waitMinMs": out.wait_min_ms,
+            "waitMaxMs": out.wait_max_ms,
+            "logGiveUp": out.log_give_up,
+            "ignored": out.ignored,
+        })
+    }
+    fn state(&self) -> Value {
+        json!({
+            "phase": match self.phase {
+                LinkPhase::Probing => "probing",
+                LinkPhase::Up => "up",
+                LinkPhase::Lost => "lost",
+                LinkPhase::Reconnecting => "reconnecting",
+                LinkPhase::RestOnly => "restOnly",
+            },
+            "supported": self.supported,
+            "failures": self.failures,
+            "backoffMs": self.backoff_ms,
+            "waitMinMs": self.wait_min_ms,
+            "waitMaxMs": self.wait_max_ms,
+            "sinceMs": self.since_ms,
+            "usesFalcon": self.uses_falcon(),
+        })
+    }
+}
+
+fn overflow(name: &str) -> InitiationOverflow {
     match name {
         "failFast" => InitiationOverflow::FailFast,
         "block" => InitiationOverflow::Block,
         other => panic!("unknown overflow {other}"),
-    }
-}
-
-fn admission_name(a: InitiationAdmission) -> &'static str {
-    match a {
-        InitiationAdmission::Admitted => "admitted",
-        InitiationAdmission::Wait => "wait",
-        InitiationAdmission::Rejected => "rejected",
-    }
-}
-
-fn transport_pool_from(init: &Value) -> TransportPool {
-    let overflow = overflow_of(s(init, "overflow"));
-    match s(init, "sizing") {
-        "fromCap" => TransportPool::new(
-            u32_(init, "cap"),
-            u32_(init, "streamsPerConnection"),
-            overflow,
-            u(init, "maxWaitMs"),
-        ),
-        "boundedToPool" => TransportPool::bounded(
-            u32_(init, "connections"),
-            u32_(init, "streamsPerConnection"),
-            u32_(init, "cap"),
-            overflow,
-            u(init, "maxWaitMs"),
-        ),
-        other => panic!("unknown sizing {other}"),
     }
 }
 
@@ -658,7 +777,14 @@ impl Machine for TransportPool {
         match s(e, "type") {
             "acquire" => {
                 let (admission, new_connection) = self.acquire(u(e, "waitedMs"));
-                json!({ "admission": admission_name(admission), "newConnection": new_connection })
+                json!({
+                    "admission": match admission {
+                        InitiationAdmission::Admitted => "admitted",
+                        InitiationAdmission::Wait => "wait",
+                        InitiationAdmission::Rejected => "rejected",
+                    },
+                    "newConnection": new_connection,
+                })
             }
             "release" => {
                 self.release(b(e, "onClosedConnection"));
@@ -676,14 +802,14 @@ impl Machine for TransportPool {
                 );
                 json!({ "queuedMs": t.queued_ms, "serverMs": t.server_ms })
             }
-            t => panic!("unknown transportPool event {t}"),
+            other => panic!("unknown transportPool event {other}"),
         }
     }
     fn state(&self) -> Value {
         json!({
             "connections": self.connections,
             "streamsPerConnection": self.streams,
-            "wireCapacity": self.wire_capacity(),
+            "wireCapacity": wire_capacity(self.connections, self.streams),
             "cap": self.cap,
             "overflow": match self.overflow {
                 InitiationOverflow::FailFast => "failFast",
@@ -738,7 +864,30 @@ fn construct(machine: &str, init: &Value) -> Box<dyn Machine> {
             },
             u(init, "ackTimeoutMs"),
         )),
-        "transportPool" => Box::new(transport_pool_from(init)),
+        "falconLink" => Box::new(FalconLink::new(
+            u(init, "baseMs"),
+            u(init, "capMs"),
+            u32_(init, "maxFailures"),
+            u(init, "reprobeMs"),
+            u(init, "minUpMs"),
+            u(init, "nowMs"),
+        )),
+        "transportPool" => Box::new(match s(init, "sizing") {
+            "fromCap" => TransportPool::from_cap(
+                u32_(init, "cap"),
+                u32_(init, "streamsPerConnection"),
+                overflow(s(init, "overflow")),
+                u(init, "maxWaitMs"),
+            ),
+            "boundedToPool" => TransportPool::bounded(
+                u32_(init, "connections"),
+                u32_(init, "streamsPerConnection"),
+                u32_(init, "cap"),
+                overflow(s(init, "overflow")),
+                u(init, "maxWaitMs"),
+            ),
+            other => panic!("unknown sizing {other}"),
+        }),
         other => panic!("unknown machine {other}"),
     }
 }
@@ -759,6 +908,10 @@ fn every_golden_trace_replays_against_the_kernel() {
     for (file, text) in TRACES {
         let doc: Value = serde_json::from_str(text).expect("trace is JSON");
         let machine = s(&doc, "machine");
+        if machine == "defaults" {
+            // No steps: replayed by `every_defaults_case_resolves` below.
+            continue;
+        }
         let cases = doc["cases"].as_array().expect("cases[]");
         assert!(!cases.is_empty(), "{file}: no cases");
         for case in cases {
@@ -802,4 +955,143 @@ fn every_vendored_trace_file_is_replayed() {
     let mut replayed: Vec<String> = TRACES.iter().map(|(f, _)| f.to_string()).collect();
     replayed.sort();
     assert_eq!(on_disk, replayed);
+}
+
+// ---------------------------------------------------------------------------------------
+// Defaults conformance (`defaults.json`, machine `defaults`)
+// ---------------------------------------------------------------------------------------
+
+/// Keys this SDK deliberately does not resolve to the Ada default yet: an explicit,
+/// reviewed exception list (key, reason). Every case of a listed key is skipped; an entry
+/// whose key is no longer in the trace fails, so the list cannot go stale.
+const DEFAULTS_EXCEPTIONS: [(&str, &str); 12] = [
+    (
+        "worker.maxJobsActive",
+        "JobWorkerConfig defaults max_jobs_to_activate to 10 (CAMUNDA_WORKER_MAX_CONCURRENT_JOBS), Ada 32; tracked in the follow-up linked from tests/contract/README.md",
+    ),
+    (
+        "worker.commandAckTimeoutMs",
+        "the Falcon ack timeout is the worker request timeout (10 s), not a separate 30 s knob; tracked in the follow-up",
+    ),
+    (
+        "call.maxAttempts",
+        "RetryConfig defaults max_attempts to 4 (CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS), Ada 3; tracked in the follow-up",
+    ),
+    (
+        "call.retryMaxMs",
+        "RetryConfig defaults max_delay_ms to 5000 (CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS), Ada 2000; tracked in the follow-up",
+    ),
+    (
+        "initiation.maxInFlight",
+        "the initiation limiter is kernel-only: not wired into the client, no CAMUNDA_SDK_INITIATION_* config; tracked in the follow-up",
+    ),
+    (
+        "initiation.overflow",
+        "the initiation limiter is kernel-only; tracked in the follow-up",
+    ),
+    (
+        "initiation.maxWaitMs",
+        "the initiation limiter is kernel-only; tracked in the follow-up",
+    ),
+    (
+        "falcon.reconnectBaseMs",
+        "the Falcon adapter does not drive the falconLink kernel yet (no reconnect config); tracked in the follow-up",
+    ),
+    (
+        "falcon.reconnectCapMs",
+        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+    ),
+    (
+        "falcon.maxFailures",
+        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+    ),
+    (
+        "falcon.reprobeMs",
+        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+    ),
+    (
+        "falcon.minUpMs",
+        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+    ),
+];
+
+/// The SDK adapter: resolve `key` from a client and worker built with no configuration in
+/// a clean environment (only `env`, when given). `Err` means resolving failed. `None`
+/// means the adapter does not map the key.
+fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value, String>> {
+    let lookup = |k: &str| env.filter(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let config = match crate::CamundaConfig::resolve(&lookup, &std::collections::HashMap::new()) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let worker = crate::JobWorkerConfig::from_defaults("defaults", &config.worker_defaults);
+    let auth = AuthBackoff::default();
+    let v = match key {
+        "worker.pollIntervalMs" => json!(worker.poll_interval_ms),
+        "worker.pollErrorBaseMs" => json!(worker.poll_backoff_base_ms),
+        "worker.pollErrorCapMs" => json!(worker.max_poll_backoff_ms),
+        "auth.backoffBaseMs" => json!(auth.base_ms),
+        "auth.backoffCapMs" => json!(auth.cap_ms),
+        "jobCommandRetry.unfencedFailAndError" => {
+            json!(match config.job_command_retry.unfenced_fail_and_error {
+                crate::UnfencedFailAndError::Off => "Off",
+                crate::UnfencedFailAndError::WithinLease => "Within_Lease",
+            })
+        }
+        "jobCommandRetry.leaseMarginMs" => json!(config.job_command_retry.lease_margin_ms),
+        "call.retryBaseMs" => json!(config.retry.base_delay_ms),
+        "call.retryUnknownOutcome" => json!(config.retry_unknown_outcome),
+        "gate.floorBackoffBaseMs" => {
+            json!(crate::runtime::backpressure::BACKOFF_INITIAL.as_millis() as u64)
+        }
+        "gate.floorBackoffCapMs" => {
+            json!(crate::runtime::backpressure::BACKOFF_MAX.as_millis() as u64)
+        }
+        "initiation.retryBackpressure" => json!(config.retry_initiation_backpressure),
+        _ => return None,
+    };
+    Some(Ok(v))
+}
+
+#[test]
+fn every_defaults_case_resolves() {
+    let doc: Value =
+        serde_json::from_str(include_str!("../../tests/contract/traces/defaults.json"))
+            .expect("trace is JSON");
+    assert_eq!(s(&doc, "machine"), "defaults");
+    let cases = doc["cases"].as_array().expect("cases[]");
+    let excepted = |k: &str| DEFAULTS_EXCEPTIONS.iter().any(|(e, _)| *e == k);
+    for (key, _) in DEFAULTS_EXCEPTIONS {
+        assert!(
+            cases.iter().any(|c| s(c, "key") == key),
+            "exception for {key}, which is no longer in defaults.json"
+        );
+        assert!(
+            resolve_default(key, None).is_none(),
+            "exception for {key}, which the adapter maps"
+        );
+    }
+    let mut checked = 0usize;
+    for case in cases {
+        let (name, key) = (s(case, "name"), s(case, "key"));
+        if excepted(key) {
+            continue;
+        }
+        let env = case["env"]
+            .as_object()
+            .map(|e| (e["name"].as_str().unwrap(), e["value"].as_str().unwrap()));
+        let got = resolve_default(key, env)
+            .unwrap_or_else(|| panic!("{name}: key {key} is neither mapped nor an exception"));
+        if case["expect"]["error"] == json!(true) {
+            assert!(got.is_err(), "{name}: expected an error, got {got:?}");
+        } else {
+            assert_eq!(
+                got.as_ref().ok(),
+                Some(&case["expect"]["value"]),
+                "{name}: resolved value"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
 }

@@ -1176,8 +1176,6 @@ pub mod resolved_secret;
 pub use self::resolved_secret::ResolvedSecret;
 pub mod resource_filter;
 pub use self::resource_filter::ResourceFilter;
-pub mod resource_key;
-pub use self::resource_key::ResourceKey;
 pub mod resource_key_filter_property;
 pub use self::resource_key_filter_property::ResourceKeyFilterProperty;
 pub mod resource_result;

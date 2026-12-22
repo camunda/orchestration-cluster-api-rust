@@ -142,11 +142,43 @@ impl Grants {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Counters {
     waited: u64,
     rejected: u64,
     last: contract::CallTiming,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Counters {
+            waited: 0,
+            rejected: 0,
+            last: contract::split_timing(0, 0, 0),
+        }
+    }
+}
+
+/// Adapter reconciliation (the shared kernel has no event for it): a connect granted by
+/// `Pool_Acquire` never opened (it failed), so the connection the kernel counted for it is
+/// not open. Clamps at 0.
+fn connect_abandoned(k: &mut contract::TransportPool) {
+    k.open = k.open.saturating_sub(1);
+}
+
+/// Adapter reconciliation (the shared kernel has no event for it): the replacement for a
+/// kept-alive connection found closed while idle opened outside a grant. No-op when every
+/// connection slot is already open.
+fn replacement_opened(k: &mut contract::TransportPool) {
+    if k.open < k.connections {
+        k.open += 1;
+        if k.lost > 0 {
+            k.lost -= 1;
+            k.reconnects = k.reconnects.saturating_add(1);
+        }
+        // The reconnecting call is live again on its replacement.
+        k.orphaned = k.orphaned.saturating_sub(1);
+    }
 }
 
 /// The per-client transport pool: the kernel plus its waiters.
@@ -167,7 +199,7 @@ impl TransportPool {
             PoolOverflow::Block => InitiationOverflow::Block,
             PoolOverflow::FailFast => InitiationOverflow::FailFast,
         };
-        let kernel = contract::TransportPool::new(
+        let kernel = contract::TransportPool::from_cap(
             config.max_in_flight,
             STREAMS_PER_CONNECTION,
             overflow,
@@ -202,12 +234,12 @@ impl TransportPool {
     /// A granted connect failed: the
     /// connection the kernel counted for it is not open.
     fn connect_abandoned(&self) {
-        self.kernel.lock().unwrap().connect_abandoned();
+        connect_abandoned(&mut self.kernel.lock().unwrap());
     }
 
     /// The ungranted replacement for an idle connection found closed opened.
     fn replacement_opened(&self) {
-        self.kernel.lock().unwrap().replacement_opened();
+        replacement_opened(&mut self.kernel.lock().unwrap());
     }
 
     pub(crate) fn stats(&self) -> TransportPoolStats {
@@ -218,7 +250,7 @@ impl TransportPool {
             max_connections: k.connections,
             in_flight: k.in_flight,
             open_connections: k.open,
-            reconnects: k.reconnects,
+            reconnects: u64::from(k.reconnects),
             connects_granted: self.grants.connects_granted.load(Ordering::Relaxed),
             connects_ungranted: self.grants.connects_ungranted.load(Ordering::Relaxed),
             waited: c.waited,
@@ -592,7 +624,7 @@ mod reconcile_tests {
 
     #[test]
     fn an_idle_close_and_its_replacement_keep_the_live_socket_counted() {
-        let mut k = contract::TransportPool::new(1, 1, InitiationOverflow::FailFast, 0);
+        let mut k = contract::TransportPool::from_cap(1, 1, InitiationOverflow::FailFast, 0);
         let (_, new) = k.acquire(0);
         assert!(new);
         k.release(false);
@@ -600,7 +632,7 @@ mod reconcile_tests {
         let (_, new) = k.acquire(0);
         assert!(!new, "the kernel still thinks the socket is open");
         k.connection_closed(0);
-        k.replacement_opened();
+        super::replacement_opened(&mut k);
         assert_eq!((k.open, k.reconnects), (1, 1));
         k.release(false);
         let (_, new) = k.acquire(0);
@@ -609,10 +641,10 @@ mod reconcile_tests {
 
     #[test]
     fn a_failed_granted_connect_is_not_counted_open() {
-        let mut k = contract::TransportPool::new(1, 1, InitiationOverflow::FailFast, 0);
+        let mut k = contract::TransportPool::from_cap(1, 1, InitiationOverflow::FailFast, 0);
         let (_, new) = k.acquire(0);
         assert!(new);
-        k.connect_abandoned();
+        super::connect_abandoned(&mut k);
         assert_eq!(k.open, 0);
         k.release(false);
         let (_, new) = k.acquire(0);
@@ -621,14 +653,14 @@ mod reconcile_tests {
 
     #[test]
     fn a_reconnected_call_does_not_leave_its_busy_replacement_idle() {
-        let mut k = contract::TransportPool::new(2, 1, InitiationOverflow::FailFast, 0);
+        let mut k = contract::TransportPool::from_cap(2, 1, InitiationOverflow::FailFast, 0);
         let (_, new) = k.acquire(0);
         assert!(new);
         k.release(false);
         let (_, new) = k.acquire(0);
         assert!(!new);
         k.connection_closed(0);
-        k.replacement_opened();
+        super::replacement_opened(&mut k);
         assert_eq!(
             k.idle_streams(),
             0,

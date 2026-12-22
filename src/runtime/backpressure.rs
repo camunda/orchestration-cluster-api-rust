@@ -68,9 +68,11 @@ const WINDOW_IDLE_RESET: Duration = Duration::from_secs(10);
 
 // Backoff-at-floor: rate-limit when concurrency cannot drop any further.
 /// Initial backoff applied when stuck at the floor while severe.
-const BACKOFF_INITIAL: Duration = Duration::from_millis(25);
+pub(crate) const BACKOFF_INITIAL: Duration =
+    Duration::from_millis(crate::runtime::contract::HttpGate::FLOOR_BACKOFF_BASE_MS);
 /// Ceiling for the backoff-at-floor delay.
-const BACKOFF_MAX: Duration = Duration::from_secs(2);
+pub(crate) const BACKOFF_MAX: Duration =
+    Duration::from_millis(crate::runtime::contract::HttpGate::FLOOR_BACKOFF_CAP_MS);
 /// Multiplier applied to the backoff-at-floor delay on each severe signal at the floor.
 const BACKOFF_ESCALATE: u32 = 2;
 

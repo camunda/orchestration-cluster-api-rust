@@ -1482,7 +1482,7 @@ impl JobWorker {
         {
             Admission::Ran(result) => {
                 enforce_lease_presence(self.config.with_lease, &result.jobs)?;
-                Ok(Admission::Ran(result.jobs))
+                Ok(Admission::Ran(drop_unacknowledgeable_jobs(result.jobs)))
             }
             Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
             Admission::Rejected { error, auth } => Ok(Admission::Rejected { error, auth }),
@@ -1598,6 +1598,13 @@ async fn run_falcon_dispatch(
         let Some(activated) = worker.next_job(Duration::from_millis(500)).await else {
             continue;
         };
+        if !is_dispatchable(&activated) {
+            warn_undispatchable(&activated);
+            // The delivery consumed a credit; return it, or a one-credit window would
+            // stall every later delivery (and resubscribe) after one malformed job.
+            worker.replenish(1);
+            continue;
+        }
         let job = wrap_job(client, activated);
         let handler = handler.clone();
         let worker = worker.clone();
@@ -2016,6 +2023,37 @@ fn enforce_lease_presence(with_lease: bool, jobs: &[models::ActivatedJobResult])
         )?;
     }
     Ok(())
+}
+
+/// Whether an activated job carries an identity the worker can acknowledge. A response
+/// that omitted `jobKey` still decodes (the field is defaultable because the spec lists
+/// it in `x-properties-added-in-version`), leaving an empty key: running a handler for
+/// such a job would do work that can never be completed, failed or errored.
+fn is_dispatchable(job: &models::ActivatedJobResult) -> bool {
+    !job.job_key.value().trim().is_empty()
+}
+
+fn warn_undispatchable(job: &models::ActivatedJobResult) {
+    tracing::warn!(
+        job_type = %job.r#type,
+        "skipping activated job without a jobKey: the response is malformed and the job \
+         cannot be acknowledged; it will time out and be retried by the engine"
+    );
+}
+
+/// Remove (and log) activated jobs that cannot be acknowledged, so no handler runs for them.
+fn drop_unacknowledgeable_jobs(
+    jobs: Vec<models::ActivatedJobResult>,
+) -> Vec<models::ActivatedJobResult> {
+    jobs.into_iter()
+        .filter(|job| {
+            let ok = is_dispatchable(job);
+            if !ok {
+                warn_undispatchable(job);
+            }
+            ok
+        })
+        .collect()
 }
 
 /// Build the optional completion body. A completion needs a body only when it carries
@@ -3790,6 +3828,39 @@ mod tests {
             .unwrap();
     }
 
+    /// Issue #378: a delivery without a usable jobKey is skipped without running the
+    /// handler, and its credit is returned so later deliveries still flow.
+    #[tokio::test]
+    async fn falcon_dispatch_returns_credit_of_skipped_malformed_jobs() {
+        let (client, _rest) = recording_rest_server().await;
+        let (worker, mut stub) = falcon_stub(1, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        for key in ["", "  ", "7"] {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key);
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = seen.clone();
+        let handler: JobHandler = Arc::new(move |job: Job| {
+            rec.lock().unwrap().push(job.key().to_string());
+            Box::pin(async { JobAction::complete() })
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, w, s) = (client.clone(), worker.clone(), stop.clone());
+        let dispatch = tokio::spawn(async move {
+            run_falcon_dispatch(&c, w, handler, 1, falcon_ctx(), &s).await;
+        });
+        let done = stub.next_of("completeJob").await;
+        assert_eq!(done["jobKey"], "7");
+        assert_eq!(*seen.lock().unwrap(), vec!["7".to_string()]);
+        stop.store(true, Ordering::SeqCst);
+        bounded("the dispatch loop to stop", dispatch)
+            .await
+            .unwrap();
+        assert_eq!(worker.subscribe_credits(), 1, "every credit returned");
+    }
+
     /// Issue #254: a healthy connection that never acks is an unknown outcome after the
     /// ack timeout -- never success, no retry with unfenced retries off -- the pending entry
     /// is cleared, the job's credit is returned, and a late ack touches nothing.
@@ -4709,6 +4780,25 @@ mod tests {
             fake_activated_with_lease(None),
         ];
         assert!(enforce_lease_presence(true, &mixed).is_err());
+    }
+
+    #[test]
+    fn jobs_without_a_job_key_are_never_dispatched() {
+        let mut missing = fake_activated();
+        *missing.job_key = models::JobKey::default();
+        let mut blank = fake_activated();
+        *blank.job_key = models::JobKey::assume_exists("  ".to_string());
+        assert!(!is_dispatchable(&missing));
+        assert!(!is_dispatchable(&blank));
+        assert!(is_dispatchable(&fake_activated()));
+
+        // A response body that omitted jobKey decodes to the default and is filtered out.
+        let mut value = serde_json::to_value(fake_activated()).unwrap();
+        value.as_object_mut().unwrap().remove("jobKey");
+        let decoded: models::ActivatedJobResult = serde_json::from_value(value).unwrap();
+        let kept = drop_unacknowledgeable_jobs(vec![decoded, fake_activated()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].job_key.value(), "1");
     }
 
     /// A handler that waits must be controllable by an injected clock. That only holds if
