@@ -22,16 +22,21 @@ cd "$ROOT"
 
 SPEC_REF_DEFAULT="main"
 SPEC_REF="${SPEC_REF:-$SPEC_REF_DEFAULT}"
+# Exact camunda-schema-bundler version. Pinned (not a range) so re-bundling the same
+# SPEC_REF gives the same output on different days; a new bundler release reaches the
+# committed spec only when this pin is bumped deliberately (then the Spec sync PR
+# regenerates). Override for a one-off trial with SCHEMA_BUNDLER_VERSION=x.y.z.
+SCHEMA_BUNDLER_VERSION="${SCHEMA_BUNDLER_VERSION:-2.8.0}"
 BUNDLED_SPEC="external-spec/bundled/rest-api.bundle.json"
 BUNDLED_META="external-spec/bundled/spec-metadata.json"
 # Derived, gitignored generator input (openapi-generator-config.yaml `inputSpec`).
 GENERATOR_SPEC="external-spec/generator/rest-api.json"
 
 if [[ "${1:-}" == "--bundle" || "${1:-}" == "--bundle-only" ]]; then
-  echo "==> Bundling upstream spec (ref: ${SPEC_REF}) via camunda-schema-bundler..."
+  echo "==> Bundling upstream spec (ref: ${SPEC_REF}) via camunda-schema-bundler@${SCHEMA_BUNDLER_VERSION}..."
   # Without --deref-path-local, shared error responses stay as #/paths refs and
   # openapi-generator emits empty error variants instead of ProblemDetail.
-  npx --yes camunda-schema-bundler@^2.5.1 --ref "$SPEC_REF" --deref-path-local \
+  npx --yes "camunda-schema-bundler@${SCHEMA_BUNDLER_VERSION}" --ref "$SPEC_REF" --deref-path-local \
     --output-spec "$BUNDLED_SPEC" \
     --output-metadata "$BUNDLED_META"
 fi
