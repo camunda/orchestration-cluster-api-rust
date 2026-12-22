@@ -216,6 +216,8 @@ async fn probe_topology(
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
+        // Read the body so the connection goes back to the pool instead of being closed.
+        let _ = resp.bytes().await;
         return None;
     }
     let body: Value = resp.json().await.ok()?;
