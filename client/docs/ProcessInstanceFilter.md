@@ -22,7 +22,7 @@ Name | Type | Description | Notes
 **element_id** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The element id associated with the process instance. | [optional]
 **has_element_instance_incident** | Option<**bool**> | Whether the element instance has an incident or not. | [optional]
 **incident_error_hash_code** | Option<[**models::IntegerFilterProperty**](IntegerFilterProperty.md)> | The incident error hash code, associated with this process. | [optional]
-**tags** | Option<**HashSet<String>**> | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | [optional]
+**tags** | Option<**Vec<String>**> | List of tags. Tags need to start with a letter; then alphanumerics, `_`, `-`, `:`, or `.`; length ≤ 100. | [optional]
 **business_id** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The business id associated with the process instance. | [optional]
 **process_definition_id** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The process definition id. | [optional]
 **process_definition_name** | Option<[**models::StringFilterProperty**](StringFilterProperty.md)> | The process definition name. | [optional]
