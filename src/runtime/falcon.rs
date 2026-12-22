@@ -202,6 +202,9 @@ pub async fn detect(
 
 /// The environment-independent part of [`detect`]: probe `/topology` regardless of the
 /// `CAMUNDA_FALCON` / `CAMUNDA_FORCE_REST` flags.
+/// Upper bound on reading a non-2xx topology body to reuse its connection.
+const ERROR_BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn probe_topology(
     rest_address: &str,
     exact: bool,
@@ -216,8 +219,10 @@ async fn probe_topology(
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        // Read the body so the connection goes back to the pool instead of being closed.
-        let _ = resp.bytes().await;
+        // Read the body so the connection goes back to the pool instead of being closed,
+        // but bounded: a gateway that stalls the body must not hold capability detection
+        // open. On expiry the connection is dropped (closed) and we fall back to REST.
+        let _ = tokio::time::timeout(ERROR_BODY_DRAIN_TIMEOUT, resp.bytes()).await;
         return None;
     }
     let body: Value = resp.json().await.ok()?;
