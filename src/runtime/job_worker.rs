@@ -1284,10 +1284,13 @@ impl JobWorker {
             match falcon {
                 Some(w) => {
                     let wait = Duration::from_millis(self.config.poll_interval_ms.clamp(10, 500));
-                    if tokio::time::timeout(wait, slots.wait_free(threshold as u32))
-                        .await
-                        .is_err()
-                    {
+                    // The wake-up is cadence, so it runs on the injected clock (a test
+                    // clock drives the reconnect and shutdown checks it enables).
+                    let freed = tokio::select! {
+                        () = slots.wait_free(threshold as u32) => true,
+                        () = self.client.clock().sleep(wait) => false,
+                    };
+                    if !freed {
                         if !w.is_rest_only() {
                             Self::reap_finished(tasks);
                             return Ok(());
