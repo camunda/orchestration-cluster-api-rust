@@ -35,8 +35,8 @@ pub use runtime::backpressure::{
 pub use runtime::client::{CamundaClient, CamundaOptions, CreateProcessInstanceOptions};
 pub use runtime::clock::{live_clock, Clock, ClockController, EngineClock, LiveClock};
 pub use runtime::config::{
-    CamundaConfig, JobCommandRetryConfig, LogLevel, RetryConfig, TlsConfig, UnfencedFailAndError,
-    WorkerDefaults,
+    CamundaConfig, InitiationLimitConfig, InitiationOverflow, JobCommandRetryConfig, LogLevel,
+    RetryConfig, TlsConfig, UnfencedFailAndError, WorkerDefaults,
 };
 pub use runtime::errors::{CamundaError, Result};
 pub use runtime::eventual::ConsistencyOptions;

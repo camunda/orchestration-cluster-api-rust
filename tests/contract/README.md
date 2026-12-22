@@ -16,7 +16,7 @@ trace here against that kernel in `cargo test` (no broker), and fails if a trace
 added here without being replayed. `traces/defaults.json` has no steps: it is replayed by
 `every_defaults_case_resolves` against the SDK's resolved configuration, with the keys the
 SDK does not match yet listed in `DEFAULTS_EXCEPTIONS` (tracked in
-https://github.com/camunda/orchestration-cluster-api-rust/issues/397).
+https://github.com/camunda/orchestration-cluster-api-rust/issues/403).
 
 To update: fetch the same paths at a newer upstream commit (the repo is private, e.g.
 `gh api -H "Accept: application/vnd.github.raw" repos/camunda/orchestration-cluster-api-ada/contents/spec/traces/<f>?ref=<sha>`),

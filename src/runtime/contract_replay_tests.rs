@@ -964,54 +964,26 @@ fn every_vendored_trace_file_is_replayed() {
 /// Keys this SDK deliberately does not resolve to the Ada default yet: an explicit,
 /// reviewed exception list (key, reason). Every case of a listed key is skipped; an entry
 /// whose key is no longer in the trace fails, so the list cannot go stale.
-const DEFAULTS_EXCEPTIONS: [(&str, &str); 12] = [
-    (
-        "worker.maxJobsActive",
-        "JobWorkerConfig defaults max_jobs_to_activate to 10 (CAMUNDA_WORKER_MAX_CONCURRENT_JOBS), Ada 32; tracked in the follow-up linked from tests/contract/README.md",
-    ),
-    (
-        "worker.commandAckTimeoutMs",
-        "the Falcon ack timeout is the worker request timeout (10 s), not a separate 30 s knob; tracked in the follow-up",
-    ),
-    (
-        "call.maxAttempts",
-        "RetryConfig defaults max_attempts to 4 (CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS), Ada 3; tracked in the follow-up",
-    ),
-    (
-        "call.retryMaxMs",
-        "RetryConfig defaults max_delay_ms to 5000 (CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS), Ada 2000; tracked in the follow-up",
-    ),
-    (
-        "initiation.maxInFlight",
-        "the initiation limiter is kernel-only: not wired into the client, no CAMUNDA_SDK_INITIATION_* config; tracked in the follow-up",
-    ),
-    (
-        "initiation.overflow",
-        "the initiation limiter is kernel-only; tracked in the follow-up",
-    ),
-    (
-        "initiation.maxWaitMs",
-        "the initiation limiter is kernel-only; tracked in the follow-up",
-    ),
+const DEFAULTS_EXCEPTIONS: [(&str, &str); 5] = [
     (
         "falcon.reconnectBaseMs",
-        "the Falcon adapter does not drive the falconLink kernel yet (no reconnect config); tracked in the follow-up",
+        "the Falcon adapter does not drive the falconLink kernel yet (no reconnect config); https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
     ),
     (
         "falcon.reconnectCapMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
     ),
     (
         "falcon.maxFailures",
-        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
     ),
     (
         "falcon.reprobeMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
     ),
     (
         "falcon.minUpMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; tracked in the follow-up",
+        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
     ),
 ];
 
@@ -1030,6 +1002,16 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         "worker.pollIntervalMs" => json!(worker.poll_interval_ms),
         "worker.pollErrorBaseMs" => json!(worker.poll_backoff_base_ms),
         "worker.pollErrorCapMs" => json!(worker.max_poll_backoff_ms),
+        "worker.maxJobsActive" => json!(worker.max_jobs_to_activate),
+        "worker.commandAckTimeoutMs" => json!(worker.command_ack_timeout_ms),
+        "call.maxAttempts" => json!(config.retry.max_attempts),
+        "call.retryMaxMs" => json!(config.retry.max_delay_ms),
+        "initiation.maxInFlight" => json!(config.initiation_limit.max_in_flight),
+        "initiation.overflow" => json!(match config.initiation_limit.overflow {
+            crate::InitiationOverflow::FailFast => "Fail_Fast",
+            crate::InitiationOverflow::Block => "Block",
+        }),
+        "initiation.maxWaitMs" => json!(config.initiation_limit.max_wait_ms),
         "auth.backoffBaseMs" => json!(auth.base_ms),
         "auth.backoffCapMs" => json!(auth.cap_ms),
         "jobCommandRetry.unfencedFailAndError" => {
