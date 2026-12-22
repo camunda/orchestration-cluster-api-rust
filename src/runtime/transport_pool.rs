@@ -166,8 +166,10 @@ pub(crate) fn bind_send_cutoff(stop_ms: i64) {
 /// call's connect pending (so no connection was handed to the request), `send` is dropped
 /// and [`PastSendCutoff`] returned: the checkout and the hand-over to the connection both
 /// happen while `send` is polled, so nothing can carry the request out after that. A
-/// timer wakes the call at the cut-off. Once a connection was handed over the request is
-/// on the wire, and `send` runs to its end. Outside an admitted call, or with no cut-off
+/// timer, armed only while the connect is pending, wakes the call at the cut-off. Once a
+/// connection was handed over (the request is ready for the wire and no connect is
+/// pending) the request is on the wire: the timer is dropped, so it never runs (or moves
+/// the clock) while the request awaits its response, and `send` runs to its end. Outside an admitted call, or with no cut-off
 /// bound, it is `send` unchanged.
 pub(crate) async fn until_send_cutoff<F: Future>(
     send: F,
@@ -178,44 +180,84 @@ pub(crate) async fn until_send_cutoff<F: Future>(
     let clock = lease.pool.clock.clone();
     tokio::pin!(send);
     // The timer for the cut-off it was made for; `None` once it fired.
-    type Timer<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
     let mut timer: Option<(i64, Option<Timer<'_>>)> = None;
+    // The request has its connection: the cut-off no longer applies, and its timer is
+    // dropped so it never runs (or moves the clock) while the request awaits its response.
+    let mut handed_over = false;
     std::future::poll_fn(|cx| {
-        // Loop so the cut-off is re-checked after the timer fires: polling the timer can
-        // itself move the clock past the cut-off (a clock whose sleep advances time), and
-        // `send` must not be polled on a reading taken before that.
-        while let Some(stop) = lease.send_stop_ms() {
-            let now = wall_millis(clock.as_ref());
-            if stop <= now && lease.connecting.load(Ordering::Acquire) {
-                lease.connecting.store(false, Ordering::Release);
-                return Poll::Ready(Err(PastSendCutoff));
-            }
-            if timer.as_ref().map(|t| t.0) != Some(stop) {
-                let wait = std::time::Duration::from_millis(
-                    u64::try_from(stop.saturating_sub(now)).unwrap_or(0),
-                );
-                timer = Some((stop, Some(clock.sleep(wait))));
-            }
-            let fired = match timer.as_mut() {
-                Some((_, slot @ Some(_))) => {
-                    let ready = slot
-                        .as_mut()
-                        .is_some_and(|t| t.as_mut().poll(cx).is_ready());
-                    if ready {
-                        *slot = None;
-                    }
-                    ready
-                }
-                _ => false,
-            };
-            if !fired {
-                break;
-            }
+        if handed_over {
+            return send.as_mut().poll(cx).map(Ok);
+        }
+        // The previous poll left the connect pending: drop the send if the cut-off passed.
+        if past_cutoff(&lease, clock.as_ref(), cx, &mut timer) {
+            lease.connecting.store(false, Ordering::Release);
+            return Poll::Ready(Err(PastSendCutoff));
         }
         lease.connecting.store(false, Ordering::Release);
-        send.as_mut().poll(cx).map(Ok)
+        let polled = send.as_mut().poll(cx);
+        if polled.is_pending() {
+            if lease.connecting.load(Ordering::Acquire) {
+                // Still waiting for a connection: arm the timer (or stop at once if the
+                // cut-off passed meanwhile; nothing was handed over in this poll).
+                if past_cutoff(&lease, clock.as_ref(), cx, &mut timer) {
+                    lease.connecting.store(false, Ordering::Release);
+                    return Poll::Ready(Err(PastSendCutoff));
+                }
+            } else if lease.sent_at.lock().unwrap().is_some() {
+                // Ready for the wire and no connect pending: the request has its connection.
+                handed_over = true;
+                timer = None;
+            }
+        }
+        polled.map(Ok)
     })
     .await
+}
+
+/// The cut-off timer of [`until_send_cutoff`].
+type Timer<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// While `lease`'s connect is pending: `true` once its send cut-off passed. Otherwise the
+/// timer is armed to wake the call at the cut-off. Loops so the cut-off is re-checked
+/// after the timer fires: polling the timer can itself move the clock past the cut-off
+/// (a clock whose sleep advances time). With no connect pending the timer is not polled.
+fn past_cutoff<'a>(
+    lease: &Lease,
+    clock: &'a dyn Clock,
+    cx: &mut Context<'_>,
+    timer: &mut Option<(i64, Option<Timer<'a>>)>,
+) -> bool {
+    while let Some(stop) = lease.send_stop_ms() {
+        if !lease.connecting.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = wall_millis(clock);
+        if stop <= now {
+            return true;
+        }
+        if timer.as_ref().map(|t| t.0) != Some(stop) {
+            let wait = std::time::Duration::from_millis(
+                u64::try_from(stop.saturating_sub(now)).unwrap_or(0),
+            );
+            *timer = Some((stop, Some(clock.sleep(wait))));
+        }
+        let fired = match timer.as_mut() {
+            Some((_, slot @ Some(_))) => {
+                let ready = slot
+                    .as_mut()
+                    .is_some_and(|t| t.as_mut().poll(cx).is_ready());
+                if ready {
+                    *slot = None;
+                }
+                ready
+            }
+            _ => false,
+        };
+        if !fired {
+            return false;
+        }
+    }
+    false
 }
 
 /// The clock's wall time in epoch milliseconds.
@@ -1173,6 +1215,57 @@ mod tests {
             .await;
         assert!(out.is_err(), "the send ran past its cut-off");
         assert!(!sent.load(Ordering::SeqCst));
+        p.release(&lease);
+    }
+
+    /// Once the request has its connection, the cut-off timer is dropped: it must not run
+    /// (and move a clock whose sleep advances time) while the request awaits its response.
+    #[tokio::test]
+    async fn the_cutoff_timer_is_dropped_once_the_connection_is_handed_over() {
+        let clock = Arc::new(crate::runtime::clock::ManualClock::new());
+        let p = Arc::new(TransportPool::new(
+            &TransportPoolConfig {
+                max_in_flight: 2,
+                overflow: PoolOverflow::Block,
+                max_wait_ms: 1_000,
+            },
+            clock.clone(),
+        ));
+        let lease = p.acquire().await.unwrap();
+        let start = wall_millis(clock.as_ref());
+        let out = CURRENT
+            .scope(lease.clone(), {
+                let (lease, clock) = (lease.clone(), clock.clone());
+                async move {
+                    bind_send_cutoff(start + 50);
+                    let mut polls = 0;
+                    until_send_cutoff(std::future::poll_fn(move |cx| {
+                        polls += 1;
+                        match polls {
+                            1 => {
+                                // A kept-alive connection is handed over at once: the
+                                // request is on the wire.
+                                lease.mark_sent(clock.as_ref(), false);
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                            2..=5 => {
+                                // Awaiting the response.
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                            _ => Poll::Ready(wall_millis(clock.as_ref())),
+                        }
+                    }))
+                    .await
+                }
+            })
+            .await;
+        let at_response = out.expect("a handed-over send runs to its end");
+        assert!(
+            at_response < start + 50,
+            "the cut-off timer moved the clock while the request awaited its response"
+        );
         p.release(&lease);
     }
 }

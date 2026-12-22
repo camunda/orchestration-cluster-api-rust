@@ -964,28 +964,7 @@ fn every_vendored_trace_file_is_replayed() {
 /// Keys this SDK deliberately does not resolve to the Ada default yet: an explicit,
 /// reviewed exception list (key, reason). Every case of a listed key is skipped; an entry
 /// whose key is no longer in the trace fails, so the list cannot go stale.
-const DEFAULTS_EXCEPTIONS: [(&str, &str); 5] = [
-    (
-        "falcon.reconnectBaseMs",
-        "the Falcon adapter does not drive the falconLink kernel yet (no reconnect config); https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
-    ),
-    (
-        "falcon.reconnectCapMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
-    ),
-    (
-        "falcon.maxFailures",
-        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
-    ),
-    (
-        "falcon.reprobeMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
-    ),
-    (
-        "falcon.minUpMs",
-        "the Falcon adapter does not drive the falconLink kernel yet; https://github.com/camunda/orchestration-cluster-api-rust/issues/403",
-    ),
-];
+const DEFAULTS_EXCEPTIONS: [(&str, &str); 0] = [];
 
 /// The SDK adapter: resolve `key` from a client and worker built with no configuration in
 /// a clean environment (only `env`, when given). `Err` means resolving failed. `None`
@@ -1000,6 +979,7 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         crate::InitiationLimitConfig::resolve(&lookup, &std::collections::HashMap::new());
     let worker = crate::JobWorkerConfig::from_defaults("defaults", &config.worker_defaults);
     let auth = AuthBackoff::default();
+    let falcon = crate::runtime::falcon::FalconLinkConfig::default();
     let v = match key {
         "worker.pollIntervalMs" => json!(worker.poll_interval_ms),
         "worker.pollErrorBaseMs" => json!(worker.poll_backoff_base_ms),
@@ -1031,6 +1011,11 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         "gate.floorBackoffCapMs" => {
             json!(crate::runtime::backpressure::BACKOFF_MAX.as_millis() as u64)
         }
+        "falcon.reconnectBaseMs" => json!(falcon.reconnect_base_ms),
+        "falcon.reconnectCapMs" => json!(falcon.reconnect_cap_ms),
+        "falcon.maxFailures" => json!(falcon.max_failures),
+        "falcon.reprobeMs" => json!(falcon.reprobe_ms),
+        "falcon.minUpMs" => json!(falcon.min_up_ms),
         "initiation.retryBackpressure" => json!(config.retry_initiation_backpressure),
         _ => return None,
     };

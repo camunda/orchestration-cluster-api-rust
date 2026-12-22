@@ -875,6 +875,7 @@ CONFIGURATION_TYPES = [
     "PoolOverflow",
     "ConsistencyOptions",
     "LogLevel",
+    "FalconLinkConfig",
 ]
 WORKER_TYPES = [
     "JobWorker",

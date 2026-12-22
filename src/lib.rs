@@ -41,6 +41,7 @@ pub use runtime::config::{
 };
 pub use runtime::errors::{CamundaError, Result};
 pub use runtime::eventual::ConsistencyOptions;
+pub use runtime::falcon::FalconLinkConfig;
 pub use runtime::job_result::{
     AdHocSubProcessResult, CompletionResult, UserTaskCorrections, UserTaskResult,
 };

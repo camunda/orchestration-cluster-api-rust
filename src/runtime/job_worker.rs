@@ -113,6 +113,17 @@ impl SlotLease {
         self.count
     }
 
+    /// Release every slot beyond the first `keep`.
+    fn truncate(&mut self, keep: u32) {
+        if keep < self.count {
+            let _surplus = SlotLease {
+                slots: Arc::clone(&self.slots),
+                count: self.count - keep,
+            };
+            self.count = keep;
+        }
+    }
+
     /// Split one slot off this lease, for one dispatched job.
     fn split_one(&mut self) -> SlotLease {
         debug_assert!(self.count > 0);
@@ -1162,6 +1173,7 @@ impl JobWorker {
             let caps = caps.clone();
             match self.try_run_falcon_stream(handler.clone(), caps).await {
                 Ok(()) => return Ok(()),
+                Err(FalconStartError::RestPollFailed(e)) => return Err(e),
                 Err(FalconStartError::SubscribeFailed(e)) => {
                     tracing::warn!(
                         job_type = %self.config.job_type,
@@ -1180,6 +1192,23 @@ impl JobWorker {
         // subscription handshake). Fires whether we're pure-REST or fell back from a
         // failed Falcon subscribe.
         self.fire_ready();
+        let slots = WorkerSlots::new(self.config.max_jobs_to_activate as usize);
+        let mut tasks = tokio::task::JoinSet::new();
+        self.rest_poll_loop(handler, None, &slots, &mut tasks).await
+    }
+
+    /// The REST poll loop. With `falcon`, it also ends once that stream worker's link has
+    /// left REST-only mode: its in-flight jobs then stay in `tasks` (holding their slots
+    /// and delivery credits) so push dispatch resumes at once instead of waiting for them.
+    /// `slots` and `tasks` are shared with the Falcon dispatch loop, so the capacity bound
+    /// spans both, and whoever stops last drains `tasks`.
+    async fn rest_poll_loop(
+        &self,
+        handler: JobHandler,
+        falcon: Option<&super::falcon::FalconStreamWorker>,
+        slots: &Arc<WorkerSlots>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> Result<()> {
         let poll_interval = Duration::from_millis(self.config.poll_interval_ms);
 
         // Credit-based dispatch: the contract kernel's activation slots, `capacity` =
@@ -1189,10 +1218,8 @@ impl JobWorker {
         // mirroring the credit window the Falcon (push) transport already uses. A single
         // slow handler no longer blocks the next `activate_jobs` call, it only occupies
         // one of the credits.
-        let capacity = self.config.max_jobs_to_activate as usize;
-        // `run_boxed` rejects a non-positive `max_jobs_to_activate`, so `capacity` is
+        // `run_boxed` rejects a non-positive `max_jobs_to_activate`, so the slot capacity is
         // always >= 1 here and the window always hands out at least one slot.
-        let slots = WorkerSlots::new(capacity);
         let threshold = self.config.effective_activation_threshold();
 
         // In-flight handler tasks. We spawn dispatched jobs here instead of dropping the
@@ -1200,7 +1227,6 @@ impl JobWorker {
         // every running handler + follow-up command, honouring the documented graceful
         // drain of `JobWorkerHandle::shutdown`/`stop_all_workers`. Reaping the set also
         // preserves the panic reporting a plain `tokio::spawn` would swallow.
-        let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
         // Activation pacing comes from the contract kernel: this worker's poll machine
         // (`activate.error-backoff`, `activate.backoff-reset`, `activate.empty-pacing`)
@@ -1222,6 +1248,27 @@ impl JobWorker {
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
+            if falcon.is_some_and(|w| !w.is_rest_only()) {
+                // Hand over to push dispatch without draining: the in-flight REST jobs
+                // keep their slots and credits in the shared `tasks`.
+                Self::reap_finished(tasks);
+                return Ok(());
+            }
+            if let Some(w) = falcon {
+                // A re-probe may have reconnected, buffered a delivery and given up again
+                // between two checks of the mode: run such stranded deliveries now (they
+                // hold a delivery credit but no slot) instead of leaving them unread.
+                dispatch_buffered_over_rest(
+                    &self.client,
+                    w,
+                    &handler,
+                    self.config
+                        .effective_job_command_retry(self.client.config().job_command_retry),
+                    slots,
+                    tasks,
+                )
+                .await;
+            }
 
             // Block until at least `threshold` credits are free, then take up to a
             // bounded batch of the other free credits without blocking. When the worker
@@ -1232,7 +1279,27 @@ impl JobWorker {
             // over-fetches beyond the in-flight cap. The batch is capped at
             // `MAX_ACTIVATE_BATCH` so a huge configured `max_jobs_to_activate` cannot
             // request an unbounded batch — the full window fills over successive polls.
-            slots.wait_free(threshold as u32).await;
+            // With a link, wake periodically while parked so a reconnect hands over to
+            // push dispatch at once instead of waiting for a REST job to free a slot.
+            match falcon {
+                Some(w) => {
+                    let wait = Duration::from_millis(self.config.poll_interval_ms.clamp(10, 500));
+                    // The wake-up is cadence, so it runs on the injected clock (a test
+                    // clock drives the reconnect and shutdown checks it enables).
+                    let freed = tokio::select! {
+                        () = slots.wait_free(threshold as u32) => true,
+                        () = self.client.clock().sleep(wait) => false,
+                    };
+                    if !freed {
+                        if !w.is_rest_only() {
+                            Self::reap_finished(tasks);
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                None => slots.wait_free(threshold as u32).await,
+            }
             // Shutdown may have been requested while we were parked waiting for a slot.
             // Recheck before building an activation request so we never activate and
             // dispatch a fresh job after `shutdown()` was called.
@@ -1241,7 +1308,37 @@ impl JobWorker {
             }
             // The kernel sizes the batch: `min(capacity - inFlight, MAX_ACTIVATE_BATCH)`.
             let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
-            let want = permits.count() as i32;
+            // In REST-only mode the link's delivery window is shared with this loop: hold
+            // a credit per requested job (before the request goes out), so a re-probe that
+            // reconnects mid-activation never re-grants credits REST jobs still occupy.
+            // If a re-probe reconnected after the mode check above, the gateway already owns
+            // these credits: decline, release the slots and hand back to push dispatch.
+            let mut permits = permits;
+            let credit_hold = match falcon {
+                Some(w) => match w.try_hold_credits(permits.count()) {
+                    Some(hold) if hold.count() == 0 => {
+                        // Every credit is held by deliveries not yet settled: activate
+                        // nothing until one settles.
+                        drop((hold, permits));
+                        Self::reap_finished(tasks);
+                        self.client
+                            .clock()
+                            .sleep(Duration::from_millis(interval_floor_ms.clamp(10, 500)))
+                            .await;
+                        continue;
+                    }
+                    Some(hold) => {
+                        permits.truncate(hold.count());
+                        Some(hold)
+                    }
+                    None => {
+                        drop(permits);
+                        Self::reap_finished(tasks);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
 
             // Only a retry that already slept its `activate.error-backoff` delay skips the
             // gate's backoff-at-floor sleep; the first poll (and any poll after a success)
@@ -1251,26 +1348,37 @@ impl JobWorker {
             // The probe is taken inside `poll`, after the backpressure permit wait, so a
             // queued activation never dispatches on stale admission. Arm the recovery
             // notification first so a rejection cleared mid-attempt is never missed.
+            let want = permits.count() as i32;
             let recovered = self.client.auth_recovered();
             tokio::pin!(recovered);
             recovered.as_mut().enable();
             // A 401/403 comes back with the auth window already stepped (inside the
             // permit); carry that decision so the worker never steps `Rejected` twice.
-            let polled = match self.poll(want, consecutive_failures > 0).await {
+            let polled = match self.poll(want, consecutive_failures > 0, falcon).await {
                 Ok(Admission::Rejected { error, auth }) => Err((error, Some(auth))),
                 Ok(other) => Ok(other),
                 Err(e) => Err((e, None)),
             };
             let jobs = match polled {
+                Ok(Admission::Abandoned) => {
+                    // The link reconnected while this activation waited for its
+                    // backpressure permit; nothing was sent. Release the slots and the
+                    // credit hold and hand back to push dispatch.
+                    drop((permits, credit_hold));
+                    Self::reap_finished(tasks);
+                    return Ok(());
+                }
                 Ok(Admission::AuthHeld { wait_ms }) => {
                     drop(permits);
-                    Self::reap_finished(&mut tasks);
-                    self.sleep_auth_wait(
-                        Duration::from_millis(wait_ms.max(1)),
-                        Duration::ZERO,
-                        recovered,
-                    )
-                    .await;
+                    Self::reap_finished(tasks);
+                    tokio::select! {
+                        _ = self.sleep_auth_wait(
+                            Duration::from_millis(wait_ms.max(1)),
+                            Duration::ZERO,
+                            recovered,
+                        ) => {}
+                        _ = self.until_reconnected(falcon) => {}
+                    }
                     continue;
                 }
                 Ok(Admission::Ran(jobs)) => {
@@ -1318,7 +1426,7 @@ impl JobWorker {
                             error = %e,
                             "job polling failed; stopping worker",
                         );
-                        Self::drain_all(&mut tasks).await;
+                        Self::drain_all(tasks).await;
                         return Err(e);
                     }
                     let class = classify_poll_error(&e);
@@ -1373,11 +1481,17 @@ impl JobWorker {
                             "job polling still failing",
                         );
                     }
-                    Self::reap_finished(&mut tasks);
-                    if auth {
-                        self.sleep_auth_wait(delay, auth_floor, recovered).await;
-                    } else {
-                        self.sleep_unless_stopped(delay).await;
+                    Self::reap_finished(tasks);
+                    // A reconnect cuts the wait short so pushed jobs are not left unread.
+                    tokio::select! {
+                        _ = async {
+                            if auth {
+                                self.sleep_auth_wait(delay, auth_floor, recovered).await;
+                            } else {
+                                self.sleep_unless_stopped(delay).await;
+                            }
+                        } => {}
+                        _ = self.until_reconnected(falcon) => {}
                     }
                     continue;
                 }
@@ -1387,23 +1501,25 @@ impl JobWorker {
                 drop(permits);
                 // Reap any finished handlers so panics are reported and the set stays
                 // bounded during idle stretches.
-                Self::reap_finished(&mut tasks);
-                // `activate.empty-pacing`: the poll machine's empty wait (the interval).
-                self.client
-                    .clock()
-                    .sleep(Duration::from_millis(
+                Self::reap_finished(tasks);
+                // `activate.empty-pacing`: the poll machine's empty wait (the interval),
+                // cut short by a reconnect so pushed jobs are not left unread.
+                tokio::select! {
+                    _ = self.client.clock().sleep(Duration::from_millis(
                         pacing.wait_min_ms.max(interval_floor_ms),
-                    ))
-                    .await;
+                    )) => {}
+                    _ = self.until_reconnected(falcon) => {}
+                }
                 continue;
             }
 
             // Pair each activated job with a credit and dispatch it without waiting.
             // Any surplus credits (fewer jobs returned than requested) are dropped here,
             // returning them to the window for the next poll.
-            let mut permits = permits;
+            let mut credit_hold = credit_hold;
             for activated in jobs {
                 let permit = permits.split_one();
+                let credit = credit_hold.as_mut().map(|h| h.split_one());
                 let job = self.wrap_job(activated);
                 let client = self.client.clone();
                 let handler = handler.clone();
@@ -1414,18 +1530,19 @@ impl JobWorker {
                     // Hold the credit for the whole job lifetime; releasing it on drop
                     // frees the slot back to the poller.
                     let _permit = permit;
+                    let _credit = credit;
                     run_job(&client, job, handler, job_command_retry).await;
                 });
             }
             // Reap already-finished handlers without blocking, so a fast, steady stream
             // of jobs doesn't accumulate completed handles between polls.
-            Self::reap_finished(&mut tasks);
+            Self::reap_finished(tasks);
         }
 
         // Graceful drain: stop polling but wait for every in-flight handler (and its
         // follow-up command) to finish before the worker task returns.
         slots.mark_stopped();
-        Self::drain_all(&mut tasks).await;
+        Self::drain_all(tasks).await;
         Ok(())
     }
 
@@ -1449,6 +1566,18 @@ impl JobWorker {
                 let elapsed = self.client.clock().now().saturating_duration_since(started);
                 self.sleep_unless_stopped(floor_after_recovery(floor, delay, elapsed)).await;
             } => {}
+        }
+    }
+
+    /// Resolve once `falcon`'s link has left REST-only mode (never without a link), so a
+    /// REST-loop wait can end early and hand over to push dispatch: jobs pushed after a
+    /// reconnect sit unread until that loop returns.
+    async fn until_reconnected(&self, falcon: Option<&super::falcon::FalconStreamWorker>) {
+        let Some(w) = falcon else {
+            return std::future::pending().await;
+        };
+        while w.is_rest_only() {
+            self.client.clock().sleep(RECONNECT_CHECK_INTERVAL).await;
         }
     }
 
@@ -1487,11 +1616,23 @@ impl JobWorker {
         &self,
         max_jobs_to_activate: i32,
         after_error_backoff: bool,
+        falcon: Option<&super::falcon::FalconStreamWorker>,
     ) -> Result<Admission<Vec<models::ActivatedJobResult>>> {
-        let request = self.build_activation_request(max_jobs_to_activate);
+        let mut request = self.build_activation_request(max_jobs_to_activate);
+        if falcon.is_some() {
+            // A long poll cannot be abandoned (the server may activate jobs for it), so
+            // bound it while a link may reconnect: the loop then sees the reconnect and
+            // hands over before pushed jobs wait out a full request timeout unread.
+            // `0`/unset means the server default, which may be longer than the bound; a
+            // negative value disables long polling and is kept as it is.
+            request.request_timeout = Some(fallback_request_timeout(request.request_timeout));
+        }
         match self
             .client
-            .activate_jobs_once(request, after_error_backoff)
+            // While a link may reconnect, the wait for the backpressure permit (before the
+            // request is sent) ends on reconnect, so pushed jobs are not left unread
+            // behind a backpressured admission. A sent request is never abandoned.
+            .activate_jobs_once(request, after_error_backoff, self.until_reconnected(falcon))
             .await?
         {
             Admission::Ran(result) => {
@@ -1499,6 +1640,7 @@ impl JobWorker {
                 Ok(Admission::Ran(drop_unacknowledgeable_jobs(result.jobs)))
             }
             Admission::AuthHeld { wait_ms } => Ok(Admission::AuthHeld { wait_ms }),
+            Admission::Abandoned => Ok(Admission::Abandoned),
             Admission::Rejected { error, auth } => Ok(Admission::Rejected { error, auth }),
         }
     }
@@ -1557,6 +1699,7 @@ impl JobWorker {
                 random: self.client.random().clone(),
                 bearer: self.client.auth().static_bearer_token().map(str::to_owned),
                 tls: caps.tls.clone(),
+                policy: self.client.falcon_link(),
             },
         )
         .await
@@ -1568,7 +1711,15 @@ impl JobWorker {
         // Ready in the Falcon case = the subscription handshake completed, so the
         // gateway will now push jobs to this worker. Fire before entering the loop.
         self.fire_ready();
+        self.run_falcon_with_rest_fallback(worker, handler).await
+    }
 
+    /// Dispatch pushed jobs from `worker`, polling over REST while its link is REST-only.
+    async fn run_falcon_with_rest_fallback(
+        &self,
+        worker: Arc<super::falcon::FalconStreamWorker>,
+        handler: JobHandler,
+    ) -> std::result::Result<(), FalconStartError> {
         let ctx = FalconCommandCtx {
             retry: self
                 .config
@@ -1576,16 +1727,91 @@ impl JobWorker {
             ack_timeout: falcon_ack_timeout(self.config.command_ack_timeout_ms),
         };
         let capacity = self.config.max_jobs_to_activate.max(1) as usize;
-        run_falcon_dispatch(&self.client, worker, handler, capacity, ctx, &self.stop).await;
-        Ok(())
+        // One slot window and one in-flight set across push dispatch and REST polling, so a
+        // handover in either direction neither waits on the other's jobs nor exceeds
+        // `max_jobs_to_activate`.
+        let slots = WorkerSlots::new(capacity);
+        let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let result = self
+            .falcon_rest_handover_loop(&worker, &handler, ctx, &slots, &mut tasks)
+            .await;
+        // Every exit (shutdown seen by either loop, or a REST poll failure) awaits the
+        // shared in-flight set: dropping it would abort running REST and pushed handlers.
+        Self::drain_all(&mut tasks).await;
+        result
+    }
+
+    /// Alternate push dispatch and REST polling over the shared `slots` and `tasks` until
+    /// the worker stops. Leaves draining `tasks` to the caller.
+    async fn falcon_rest_handover_loop(
+        &self,
+        worker: &Arc<super::falcon::FalconStreamWorker>,
+        handler: &JobHandler,
+        ctx: FalconCommandCtx,
+        slots: &Arc<WorkerSlots>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> std::result::Result<(), FalconStartError> {
+        loop {
+            let ended = run_falcon_dispatch_shared(
+                &self.client,
+                worker.clone(),
+                handler.clone(),
+                ctx,
+                &self.stop,
+                slots,
+                tasks,
+            )
+            .await;
+            if ended == FalconDispatchEnd::Stopped {
+                return Ok(());
+            }
+            // The link gave up reconnecting: poll over REST while it re-probes, and go
+            // back to pushed jobs once a re-probe reconnects (the subscription is re-sent).
+            tracing::warn!(
+                job_type = %self.config.job_type,
+                "falcon link gave up reconnecting; polling jobs over REST",
+            );
+            self.rest_poll_loop(handler.clone(), Some(worker), slots, tasks)
+                .await
+                .map_err(FalconStartError::RestPollFailed)?;
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            tracing::info!(
+                job_type = %self.config.job_type,
+                "falcon link reconnected; taking pushed jobs again",
+            );
+        }
     }
 }
 
-/// The Falcon dispatch loop: take pushed jobs and run each on its own task until `stop`.
+/// The activation `requestTimeout` used while polling as a Falcon fallback: a positive
+/// value is capped at [`FALLBACK_MAX_REQUEST_TIMEOUT_MS`], `0`/unset (server default) is
+/// replaced by the cap, and a negative value (long polling disabled) is preserved.
+fn fallback_request_timeout(configured: Option<i64>) -> i64 {
+    match configured {
+        Some(t) if t < 0 => t,
+        Some(t) if t > 0 => t.min(FALLBACK_MAX_REQUEST_TIMEOUT_MS),
+        _ => FALLBACK_MAX_REQUEST_TIMEOUT_MS,
+    }
+}
+
+/// Why [`run_falcon_dispatch`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FalconDispatchEnd {
+    /// The worker was stopped.
+    Stopped,
+    /// The link gave up reconnecting; jobs must be polled over REST.
+    RestOnly,
+}
+
+/// The Falcon dispatch loop: take pushed jobs and run each on its own task until `stop`,
+/// or until the link gives up reconnecting (in-flight jobs then stay in `tasks`).
 ///
 /// One permit per job, held until the job's command is acknowledged (or the job is left),
 /// mirroring the REST path: jobs in flight plus unacknowledged commands never exceed
 /// `capacity` (`max_jobs_to_activate`), even if a reconnect re-grants the credit window.
+#[cfg(test)]
 async fn run_falcon_dispatch(
     client: &CamundaClient,
     worker: Arc<super::falcon::FalconStreamWorker>,
@@ -1593,14 +1819,37 @@ async fn run_falcon_dispatch(
     capacity: usize,
     ctx: FalconCommandCtx,
     stop: &AtomicBool,
-) {
+) -> FalconDispatchEnd {
     let slots = WorkerSlots::new(capacity.max(1));
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let end =
+        run_falcon_dispatch_shared(client, worker, handler, ctx, stop, &slots, &mut tasks).await;
+    JobWorker::drain_all(&mut tasks).await;
+    end
+}
+
+/// [`run_falcon_dispatch`] over a slot window and in-flight set shared with the REST poll
+/// loop. `tasks` may already hold REST jobs handed over on reconnect; they are drained
+/// with the pushed ones.
+async fn run_falcon_dispatch_shared(
+    client: &CamundaClient,
+    worker: Arc<super::falcon::FalconStreamWorker>,
+    handler: JobHandler,
+    ctx: FalconCommandCtx,
+    stop: &AtomicBool,
+    slots: &Arc<WorkerSlots>,
+    tasks: &mut tokio::task::JoinSet<()>,
+) -> FalconDispatchEnd {
+    let mut end = FalconDispatchEnd::Stopped;
     // In-flight jobs (handler + command + ack wait). Tracked so shutdown drains them
     // instead of returning while a command is still unsettled.
-    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
-        JobWorker::reap_finished(&mut tasks);
+        JobWorker::reap_finished(tasks);
         if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if worker.is_rest_only() {
+            end = FalconDispatchEnd::RestOnly;
             break;
         }
         slots.wait_free(1).await;
@@ -1628,8 +1877,51 @@ async fn run_falcon_dispatch(
             run_job_falcon(&client, worker, job, handler, ctx).await;
         });
     }
-    slots.mark_stopped();
-    JobWorker::drain_all(&mut tasks).await;
+    if end == FalconDispatchEnd::RestOnly {
+        // Hand buffered deliveries over to REST: run them now (commands over REST, since
+        // the link is down) rather than leaving them unread until a later re-probe would
+        // dispatch them past their activation deadline. Each keeps its delivery credit
+        // until it settles, and a slot, so the capacity bound still holds.
+        dispatch_buffered_over_rest(client, &worker, &handler, ctx.retry, slots, tasks).await;
+    }
+    if end == FalconDispatchEnd::Stopped {
+        slots.mark_stopped();
+        JobWorker::drain_all(tasks).await;
+    } else {
+        // Handing over to REST: in-flight jobs (including REST jobs handed over earlier)
+        // keep their slots in the shared `tasks`, so REST polling starts at once.
+        JobWorker::reap_finished(tasks);
+    }
+    end
+}
+
+/// Run every pushed job still buffered by `worker` over REST (the link is down), each
+/// holding its delivery credit until it settles and a worker slot, so the capacity bound
+/// still holds.
+async fn dispatch_buffered_over_rest(
+    client: &CamundaClient,
+    worker: &super::falcon::FalconStreamWorker,
+    handler: &JobHandler,
+    retry: JobCommandRetryConfig,
+    slots: &Arc<WorkerSlots>,
+    tasks: &mut tokio::task::JoinSet<()>,
+) {
+    for (activated, credit) in worker.take_buffered() {
+        if !is_dispatchable(&activated) {
+            warn_undispatchable(&activated);
+            continue;
+        }
+        slots.wait_free(1).await;
+        let permit = slots.reserve_batch(1);
+        let job = wrap_job(client, activated);
+        let handler = handler.clone();
+        let client = client.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let _credit = credit;
+            run_job(&client, job, handler, retry).await;
+        });
+    }
 }
 
 /// Wrap an activated job for its handler, with the client's clock. The single place a
@@ -1640,6 +1932,13 @@ fn wrap_job(client: &CamundaClient, activated: models::ActivatedJobResult) -> Jo
         clock: client.clock().clone(),
     }
 }
+
+/// How often a REST-fallback wait checks whether the Falcon link reconnected.
+const RECONNECT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Longest activation long poll while a Falcon link is in REST-only mode, so a reconnect
+/// is noticed within about this long even mid-request.
+const FALLBACK_MAX_REQUEST_TIMEOUT_MS: i64 = 1_000;
 
 /// Default [`JobWorkerConfig::command_ack_timeout_ms`] (Ada `worker.commandAckTimeoutMs`).
 pub(crate) const DEFAULT_COMMAND_ACK_TIMEOUT_MS: u64 = 30_000;
@@ -1678,6 +1977,7 @@ async fn run_job_falcon(
     let _settle = SettleOnDrop(worker.clone());
     let key = job.key().to_string();
     let deadline_ms = job.inner.deadline;
+    let lease_token = job.lease_token().map(str::to_owned);
     let activation = client.command_ledger().register(&key, job.lease_token());
     let action = activation.scope(handler(job)).await;
     if let Some(sent) = skip_automatic_command(activation, &action) {
@@ -1685,7 +1985,16 @@ async fn run_job_falcon(
         // No frame is sent; `_settle` replenishes the consumed delivery credit.
         return;
     }
-    let outcome = apply_action_falcon(client, &worker, &key, Some(deadline_ms), ctx, action).await;
+    let outcome = apply_action_falcon_or_rest(
+        client,
+        &worker,
+        &key,
+        Some(deadline_ms),
+        lease_token.as_deref(),
+        ctx,
+        action,
+    )
+    .await;
     match outcome {
         JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
         JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
@@ -1706,6 +2015,8 @@ enum FalconStartError {
     /// The initial WebSocket subscribe/handshake failed. The caller falls back
     /// to REST polling.
     SubscribeFailed(CamundaError),
+    /// The REST poll loop run while the link was REST-only failed for good.
+    RestPollFailed(CamundaError),
 }
 
 /// The fail message for a result-bearing completion on the Falcon command stream.
@@ -1724,9 +2035,8 @@ pub(crate) const FALCON_FAILURE_VARIABLES_UNSUPPORTED: &str = "failure variables
 set: they cannot be sent over the Falcon command stream; set CAMUNDA_FORCE_REST=true to use \
 the REST transport";
 
-/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
-/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
-/// the delivery credit: the caller does, once the returned outcome is known.
+/// [`apply_action_falcon_or_rest`] without a lease token (tests).
+#[cfg(test)]
 async fn apply_action_falcon(
     client: &CamundaClient,
     worker: &super::falcon::FalconStreamWorker,
@@ -1734,6 +2044,68 @@ async fn apply_action_falcon(
     deadline_ms: Option<i64>,
     ctx: FalconCommandCtx,
     action: JobAction,
+) -> JobCommandOutcome {
+    apply_action_falcon_or_rest(client, worker, job_key, deadline_ms, None, ctx, action).await
+}
+
+/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
+/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
+/// the delivery credit: the caller does, once the returned outcome is known.
+///
+/// While the link is REST-only (it gave up reconnecting), the command is sent over REST
+/// instead -- but only while it is *definitely unsent*: once any command-stream attempt
+/// had an unknown outcome, it stays on the command stream under the usual retry rule, so
+/// a command that may have been applied is never re-sent on a second transport.
+async fn apply_action_falcon_or_rest(
+    client: &CamundaClient,
+    worker: &super::falcon::FalconStreamWorker,
+    job_key: &str,
+    deadline_ms: Option<i64>,
+    lease_token: Option<&str>,
+    ctx: FalconCommandCtx,
+    action: JobAction,
+) -> JobCommandOutcome {
+    use std::sync::atomic::AtomicBool;
+    let rest_ctx = CommandContext {
+        lease_token,
+        deadline_ms,
+        retry: ctx.retry,
+    };
+    if worker.is_rest_only() {
+        return apply_action(client, job_key, rest_ctx, action).await;
+    }
+    let rest_action = action.clone();
+    // Set when an attempt found the link REST-only before anything was sent.
+    let hand_over = AtomicBool::new(false);
+    // Set once any attempt's outcome was unknown: the command may have been applied.
+    let maybe_applied = AtomicBool::new(false);
+    let outcome = apply_action_falcon_frames(
+        client,
+        worker,
+        job_key,
+        deadline_ms,
+        ctx,
+        action,
+        &hand_over,
+        &maybe_applied,
+    )
+    .await;
+    if hand_over.load(Ordering::SeqCst) {
+        return apply_action(client, job_key, rest_ctx, rest_action).await;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_action_falcon_frames(
+    client: &CamundaClient,
+    worker: &super::falcon::FalconStreamWorker,
+    job_key: &str,
+    deadline_ms: Option<i64>,
+    ctx: FalconCommandCtx,
+    action: JobAction,
+    hand_over: &std::sync::atomic::AtomicBool,
+    maybe_applied: &std::sync::atomic::AtomicBool,
 ) -> JobCommandOutcome {
     use super::falcon::{complete_frame, fail_frame, throw_error_frame};
     let (kind, frame) = match action {
@@ -1815,7 +2187,38 @@ async fn apply_action_falcon(
                 if cutoff.passed(client.clock().as_ref()) {
                     return Ok(super::retry::Attempt::PastCutoff);
                 }
-                worker.send_command(frame, ctx.ack_timeout).await
+                let definitely_unsent = !maybe_applied.load(Ordering::SeqCst);
+                if definitely_unsent && worker.is_rest_only() {
+                    // Nothing was sent: stop here and send it over REST instead.
+                    hand_over.store(true, Ordering::SeqCst);
+                    return Err(CamundaError::Config(
+                        "falcon link is REST-only; job command handed over to REST".into(),
+                    ));
+                }
+                let result = worker.send_command(frame, ctx.ack_timeout).await;
+                match &result {
+                    Ok(super::retry::Attempt::Unknown(_)) => {
+                        maybe_applied.store(true, Ordering::SeqCst)
+                    }
+                    // Not sent (synthetic 503 from the link): hand over if now REST-only.
+                    Err(CamundaError::Api { status: 503, body })
+                        if definitely_unsent
+                            && body
+                                .as_deref()
+                                .is_some_and(|b| b.ends_with("job command not sent"))
+                            && worker.is_rest_only() =>
+                    {
+                        hand_over.store(true, Ordering::SeqCst);
+                        return Err(CamundaError::Config(
+                            "falcon link is REST-only; job command handed over to REST".into(),
+                        ));
+                    }
+                    Err(e) if super::retry::is_unknown_outcome(e) => {
+                        maybe_applied.store(true, Ordering::SeqCst)
+                    }
+                    _ => {}
+                }
+                result
             }
         })
         .await
@@ -2179,6 +2582,17 @@ impl CamundaError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_request_timeout_preserves_disabled_long_polling_and_caps_the_rest() {
+        let cap = super::FALLBACK_MAX_REQUEST_TIMEOUT_MS;
+        assert_eq!(super::fallback_request_timeout(Some(-1)), -1);
+        assert_eq!(super::fallback_request_timeout(Some(-500)), -500);
+        assert_eq!(super::fallback_request_timeout(Some(0)), cap);
+        assert_eq!(super::fallback_request_timeout(None), cap);
+        assert_eq!(super::fallback_request_timeout(Some(cap + 1)), cap);
+        assert_eq!(super::fallback_request_timeout(Some(1)), 1);
+    }
+
     use super::super::random::Random;
     use super::*;
 
@@ -3612,6 +4026,7 @@ mod tests {
                     random: Arc::new(super::super::random::LiveRandom),
                     bearer: None,
                     tls: super::super::falcon::FalconTls::plain(),
+                    policy: Default::default(),
                 },
             ),
         )
@@ -3644,6 +4059,25 @@ mod tests {
         action: JobAction,
     ) -> JobCommandOutcome {
         apply_action_falcon(client, worker, key, None, falcon_ctx(), action).await
+    }
+
+    /// A pushed job that finishes while the link is REST-only sends its (definitely unsent)
+    /// command over REST, not on the dead command stream.
+    #[tokio::test]
+    async fn rest_only_link_sends_pushed_job_commands_over_rest() {
+        let (client, mut rest) = recording_rest_server().await;
+        let (worker, _frames) = falcon_worker().await;
+        worker.set_rest_only_for_test(true);
+
+        let outcome = falcon_apply(&client, &worker, "77", JobAction::complete()).await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+        let outcome = falcon_apply(&client, &worker, "78", JobAction::fail("boom")).await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+
+        let (path, _) = bounded("the REST completion", rest.recv()).await.unwrap();
+        assert!(path.contains("/jobs/77/completion"), "{path}");
+        let (path, _) = bounded("the REST failure", rest.recv()).await.unwrap();
+        assert!(path.contains("/jobs/78/failure"), "{path}");
     }
 
     #[tokio::test]
@@ -4039,6 +4473,303 @@ mod tests {
         .await;
     }
 
+    /// A REST reservation racing a reconnect is declined: once the link is connected the
+    /// subscribe snapshot already gave the gateway the window, so REST must not hold it.
+    #[tokio::test]
+    async fn falcon_rest_credit_hold_declined_once_reconnected() {
+        let (worker, _stub) = falcon_stub(3, StubAck::Hold).await;
+        worker.set_rest_only_for_test(true);
+        let hold = worker.try_hold_credits(2).expect("REST-only reserves");
+        assert_eq!(worker.subscribe_credits(), 1);
+        drop(hold);
+        // The reconnect cleared REST-only: decline and reserve nothing.
+        worker.set_rest_only_for_test(false);
+        assert!(worker.try_hold_credits(2).is_none());
+        assert_eq!(worker.subscribe_credits(), 3, "nothing reserved");
+    }
+
+    /// A REST reservation never exceeds the credits still free: a delivery buffered by a
+    /// brief reconnect holds a credit without a worker slot.
+    #[tokio::test]
+    async fn falcon_rest_credit_hold_is_bounded_by_free_credits() {
+        let (worker, _stub) = falcon_stub(3, StubAck::Hold).await;
+        worker.set_rest_only_for_test(true);
+        let held = worker.hold_credits(2);
+        let hold = worker.try_hold_credits(3).expect("REST-only reserves");
+        assert_eq!(hold.count(), 1, "clamped to the one free credit");
+        let none = worker.try_hold_credits(3).expect("REST-only reserves");
+        assert_eq!(none.count(), 0, "nothing left to reserve");
+        assert_eq!(worker.subscribe_credits(), 0);
+        drop((held, hold, none));
+        assert_eq!(worker.subscribe_credits(), 3);
+    }
+
+    /// A delivery buffered while a re-probe was briefly connected, and stranded by a
+    /// second give-up the REST loop never observed, is run by the REST loop.
+    #[tokio::test]
+    async fn rest_loop_runs_deliveries_stranded_by_a_brief_reconnect() {
+        let client = client_serving_activations(vec![r#"{"jobs":[]}"#.to_string(); 64]).await;
+        let (worker, stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        // Buffer a pushed job while connected, then give up before dispatch sees it.
+        let mut job = serde_json::to_value(fake_activated()).unwrap();
+        job["jobKey"] = serde_json::json!("stranded-1");
+        stub.send(serde_json::json!({"type": "job", "job": job}));
+        bounded("the job to buffer", async {
+            while worker.subscribe_credits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        worker.set_rest_only_for_test(true);
+
+        let (ran_tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
+        let handler: JobHandler = Arc::new(move |job: Job| {
+            let ran_tx = ran_tx.clone();
+            Box::pin(async move {
+                let _ = ran_tx.send(job.key().to_string());
+                JobAction::complete()
+            })
+        });
+        let jw = Arc::new(JobWorker::new(
+            client,
+            JobWorkerConfig::new("t").max_jobs_to_activate(2),
+        ));
+        let run = {
+            let (jw, w) = (jw.clone(), worker.clone());
+            tokio::spawn(async move {
+                let slots = WorkerSlots::new(2);
+                let mut tasks = tokio::task::JoinSet::new();
+                let _ = jw
+                    .rest_poll_loop(handler, Some(&w), &slots, &mut tasks)
+                    .await;
+                JobWorker::drain_all(&mut tasks).await;
+            })
+        };
+        let key = bounded("the stranded delivery to run", ran.recv())
+            .await
+            .unwrap();
+        assert_eq!(key, "stranded-1");
+        jw.stop.store(true, Ordering::SeqCst);
+        bounded("the worker to stop", run).await.unwrap();
+    }
+
+    /// REST-only mode shares the delivery window: credits held for REST activations are
+    /// not re-granted by a resubscribe, and dropping the hold returns them.
+    #[tokio::test]
+    async fn falcon_rest_credit_hold_shares_the_window() {
+        let (worker, _stub) = falcon_stub(3, StubAck::Hold).await;
+        let mut hold = worker.hold_credits(2);
+        assert_eq!(worker.subscribe_credits(), 1);
+        let one = hold.split_one();
+        drop(hold);
+        assert_eq!(worker.subscribe_credits(), 2, "unused credits returned");
+        drop(one);
+        assert_eq!(worker.subscribe_credits(), 3, "the job's credit returned");
+    }
+
+    /// On reconnect, push dispatch resumes at once: a REST job still running from REST-only
+    /// mode keeps its slot but does not hold pushed jobs back from their handlers.
+    #[tokio::test]
+    async fn falcon_reconnect_dispatches_pushed_jobs_while_rest_jobs_run() {
+        let rest_job =
+            serde_json::to_string(&models::JobActivationResult::new(vec![fake_activated()]))
+                .unwrap();
+        let client = client_serving_activations(vec![rest_job, r#"{"jobs":[]}"#.to_string()]).await;
+        let (worker, stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        worker.set_rest_only_for_test(true);
+
+        let (rest_started_tx, mut rest_started) = tokio::sync::mpsc::unbounded_channel();
+        let (pushed_tx, mut pushed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let handler: JobHandler = Arc::new(move |job: Job| {
+            let key = job.key().to_string();
+            let (rest_started_tx, pushed_tx, gate) =
+                (rest_started_tx.clone(), pushed_tx.clone(), gate.clone());
+            Box::pin(async move {
+                if key == "push-1" {
+                    let _ = pushed_tx.send(());
+                } else {
+                    let _ = rest_started_tx.send(());
+                    gate.notified().await;
+                }
+                JobAction::complete()
+            })
+        });
+        let jw = Arc::new(JobWorker::new(
+            client,
+            JobWorkerConfig::new("t").max_jobs_to_activate(2),
+        ));
+        let run = {
+            let (jw, w) = (jw.clone(), worker.clone());
+            tokio::spawn(async move {
+                let _ = jw.run_falcon_with_rest_fallback(w, handler).await;
+            })
+        };
+
+        bounded("the REST job to start", rest_started.recv())
+            .await
+            .unwrap();
+        // The link reconnects and the gateway pushes a job.
+        worker.set_rest_only_for_test(false);
+        let mut job = serde_json::to_value(fake_activated()).unwrap();
+        job["jobKey"] = serde_json::json!("push-1");
+        stub.send(serde_json::json!({"type": "job", "job": job}));
+        bounded(
+            "the pushed job to reach its handler while the REST job runs",
+            pushed.recv(),
+        )
+        .await
+        .unwrap();
+
+        jw.stop.store(true, Ordering::SeqCst);
+        release.notify_waiters();
+        bounded("the worker to stop", run).await.unwrap();
+    }
+
+    /// A reconnect during the REST loop's empty-poll wait hands over at once: a pushed job
+    /// reaches its handler long before a (here one-minute) poll interval elapses.
+    #[tokio::test]
+    async fn falcon_reconnect_cuts_the_rest_empty_poll_wait_short() {
+        let client = client_serving_activations(vec![r#"{"jobs":[]}"#.to_string()]).await;
+        let (worker, stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        worker.set_rest_only_for_test(true);
+
+        let (pushed_tx, mut pushed) = tokio::sync::mpsc::unbounded_channel();
+        let handler: JobHandler = Arc::new(move |_job: Job| {
+            let pushed_tx = pushed_tx.clone();
+            Box::pin(async move {
+                let _ = pushed_tx.send(());
+                JobAction::complete()
+            })
+        });
+        let mut config = JobWorkerConfig::new("t").max_jobs_to_activate(2);
+        config.poll_interval_ms = 60_000;
+        let jw = Arc::new(JobWorker::new(client, config));
+        let run = {
+            let (jw, w) = (jw.clone(), worker.clone());
+            tokio::spawn(async move {
+                let _ = jw.run_falcon_with_rest_fallback(w, handler).await;
+            })
+        };
+
+        // Let the REST loop poll (empty) and park in its pacing wait.
+        #[allow(clippy::disallowed_methods)] // a test pause, not worker cadence
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        worker.set_rest_only_for_test(false);
+        let mut job = serde_json::to_value(fake_activated()).unwrap();
+        job["jobKey"] = serde_json::json!("push-1");
+        stub.send(serde_json::json!({"type": "job", "job": job}));
+        bounded("the pushed job to reach its handler", pushed.recv())
+            .await
+            .unwrap();
+
+        jw.stop.store(true, Ordering::SeqCst);
+        bounded("the worker to stop", run).await.unwrap();
+    }
+
+    /// A reconnect while the REST loop waits for its backpressure admission permit hands
+    /// over to push dispatch: the wait (before anything is sent) is abandoned on the
+    /// injected clock's reconnect check, without the permit being granted or a request
+    /// going out, and the slots and credits it held are released.
+    #[tokio::test]
+    async fn falcon_reconnect_abandons_a_backpressured_rest_admission_wait() {
+        let clock = Arc::new(super::super::clock::RecordingClock::default());
+        let (client, served) = client_serving_activations_with(
+            vec![r#"{"jobs":[]}"#.to_string()],
+            Some(clock.clone()),
+        )
+        .await;
+        // Saturate the gate so the REST activation blocks on admission.
+        let bp = client.test_backpressure().clone();
+        bp.test_force_cap(1);
+        let held = bp.acquire_guard_without_backoff().await.unwrap();
+
+        let (worker, _stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        worker.set_rest_only_for_test(true);
+        let handler: JobHandler = Arc::new(|_job: Job| Box::pin(async { JobAction::complete() }));
+        let jw = JobWorker::new(client, JobWorkerConfig::new("t").max_jobs_to_activate(2));
+        let slots = WorkerSlots::new(2);
+        let mut tasks = tokio::task::JoinSet::new();
+
+        let checks = || {
+            clock
+                .sleeps()
+                .iter()
+                .filter(|d| **d == RECONNECT_CHECK_INTERVAL)
+                .count()
+        };
+        let looped = jw.rest_poll_loop(handler, Some(&worker), &slots, &mut tasks);
+        tokio::pin!(looped);
+        // Run the loop until it is parked on admission, polling for reconnect.
+        bounded("the REST loop to park on admission", async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut looped => panic!("the REST loop returned while still REST-only"),
+                    () = tokio::task::yield_now() => {}
+                }
+                if checks() >= 2 {
+                    break;
+                }
+            }
+        })
+        .await;
+        let parked = checks();
+
+        worker.set_rest_only_for_test(false);
+        bounded("the REST loop to hand over to push dispatch", &mut looped)
+            .await
+            .expect("the handover is not an error");
+        assert!(
+            checks() <= parked + 2,
+            "the handover took more than a couple of reconnect checks"
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            0,
+            "no activation may be sent"
+        );
+        assert_eq!(
+            slots.reserve_batch(2).count(),
+            2,
+            "the reserved slots were released"
+        );
+        assert_eq!(
+            worker.subscribe_credits(),
+            2,
+            "the credit hold was released"
+        );
+        drop(held);
+    }
+
+    /// Buffered pushed jobs are taken on handover with their credit held until dropped,
+    /// leaving nothing unread for a later re-probe.
+    #[tokio::test]
+    async fn falcon_take_buffered_drains_the_queue_and_holds_credits() {
+        let (worker, stub) = falcon_stub(2, StubAck::Hold).await;
+        for key in 1..=2 {
+            let mut job = serde_json::to_value(fake_activated()).unwrap();
+            job["jobKey"] = serde_json::json!(key.to_string());
+            stub.send(serde_json::json!({"type": "job", "job": job}));
+        }
+        bounded("the jobs to buffer", async {
+            while worker.subscribe_credits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let taken = worker.take_buffered();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(worker.subscribe_credits(), 0, "held while running");
+        assert!(worker.take_buffered().is_empty(), "queue drained");
+        drop(taken);
+        assert_eq!(worker.subscribe_credits(), 2);
+    }
+
     /// Build an activation-response body whose single job carries one variable nested
     /// `depth` levels deep, as the JSON the server would send.
     fn activation_body_with_nesting(depth: usize) -> String {
@@ -4060,14 +4791,32 @@ mod tests {
     /// hand-rolled parse) would actually affect. A test that parsed the payload itself
     /// would keep passing through exactly that change.
     async fn client_serving_activation(body: String) -> CamundaClient {
+        client_serving_activations(vec![body]).await
+    }
+
+    /// As [`client_serving_activation`], answering the n-th request with `bodies[n]` (the
+    /// last one repeating).
+    async fn client_serving_activations(bodies: Vec<String>) -> CamundaClient {
+        client_serving_activations_with(bodies, None).await.0
+    }
+
+    /// [`client_serving_activations`] with an optional injected clock, also returning the
+    /// number of requests the server has accepted.
+    async fn client_serving_activations_with(
+        bodies: Vec<String>,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> (CamundaClient, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = served.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let body = body.clone();
+                let n = served.fetch_add(1, Ordering::SeqCst);
+                let body = bodies[n.min(bodies.len() - 1)].clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 1024];
@@ -4107,18 +4856,21 @@ mod tests {
             }
         });
 
-        CamundaClient::new(
-            crate::CamundaOptions::new()
-                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
-                // Pinned, as `recording_rest_server` does: configuration merges these
-                // overrides with the process environment, so exported `CAMUNDA_*` OAuth
-                // settings on a developer's machine would otherwise send these tests to a
-                // real token endpoint and fail them before the local response is ever
-                // parsed.
-                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
-                .with("CAMUNDA_FALCON", "false"),
-        )
-        .expect("client should build from an address alone")
+        let mut options = crate::CamundaOptions::new()
+            .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+            // Pinned, as `recording_rest_server` does: configuration merges these
+            // overrides with the process environment, so exported `CAMUNDA_*` OAuth
+            // settings on a developer's machine would otherwise send these tests to a
+            // real token endpoint and fail them before the local response is ever
+            // parsed.
+            .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+            .with("CAMUNDA_FALCON", "false");
+        if let Some(clock) = clock {
+            options = options.with_clock(clock);
+        }
+        let client =
+            CamundaClient::new(options).expect("client should build from an address alone");
+        (client, accepted)
     }
 
     /// The README and the `Job::variables` rustdoc state that variable nesting depth is
