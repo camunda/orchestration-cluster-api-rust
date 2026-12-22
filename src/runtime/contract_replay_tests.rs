@@ -802,6 +802,18 @@ impl Machine for TransportPool {
                 );
                 json!({ "queuedMs": t.queued_ms, "serverMs": t.server_ms })
             }
+            "rejectionStep" => decision_json(pool_rejection_step(
+                match s(e, "kind") {
+                    "ordinary" => PoolCallKind::Ordinary,
+                    "jobCommand" => PoolCallKind::JobCommand,
+                    other => panic!("unknown pool call kind {other}"),
+                },
+                u32_(e, "attempt"),
+                u(e, "nowMs"),
+                u(e, "deadlineMs"),
+                u(e, "baseMs"),
+                u(e, "maxDelayMs"),
+            )),
             other => panic!("unknown transportPool event {other}"),
         }
     }

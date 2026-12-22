@@ -908,12 +908,23 @@ impl CamundaClient {
             // Boxed: the attempt future is large, and nesting it inline overflows the stack
             // of a debug-build worker task.
             let attempt = Box::pin(op(cutoff));
-            self.on_wire(async move {
-                match transport_pool::until_send_cutoff(attempt).await {
+            let pool = self.pool.clone();
+            async move {
+                let admitted = pool
+                    .admit(async move {
+                        match transport_pool::until_send_cutoff(attempt).await {
+                            Ok(attempt) => attempt,
+                            Err(transport_pool::PastSendCutoff) => Ok(retry::Attempt::PastCutoff),
+                        }
+                    })
+                    .await;
+                match admitted {
                     Ok(attempt) => attempt,
-                    Err(transport_pool::PastSendCutoff) => Ok(retry::Attempt::PastCutoff),
+                    // The pool rejected the command locally: it was never sent
+                    // (decision `transport.pool-rejected-command`).
+                    Err(rejected) => Ok(retry::Attempt::PoolRejected(rejected)),
                 }
-            })
+            }
         })
         .await
     }
