@@ -155,6 +155,15 @@ Tests that need a running cluster live in `tests/live_*.rs` and are marked
 element id a unique suffix — the cluster may be shared — and wait with the SDK's eventual
 polling (`eventual_until`), never a sleep.
 
+### Cross-SDK conformance (behaviour phase)
+
+`make conformance-behaviour` (`scripts/conformance-behaviour.sh`) runs
+[camunda-sdk-conformance-test](https://github.com/camunda/camunda-sdk-conformance-test)'s
+behaviour phase against this checkout. It passes the Ada contract's `spec/` with
+`--contract-dir`: without the real traces the runner falls back to stand-ins and skips
+cases such as `poll:auth-rejection-holds-transient-streak`. It builds from the committed
+bundle (`--skip-build`), and copies the adapter binary when `CARGO_TARGET_DIR` is set.
+
 ### README examples are compiled (no drift)
 
 Every `rust` code block in `README.md` is injected from a region in `examples/readme.rs` by

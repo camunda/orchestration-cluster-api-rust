@@ -1,4 +1,4 @@
-.PHONY: help bundle bundle-spec generate build test test-live lint fmt fmt-check clean vendor examples sync-readme sync-readme-check check publish-dry-run docs-json docs-md test-docs print-docs-toolchain api-compat test-api-compat
+.PHONY: help bundle bundle-spec generate build test test-live lint fmt fmt-check clean vendor examples sync-readme sync-readme-check check publish-dry-run docs-json docs-md test-docs print-docs-toolchain api-compat test-api-compat conformance-behaviour
 
 SPEC_REF ?= main
 
@@ -31,6 +31,7 @@ help:
 	@echo "  make test-docs   Unit-test the docs generator (no toolchain required)"
 	@echo "  make api-compat  Check the public API against the newest published release of this major"
 	@echo "  make test-api-compat  Test the API compatibility checker on synthetic crates"
+	@echo "  make conformance-behaviour  Run the cross-SDK conformance behaviour phase (needs gh, node)"
 	@echo "  make check       Run the full CI gate (build, test, examples, lint, fmt, README sync)"
 	@echo "  make publish-dry-run  Package + verify both crates for crates.io without uploading"
 	@echo "  make clean       Remove build artifacts"
@@ -121,6 +122,10 @@ api-compat:
 # End-to-end checker tests: one synthetic crate pair per break class.
 test-api-compat:
 	API_COMPAT_E2E=1 python3 -m unittest scripts/test_api_compat.py
+
+# Cross-SDK conformance behaviour phase against the real Ada contract traces.
+conformance-behaviour:
+	./scripts/conformance-behaviour.sh
 
 # Full local CI gate.
 check: build test test-docs examples lint fmt-check sync-readme-check
