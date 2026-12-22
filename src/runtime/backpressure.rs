@@ -16,7 +16,7 @@
 //! returns to unlimited.
 //!
 //! Every admission, release and recovery decision is made by the contract kernel's HTTP
-//! gate ([`HttpGate`], replayed against `tests/contract/traces/http_gate.json`); this
+//! gate (`contract::HttpGate`, replayed against `tests/contract/traces/http_gate.json`); this
 //! module is its adapter and only adds the waiter queue, the floor-backoff sleep and the
 //! clock.
 
@@ -172,7 +172,7 @@ impl Inner {
 /// operations (job completion / failure) bypass the gate entirely.
 ///
 /// The decisions come from the contract kernel's HTTP gate
-/// ([`HttpGate`](crate::runtime::contract::HttpGate), replayed by
+/// (`contract::HttpGate`, replayed by
 /// `tests/contract/traces/http_gate.json`); this type is its adapter.
 pub struct BackpressureManager {
     observe_only: bool,
