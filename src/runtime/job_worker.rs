@@ -1687,6 +1687,25 @@ impl JobWorker {
         // `max_jobs_to_activate`.
         let slots = WorkerSlots::new(capacity);
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let result = self
+            .falcon_rest_handover_loop(&worker, &handler, ctx, &slots, &mut tasks)
+            .await;
+        // Every exit (shutdown seen by either loop, or a REST poll failure) awaits the
+        // shared in-flight set: dropping it would abort running REST and pushed handlers.
+        Self::drain_all(&mut tasks).await;
+        result
+    }
+
+    /// Alternate push dispatch and REST polling over the shared `slots` and `tasks` until
+    /// the worker stops. Leaves draining `tasks` to the caller.
+    async fn falcon_rest_handover_loop(
+        &self,
+        worker: &Arc<super::falcon::FalconStreamWorker>,
+        handler: &JobHandler,
+        ctx: FalconCommandCtx,
+        slots: &Arc<WorkerSlots>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> std::result::Result<(), FalconStartError> {
         loop {
             let ended = run_falcon_dispatch_shared(
                 &self.client,
@@ -1694,8 +1713,8 @@ impl JobWorker {
                 handler.clone(),
                 ctx,
                 &self.stop,
-                &slots,
-                &mut tasks,
+                slots,
+                tasks,
             )
             .await;
             if ended == FalconDispatchEnd::Stopped {
@@ -1707,7 +1726,7 @@ impl JobWorker {
                 job_type = %self.config.job_type,
                 "falcon link gave up reconnecting; polling jobs over REST",
             );
-            self.rest_poll_loop(handler.clone(), Some(&worker), &slots, &mut tasks)
+            self.rest_poll_loop(handler.clone(), Some(worker), slots, tasks)
                 .await
                 .map_err(FalconStartError::RestPollFailed)?;
             if self.stop.load(Ordering::SeqCst) {
