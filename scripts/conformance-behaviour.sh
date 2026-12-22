@@ -19,6 +19,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFORMANCE_DIR="${CONFORMANCE_DIR:-$ROOT/target/conformance}"
 CONTRACT_DIR="${CONTRACT_DIR:-$ROOT/target/ada-contract/spec}"
 
+# Resolve caller-relative paths to absolute ones now: the script later cds into
+# CONFORMANCE_DIR and adapters/rust, where relative paths would point elsewhere.
+abspath() { mkdir -p "$1" && (cd "$1" && pwd); }
+CONFORMANCE_DIR="$(abspath "$CONFORMANCE_DIR")"
+CONTRACT_DIR="$(abspath "$CONTRACT_DIR")"
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$(abspath "$CARGO_TARGET_DIR")"
+  export CARGO_TARGET_DIR
+fi
+
 fetch() { # <owner/repo> <dest>
   mkdir -p "$2"
   gh api "repos/$1/tarball/main" | tar xz -C "$2" --strip-components 1
