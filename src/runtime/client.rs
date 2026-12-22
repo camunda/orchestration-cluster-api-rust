@@ -735,9 +735,10 @@ impl CamundaClient {
             if let Some(slot) = (&mut out as &mut dyn std::any::Any)
                 .downcast_mut::<Option<Result<reqwest::Response>>>()
             {
-                if let Some(Ok(response)) = slot.take() {
-                    *slot = Some(Ok(transport_pool::hold_until_body_done(response)));
-                }
+                *slot = match slot.take() {
+                    Some(Ok(response)) => Some(Ok(transport_pool::hold_until_body_done(response))),
+                    other => other,
+                };
             }
             out.expect("the call's result is put back")
         })
@@ -2059,6 +2060,31 @@ fn settle_pending(
 
 #[cfg(test)]
 mod tests {
+    /// A failed streaming call (`Result<reqwest::Response>` that is an `Err`) must come back
+    /// to the caller as its error, not panic while the response is wrapped.
+    #[tokio::test]
+    async fn admit_on_returns_a_failed_streaming_call_as_its_error() {
+        let pool = std::sync::Arc::new(super::TransportPool::new(
+            &super::super::config::TransportPoolConfig {
+                max_in_flight: 1,
+                overflow: super::super::config::PoolOverflow::FailFast,
+                max_wait_ms: 0,
+            },
+            super::clock::live_clock(),
+        ));
+        let out: super::Result<reqwest::Response> = super::CamundaClient::admit_on(&pool, async {
+            Err(crate::runtime::errors::CamundaError::Validation(
+                "boom".into(),
+            ))
+        })
+        .await;
+        assert!(matches!(
+            out,
+            Err(crate::runtime::errors::CamundaError::Validation(m)) if m == "boom"
+        ));
+        assert_eq!(pool.stats().in_flight, 0);
+    }
+
     #[cfg(feature = "rustls")]
     fn self_signed_ca_pem() -> String {
         rcgen::generate_simple_self_signed(vec!["localhost".into()])
