@@ -1351,7 +1351,10 @@ impl JobWorker {
             recovered.as_mut().enable();
             // A 401/403 comes back with the auth window already stepped (inside the
             // permit); carry that decision so the worker never steps `Rejected` twice.
-            let polled = match self.poll(want, consecutive_failures > 0).await {
+            let polled = match self
+                .poll(want, consecutive_failures > 0, falcon.is_some())
+                .await
+            {
                 Ok(Admission::Rejected { error, auth }) => Err((error, Some(auth))),
                 Ok(other) => Ok(other),
                 Err(e) => Err((e, None)),
@@ -1360,12 +1363,14 @@ impl JobWorker {
                 Ok(Admission::AuthHeld { wait_ms }) => {
                     drop(permits);
                     Self::reap_finished(tasks);
-                    self.sleep_auth_wait(
-                        Duration::from_millis(wait_ms.max(1)),
-                        Duration::ZERO,
-                        recovered,
-                    )
-                    .await;
+                    tokio::select! {
+                        _ = self.sleep_auth_wait(
+                            Duration::from_millis(wait_ms.max(1)),
+                            Duration::ZERO,
+                            recovered,
+                        ) => {}
+                        _ = self.until_reconnected(falcon) => {}
+                    }
                     continue;
                 }
                 Ok(Admission::Ran(jobs)) => {
@@ -1469,10 +1474,16 @@ impl JobWorker {
                         );
                     }
                     Self::reap_finished(tasks);
-                    if auth {
-                        self.sleep_auth_wait(delay, auth_floor, recovered).await;
-                    } else {
-                        self.sleep_unless_stopped(delay).await;
+                    // A reconnect cuts the wait short so pushed jobs are not left unread.
+                    tokio::select! {
+                        _ = async {
+                            if auth {
+                                self.sleep_auth_wait(delay, auth_floor, recovered).await;
+                            } else {
+                                self.sleep_unless_stopped(delay).await;
+                            }
+                        } => {}
+                        _ = self.until_reconnected(falcon) => {}
                     }
                     continue;
                 }
@@ -1483,13 +1494,14 @@ impl JobWorker {
                 // Reap any finished handlers so panics are reported and the set stays
                 // bounded during idle stretches.
                 Self::reap_finished(tasks);
-                // `activate.empty-pacing`: the poll machine's empty wait (the interval).
-                self.client
-                    .clock()
-                    .sleep(Duration::from_millis(
+                // `activate.empty-pacing`: the poll machine's empty wait (the interval),
+                // cut short by a reconnect so pushed jobs are not left unread.
+                tokio::select! {
+                    _ = self.client.clock().sleep(Duration::from_millis(
                         pacing.wait_min_ms.max(interval_floor_ms),
-                    ))
-                    .await;
+                    )) => {}
+                    _ = self.until_reconnected(falcon) => {}
+                }
                 continue;
             }
 
@@ -1549,6 +1561,18 @@ impl JobWorker {
         }
     }
 
+    /// Resolve once `falcon`'s link has left REST-only mode (never without a link), so a
+    /// REST-loop wait can end early and hand over to push dispatch: jobs pushed after a
+    /// reconnect sit unread until that loop returns.
+    async fn until_reconnected(&self, falcon: Option<&super::falcon::FalconStreamWorker>) {
+        let Some(w) = falcon else {
+            return std::future::pending().await;
+        };
+        while w.is_rest_only() {
+            self.client.clock().sleep(RECONNECT_CHECK_INTERVAL).await;
+        }
+    }
+
     async fn sleep_unless_stopped(&self, delay: Duration) {
         const SLICE: Duration = Duration::from_secs(1);
         let mut remaining = delay;
@@ -1584,8 +1608,19 @@ impl JobWorker {
         &self,
         max_jobs_to_activate: i32,
         after_error_backoff: bool,
+        falcon_fallback: bool,
     ) -> Result<Admission<Vec<models::ActivatedJobResult>>> {
-        let request = self.build_activation_request(max_jobs_to_activate);
+        let mut request = self.build_activation_request(max_jobs_to_activate);
+        if falcon_fallback {
+            // A long poll cannot be abandoned (the server may activate jobs for it), so
+            // bound it while a link may reconnect: the loop then sees the reconnect and
+            // hands over before pushed jobs wait out a full request timeout unread.
+            // `0`/unset means the server default, which may be longer than the bound.
+            request.request_timeout = Some(match request.request_timeout {
+                Some(t) if t > 0 => t.min(FALLBACK_MAX_REQUEST_TIMEOUT_MS),
+                _ => FALLBACK_MAX_REQUEST_TIMEOUT_MS,
+            });
+        }
         match self
             .client
             .activate_jobs_once(request, after_error_backoff)
@@ -1876,6 +1911,13 @@ fn wrap_job(client: &CamundaClient, activated: models::ActivatedJobResult) -> Jo
         clock: client.clock().clone(),
     }
 }
+
+/// How often a REST-fallback wait checks whether the Falcon link reconnected.
+const RECONNECT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Longest activation long poll while a Falcon link is in REST-only mode, so a reconnect
+/// is noticed within about this long even mid-request.
+const FALLBACK_MAX_REQUEST_TIMEOUT_MS: i64 = 1_000;
 
 /// Default [`JobWorkerConfig::command_ack_timeout_ms`] (Ada `worker.commandAckTimeoutMs`).
 pub(crate) const DEFAULT_COMMAND_ACK_TIMEOUT_MS: u64 = 30_000;
@@ -4552,6 +4594,48 @@ mod tests {
 
         jw.stop.store(true, Ordering::SeqCst);
         release.notify_waiters();
+        bounded("the worker to stop", run).await.unwrap();
+    }
+
+    /// A reconnect during the REST loop's empty-poll wait hands over at once: a pushed job
+    /// reaches its handler long before a (here one-minute) poll interval elapses.
+    #[tokio::test]
+    async fn falcon_reconnect_cuts_the_rest_empty_poll_wait_short() {
+        let client = client_serving_activations(vec![r#"{"jobs":[]}"#.to_string()]).await;
+        let (worker, stub) = falcon_stub(2, StubAck::Auto(204)).await;
+        let worker = Arc::new(worker);
+        worker.set_rest_only_for_test(true);
+
+        let (pushed_tx, mut pushed) = tokio::sync::mpsc::unbounded_channel();
+        let handler: JobHandler = Arc::new(move |_job: Job| {
+            let pushed_tx = pushed_tx.clone();
+            Box::pin(async move {
+                let _ = pushed_tx.send(());
+                JobAction::complete()
+            })
+        });
+        let mut config = JobWorkerConfig::new("t").max_jobs_to_activate(2);
+        config.poll_interval_ms = 60_000;
+        let jw = Arc::new(JobWorker::new(client, config));
+        let run = {
+            let (jw, w) = (jw.clone(), worker.clone());
+            tokio::spawn(async move {
+                let _ = jw.run_falcon_with_rest_fallback(w, handler).await;
+            })
+        };
+
+        // Let the REST loop poll (empty) and park in its pacing wait.
+        #[allow(clippy::disallowed_methods)] // a test pause, not worker cadence
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        worker.set_rest_only_for_test(false);
+        let mut job = serde_json::to_value(fake_activated()).unwrap();
+        job["jobKey"] = serde_json::json!("push-1");
+        stub.send(serde_json::json!({"type": "job", "job": job}));
+        bounded("the pushed job to reach its handler", pushed.recv())
+            .await
+            .unwrap();
+
+        jw.stop.store(true, Ordering::SeqCst);
         bounded("the worker to stop", run).await.unwrap();
     }
 
