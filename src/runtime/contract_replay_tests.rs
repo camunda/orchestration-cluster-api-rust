@@ -1018,10 +1018,10 @@ fn resolve_default(key: &str, env: Option<(&str, &str)>) -> Option<Result<Value,
         "call.retryBaseMs" => json!(config.retry.base_delay_ms),
         "call.retryUnknownOutcome" => json!(config.retry_unknown_outcome),
         "gate.floorBackoffBaseMs" => {
-            json!(crate::runtime::backpressure::BACKOFF_INITIAL.as_millis() as u64)
+            json!(HttpGate::FLOOR_BACKOFF_BASE_MS)
         }
         "gate.floorBackoffCapMs" => {
-            json!(crate::runtime::backpressure::BACKOFF_MAX.as_millis() as u64)
+            json!(HttpGate::FLOOR_BACKOFF_CAP_MS)
         }
         "falcon.reconnectBaseMs" => json!(falcon.reconnect_base_ms),
         "falcon.reconnectCapMs" => json!(falcon.reconnect_cap_ms),

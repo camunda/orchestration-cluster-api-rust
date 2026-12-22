@@ -14,6 +14,11 @@
 //! The manager starts *unlimited* and only boots to an initial permit cap on the first
 //! backpressure signal. Once the cluster has been quietly healthy for long enough it
 //! returns to unlimited.
+//!
+//! Every admission, release and recovery decision is made by the contract kernel's HTTP
+//! gate (`contract::HttpGate`, replayed against `tests/contract/traces/http_gate.json`); this
+//! module is its adapter and only adds the waiter queue, the floor-backoff sleep and the
+//! clock.
 
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -23,37 +28,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::clock::Clock;
+use super::contract::{HttpGate, PermitToken, Severity, GATE_MS_LAST};
 
 use super::errors::CamundaError;
 
-// --- BALANCED profile tuning constants (matching the Python/TypeScript SDK) -----------
-
-/// Permit cap the manager boots to on the first backpressure signal.
-const INITIAL_MAX: u32 = 16;
-/// Lowest permit cap the manager will shrink to.
-const FLOOR: u32 = 1;
-/// Multiplicative shrink factor applied on a `soft` backpressure signal.
-const SOFT_FACTOR: f64 = 0.70;
-/// Multiplicative shrink factor applied on a `severe` backpressure signal.
-const SEVERE_FACTOR: f64 = 0.50;
-/// Minimum interval between passive-recovery evaluations.
-const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
-/// Additive permit increment applied during phase-1 recovery.
-const RECOVERY_STEP: u32 = 1;
-/// Consecutive signals required to escalate to `severe`.
-const SEVERE_THRESHOLD: u32 = 3;
-/// Quiet period after which severity decays one step.
-const DECAY_QUIET: Duration = Duration::from_secs(2);
-/// Minimum interval between two `soft` multiplicative shrinks. Like classic AIMD (one
-/// decrease per window), a sparse trickle of signals interleaved with successes shrinks
-/// the cap at most once per interval instead of once per signal. `severe` signals
-/// (consecutive, with no success in between) are not rate-limited.
-const SOFT_DECREASE_INTERVAL: Duration = Duration::from_secs(1);
-/// Backpressure ratio (signals / outcomes over the last recovery window) below which the
-/// cluster counts as recovering even if the window was not completely quiet.
-const LOW_BACKPRESSURE_RATIO: f64 = 0.10;
-/// Minimum outcomes in a recovery window before its backpressure ratio is trusted.
-const MIN_RATIO_SAMPLES: u32 = 10;
 /// Decrements the waiter count when dropped, so a cancelled acquisition deregisters.
 struct WaiterGuard<'a>(&'a Mutex<Inner>);
 
@@ -66,25 +44,6 @@ impl Drop for WaiterGuard<'_> {
 
 /// Maximum number of queued waiters before [`acquire`](BackpressureManager::acquire) fails fast.
 const MAX_WAITERS: u32 = 1000;
-/// Multiplicative growth factor applied during phase-2 (healthy) recovery.
-const HEALTHY_RECOVERY_MULTIPLIER: f64 = 1.5;
-/// Sustained-healthy duration after which the manager returns to unlimited.
-const UNLIMITED_AFTER_HEALTHY: Duration = Duration::from_secs(30);
-/// Idle gap (no outcome of any kind) after which a carried-over, undersampled recovery
-/// window is discarded. Longer than any plausible low-rate request cadence, so sparse
-/// interleaved pressure keeps accumulating, while a burst followed by real idleness does
-/// not taint the next episode's ratio.
-const WINDOW_IDLE_RESET: Duration = Duration::from_secs(10);
-
-// Backoff-at-floor: rate-limit when concurrency cannot drop any further.
-/// Initial backoff applied when stuck at the floor while severe.
-pub(crate) const BACKOFF_INITIAL: Duration =
-    Duration::from_millis(crate::runtime::contract::HttpGate::FLOOR_BACKOFF_BASE_MS);
-/// Ceiling for the backoff-at-floor delay.
-pub(crate) const BACKOFF_MAX: Duration =
-    Duration::from_millis(crate::runtime::contract::HttpGate::FLOOR_BACKOFF_CAP_MS);
-/// Multiplier applied to the backoff-at-floor delay on each severe signal at the floor.
-const BACKOFF_ESCALATE: u32 = 2;
 
 /// Backpressure severity level reported by the manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,37 +123,44 @@ pub fn is_backpressure_error(err: &CamundaError) -> bool {
     }
 }
 
+/// Converts the injected clock's `Instant` into the kernel's wrapping millisecond clock.
+fn gate_ms(epoch: Instant, now: Instant) -> u64 {
+    let ms = now.saturating_duration_since(epoch).as_millis();
+    (ms % (u128::from(GATE_MS_LAST) + 1)) as u64
+}
+
+fn severity_of(s: Severity) -> BackpressureSeverity {
+    match s {
+        Severity::Healthy => BackpressureSeverity::Healthy,
+        Severity::Soft => BackpressureSeverity::Soft,
+        Severity::Severe => BackpressureSeverity::Severe,
+    }
+}
+
 struct Inner {
-    severity: BackpressureSeverity,
-    consecutive: u32,
-    last_event_at: Option<Instant>,
-    permits_current: u32,
-    /// `None` means unlimited (the gate is open).
-    permits_max: Option<u32>,
-    /// Monotonic counter identifying the current "cap era". It is bumped on every
-    /// transition that resets `permits_current` — unlimited → capped (first backpressure
-    /// signal) and capped → unlimited (full recovery). A counted permit belongs to the
-    /// era it was acquired in; releasing it in a later era would decrement a different
-    /// era's count and let concurrency exceed the cap, so the guard only releases when
-    /// its generation still matches.
-    generation: u64,
-    last_recover_check: Option<Instant>,
-    healthy_since: Option<Instant>,
+    /// The contract kernel's HTTP permit gate: every admission, release and recovery
+    /// decision is made here. The adapter only adds the waiter queue, the sleep and
+    /// the clock.
+    gate: HttpGate,
     waiters: u32,
-    backoff: Duration,
-    /// When the last `soft` multiplicative shrink was applied.
-    last_soft_decrease_at: Option<Instant>,
-    /// Backpressure signals observed in the current recovery window. Only counted
-    /// while capped and reset on every cap-era transition, so the ratio reflects the
-    /// current capped period only.
-    window_backpressure: u32,
-    /// Successful outcomes observed in the current recovery window. Only counted
-    /// while capped and reset on every cap-era transition, so the ratio reflects the
-    /// current capped period only.
-    window_healthy: u32,
-    /// When the last outcome (signal or success) was recorded; drives the idle reset of
-    /// a carried-over recovery window.
-    last_outcome_at: Option<Instant>,
+    /// Test-only override of the kernel's floor backoff.
+    #[cfg(test)]
+    forced_backoff: Option<Duration>,
+}
+
+impl Inner {
+    /// The backoff-at-floor wait (decision `gate.floor-backoff`), its upper bound.
+    fn backoff(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.forced_backoff {
+            return d;
+        }
+        let (_, max) = self.gate.floor_backoff(
+            HttpGate::FLOOR_BACKOFF_BASE_MS,
+            HttpGate::FLOOR_BACKOFF_CAP_MS,
+        );
+        Duration::from_millis(max)
+    }
 }
 
 /// Adaptive backpressure manager shared (via `Arc`) by an SDK client and all its clones.
@@ -204,55 +170,64 @@ struct Inner {
 /// [`record_healthy_hint`](Self::record_healthy_hint) on success or
 /// [`record_backpressure`](Self::record_backpressure) on a backpressure signal. Drain
 /// operations (job completion / failure) bypass the gate entirely.
+///
+/// The decisions come from the contract kernel's HTTP gate
+/// (`contract::HttpGate`, replayed by
+/// `tests/contract/traces/http_gate.json`); this type is its adapter.
 pub struct BackpressureManager {
     observe_only: bool,
     inner: Mutex<Inner>,
     notify: Notify,
     clock: Arc<dyn Clock>,
+    epoch: Instant,
 }
 
 impl BackpressureManager {
     /// Create a manager for the given profile, resolving its cadence through `clock`.
     pub fn new(profile: BackpressureProfile, clock: Arc<dyn Clock>) -> Self {
+        let observe_only = profile == BackpressureProfile::Legacy;
         BackpressureManager {
-            observe_only: profile == BackpressureProfile::Legacy,
+            observe_only,
             inner: Mutex::new(Inner {
-                severity: BackpressureSeverity::Healthy,
-                consecutive: 0,
-                last_event_at: None,
-                permits_current: 0,
-                // Start unlimited — only boot to INITIAL_MAX on the first backpressure signal.
-                permits_max: None,
-                generation: 0,
-                last_recover_check: None,
-                healthy_since: None,
+                gate: HttpGate::new(observe_only),
                 waiters: 0,
-                backoff: Duration::ZERO,
-                last_soft_decrease_at: None,
-                window_backpressure: 0,
-                window_healthy: 0,
-                last_outcome_at: None,
+                #[cfg(test)]
+                forced_backoff: None,
             }),
             notify: Notify::new(),
+            epoch: clock.now(),
             clock,
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        gate_ms(self.epoch, self.clock.now())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The current severity level.
     pub fn severity(&self) -> BackpressureSeverity {
-        self.inner.lock().unwrap().severity
+        severity_of(self.lock().gate.severity)
     }
 
     /// A snapshot of the manager's internal state, for observability.
+    ///
+    /// `permits_current` counts the permits held against the current cap; calls
+    /// admitted while unlimited or under an earlier cap are not included.
     pub fn state(&self) -> BackpressureState {
-        let st = self.inner.lock().unwrap();
+        let st = self.lock();
+        let snap = st.gate.snapshot();
         BackpressureState {
-            severity: st.severity,
-            consecutive: st.consecutive,
-            permits_max: st.permits_max,
-            permits_current: st.permits_current,
+            severity: severity_of(snap.severity),
+            consecutive: snap.consecutive,
+            permits_max: (!st.gate.unlimited && !st.gate.observe_only)
+                .then_some(st.gate.permits_max),
+            permits_current: st.gate.in_flight,
             waiters: st.waiters,
-            backoff_ms: st.backoff.as_millis() as u64,
+            backoff_ms: st.backoff().as_millis() as u64,
         }
     }
 
@@ -265,23 +240,24 @@ impl BackpressureManager {
         self.acquire_inner(true).await.map(|_| ())
     }
 
-    /// Acquire a permit, returning the [`Acquisition`] record describing whether a permit
-    /// was actually counted against the cap and which cap era (`generation`) it belongs to.
+    /// Acquire a permit from the kernel gate, returning its [`PermitToken`].
     /// `apply_backoff == false` skips the backoff-at-floor sleep but still waits for a
     /// permit: for callers (the worker poll loop) that already own their retry delay.
-    async fn acquire_inner(&self, apply_backoff: bool) -> Result<Acquisition, CamundaError> {
+    async fn acquire_inner(&self, apply_backoff: bool) -> Result<PermitToken, CamundaError> {
         if self.observe_only {
-            return Ok(Acquisition::uncounted(0));
+            // `observeOnly` never takes a permit.
+            return Ok(PermitToken::default());
         }
 
         loop {
             // Backoff-at-floor: rate-limit at the concurrency floor. Sleep outside the lock.
             let backoff = {
-                let st = self.inner.lock().unwrap();
-                if st.permits_max.is_none() {
-                    return Ok(Acquisition::uncounted(st.generation)); // unlimited fast path
+                let st = self.lock();
+                if st.gate.unlimited {
+                    Duration::ZERO
+                } else {
+                    st.backoff()
                 }
-                st.backoff
             };
             if apply_backoff && !backoff.is_zero() {
                 self.clock.sleep(backoff).await;
@@ -293,24 +269,18 @@ impl BackpressureManager {
             notified.as_mut().enable();
 
             {
-                let mut st = self.inner.lock().unwrap();
-                match st.permits_max {
-                    // went unlimited during the backoff sleep
-                    None => return Ok(Acquisition::uncounted(st.generation)),
-                    Some(max) => {
-                        if st.permits_current < max {
-                            st.permits_current += 1;
-                            return Ok(Acquisition::counted(st.generation));
-                        }
-                        if st.waiters >= MAX_WAITERS {
-                            return Err(CamundaError::Backpressure(format!(
-                                "backpressure waiter queue full ({MAX_WAITERS}); rejecting to \
-                                 prevent unbounded memory growth"
-                            )));
-                        }
-                        st.waiters += 1;
-                    }
+                let mut st = self.lock();
+                let (acquired, token) = st.gate.acquire();
+                if acquired {
+                    return Ok(token);
                 }
+                if st.waiters >= MAX_WAITERS {
+                    return Err(CamundaError::Backpressure(format!(
+                        "backpressure waiter queue full ({MAX_WAITERS}); rejecting to \
+                         prevent unbounded memory growth"
+                    )));
+                }
+                st.waiters += 1;
             }
 
             // Deregister on every exit, including cancellation of this future while
@@ -324,41 +294,30 @@ impl BackpressureManager {
 
     /// Release a permit and wake one waiter. In the `Legacy` profile this is a no-op.
     ///
-    /// This is the bare, generation-unaware counterpart to [`acquire`](Self::acquire):
-    /// it unconditionally decrements the current count. Permits held across an `.await`
-    /// must use `acquire_guard` instead, whose guard releases only
-    /// the permit it actually acquired, in the cap era it acquired it.
+    /// This is the bare counterpart to [`acquire`](Self::acquire): it releases a permit
+    /// of the current cap era. Permits held across an `.await` must use `acquire_guard`
+    /// instead, whose guard releases exactly the permit it acquired, in its era.
     pub fn release(&self) {
         if self.observe_only {
             return;
         }
-        let mut st = self.inner.lock().unwrap();
-        if st.permits_max.is_none() {
-            return;
-        }
-        if st.permits_current > 0 {
-            st.permits_current -= 1;
-        }
+        let mut st = self.lock();
+        let generation = st.gate.generation;
+        st.gate.release(&mut PermitToken {
+            counted: true,
+            generation,
+        });
         drop(st);
         self.notify.notify_one();
     }
 
-    /// Release a specific [`Acquisition`], decrementing the count only if that acquisition
-    /// actually counted a permit **and** we are still in the same cap era it counted in.
-    /// A cap reset (unlimited ↔ capped) bumps the generation and zeroes the counter, so an
-    /// acquisition from a stale era must not decrement the live count.
-    fn release_acquisition(&self, acq: Acquisition) {
-        if self.observe_only || !acq.counted {
+    /// Release a specific token through the kernel (a stale-era token drains only the
+    /// carried count; a second release is a no-op).
+    fn release_token(&self, token: &mut PermitToken) {
+        if !token.counted {
             return;
         }
-        let mut st = self.inner.lock().unwrap();
-        if st.generation != acq.generation {
-            return; // stale era — this permit's count no longer exists.
-        }
-        if st.permits_current > 0 {
-            st.permits_current -= 1;
-        }
-        drop(st);
+        self.lock().gate.release(token);
         self.notify.notify_one();
     }
 
@@ -368,16 +327,13 @@ impl BackpressureManager {
     ///
     /// Prefer this over the bare [`acquire`](Self::acquire) / [`release`](Self::release)
     /// pair for any permit held across an `.await`: a cancellation between the two calls
-    /// leaks the permit, and once the manager is capped a leaked permit is counted against
-    /// every clone of the client forever, eventually stalling all guarded operations at the
-    /// one-permit floor. The guard also only releases the permit it actually acquired, so
-    /// an acquisition made while unlimited never decrements a counted permit after the
-    /// manager later caps.
+    /// leaks the permit. The guard also only releases the permit it actually acquired, in
+    /// the cap era it acquired it.
     pub(crate) async fn acquire_guard(self: &Arc<Self>) -> Result<PermitGuard, CamundaError> {
-        let acq = self.acquire_inner(true).await?;
+        let token = self.acquire_inner(true).await?;
         Ok(PermitGuard {
             mgr: Arc::clone(self),
-            acq,
+            token,
         })
     }
 
@@ -388,413 +344,104 @@ impl BackpressureManager {
     pub(crate) async fn acquire_guard_without_backoff(
         self: &Arc<Self>,
     ) -> Result<PermitGuard, CamundaError> {
-        let acq = self.acquire_inner(false).await?;
+        let token = self.acquire_inner(false).await?;
         Ok(PermitGuard {
             mgr: Arc::clone(self),
-            acq,
+            token,
         })
     }
 
     /// Test-only: set the backoff-at-floor delay.
     #[cfg(test)]
     pub(crate) fn test_force_backoff(&self, backoff: Duration) {
-        self.inner.lock().unwrap().backoff = backoff;
+        self.lock().forced_backoff = Some(backoff);
     }
 
-    /// Test-only: mimic the Phase-3 recovery transition (capped → unlimited) that
-    /// `maybe_recover` performs on sustained health, without having to drive the
-    /// time-based recovery loop. Zeroes the count and bumps the cap generation.
+    /// Test-only: mimic the kernel's capped → unlimited transition without driving the
+    /// time-based recovery loop.
     #[cfg(test)]
     fn force_cap_reset_to_unlimited(&self) {
-        let mut st = self.inner.lock().unwrap();
-        st.generation = st.generation.wrapping_add(1);
-        st.permits_max = None;
-        st.permits_current = 0;
-        st.backoff = Duration::ZERO;
-        st.window_backpressure = 0;
-        st.window_healthy = 0;
+        let mut st = self.lock();
+        let g = &mut st.gate;
+        g.carried += g.in_flight;
+        g.in_flight = 0;
+        g.generation += 1;
+        g.unlimited = true;
+        g.window_backpressure = 0;
+        g.window_healthy = 0;
     }
 
     /// Test-only: pin the gate to a fixed, deterministic capacity (`max` concurrent
-    /// permits, none outstanding) so a test can saturate it predictably. Bumps the cap
-    /// generation to start a fresh era, matching a real unlimited → capped transition.
+    /// permits, none outstanding in the new era) so a test can saturate it predictably.
     #[cfg(test)]
     pub(crate) fn test_force_cap(&self, max: u32) {
-        let mut st = self.inner.lock().unwrap();
-        st.generation = st.generation.wrapping_add(1);
-        st.permits_max = Some(max);
-        st.permits_current = 0;
-        st.backoff = Duration::ZERO;
-        st.window_backpressure = 0;
-        st.window_healthy = 0;
+        let mut st = self.lock();
+        st.forced_backoff = Some(Duration::ZERO);
+        let g = &mut st.gate;
+        g.carried += g.in_flight;
+        g.in_flight = 0;
+        g.generation += 1;
+        g.unlimited = false;
+        g.permits_max = max;
+        g.consecutive = 0;
+        g.window_backpressure = 0;
+        g.window_healthy = 0;
     }
 
-    /// Record a backpressure signal from the server.
+    /// Record a backpressure signal from the server (kernel `On_Http_Backpressure`).
     pub fn record_backpressure(&self) {
-        let now = self.clock.now();
-        let mut st = self.inner.lock().unwrap();
-        // A signal after a long silence while unlimited is a fresh episode, not part
-        // of a trickle: expire the stale sustained-health clock so it boots a cap.
-        if st.permits_max.is_none()
-            && st.healthy_since.is_some()
-            && st
-                .last_event_at
-                .is_none_or(|t| now.duration_since(t) >= UNLIMITED_AFTER_HEALTHY)
-        {
-            st.healthy_since = None;
-        }
-        begin_outcome(&mut st, now);
-        st.last_event_at = Some(now);
-        st.consecutive += 1;
-        st.window_backpressure = st.window_backpressure.saturating_add(1);
-        self.judge_unlimited_window(&mut st, now);
-
-        // A signal interrupts the sustained-health stretch only when it is real
-        // pressure — two or more signals back to back. A lone trickle signal keeps the
-        // clock: clearing it would let a 5% trickle starve the phase-3 transition
-        // forever, as every signal would reset the stretch 200ms after it restarted.
-        // The exemption applies to the *lone* signal only, and it applies while
-        // unlimited too: after phase 3 returns to unlimited the clock is left set, so
-        // without this a fresh burst of consecutive 503s there would keep severity
-        // Severe while the boot below is suppressed by the still-running clock —
-        // leaving the gate unlimited under sustained pressure. `maybe_recover` still
-        // judges the window by its ratio and restarts the clock on the next quiet or
-        // low-ratio window.
-        if st.consecutive > 1 {
-            st.healthy_since = None;
-        }
-
-        if !self.observe_only && st.permits_max.is_none() && st.healthy_since.is_none() {
-            // Boot to the initial cap on the first signal (was unlimited). This starts a
-            // new cap era: bump the generation so permits acquired while unlimited are not
-            // released against this era's count, and start a fresh recovery window so the
-            // ratio reflects only outcomes observed under this cap. A signal that arrives
-            // while the sustained-health clock is running does not boot a cap at all: the
-            // cluster has been coping for 30s+, so a lone trickle signal is noise, and
-            // capping here would oscillate unlimited -> boot -> 30s wait -> unlimited
-            // forever instead of settling on the stable fixed point.
-            st.generation = st.generation.wrapping_add(1);
-            st.permits_max = Some(INITIAL_MAX);
-            st.permits_current = st.permits_current.min(INITIAL_MAX);
-            st.window_backpressure = 0;
-            st.window_healthy = 0;
-        }
-
-        if st.consecutive >= SEVERE_THRESHOLD {
-            st.severity = BackpressureSeverity::Severe;
-            if !self.observe_only {
-                scale_permits(&mut st, SEVERE_FACTOR);
-            }
-        } else if st.severity == BackpressureSeverity::Healthy {
-            // A signal that arrives while the sustained-health clock is running is part
-            // of a trickle, not a fresh episode: `maybe_recover` judges it by the window
-            // ratio, so it must not knock severity back to soft — otherwise the healthy
-            // clock could never accumulate the 30s needed to return to unlimited.
-            if st.healthy_since.is_none() {
-                st.severity = BackpressureSeverity::Soft;
-            }
-        }
-
-        // Soft shrink: at most once per SOFT_DECREASE_INTERVAL, so a sparse trickle of
-        // signals between successes cannot ratchet the cap down to the floor. A trickle
-        // signal while the sustained-health clock is running does not shrink at all:
-        // the window ratio already judged the cluster to be coping, and a per-signal
-        // shrink would undo the phase-2 growth between windows, pinning the gate near
-        // the floor while the phase-3 transition to unlimited fires. A severe signal
-        // (consecutive >= SEVERE_THRESHOLD) is also excluded: it already applied
-        // SEVERE_FACTOR above, and severe signals shrink on every signal — applying the
-        // soft factor too would shrink the same signal twice whenever the soft-decrease
-        // interval happened to elapse.
-        if !self.observe_only
-            && st.severity != BackpressureSeverity::Healthy
-            && st.consecutive < SEVERE_THRESHOLD
-            && st.healthy_since.is_none()
-            && st
-                .last_soft_decrease_at
-                .is_none_or(|t| now.duration_since(t) >= SOFT_DECREASE_INTERVAL)
-        {
-            scale_permits(&mut st, SOFT_FACTOR);
-            st.last_soft_decrease_at = Some(now);
-        }
-
-        // Escalate the backoff when stuck at the floor while severe.
-        if !self.observe_only
-            && st.permits_max == Some(FLOOR)
-            && st.severity == BackpressureSeverity::Severe
-        {
-            st.backoff = if st.backoff.is_zero() {
-                BACKOFF_INITIAL
-            } else {
-                (st.backoff * BACKOFF_ESCALATE).min(BACKOFF_MAX)
-            };
-        }
+        // Sample the clock under the lock: samples taken before it could be applied out
+        // of order, and the kernel reads a backwards step as a huge elapsed time.
+        let mut st = self.lock();
+        let now = self.now_ms();
+        st.gate.on_backpressure(now);
     }
 
-    /// Record a successful (non-backpressure) completion, triggering passive recovery.
+    /// Record a successful (non-backpressure) completion, triggering passive recovery
+    /// (kernel `On_Http_Healthy`).
     pub fn record_healthy_hint(&self) {
-        let now = self.clock.now();
-        let mut st = self.inner.lock().unwrap();
-        begin_outcome(&mut st, now);
-        // Reset backoff immediately on success — the server clearly has capacity.
-        st.backoff = Duration::ZERO;
-        // A success breaks the run: `consecutive` counts consecutive signals only.
-        st.consecutive = 0;
-        // The recovery window measures the current capped period only, so a success
-        // recorded while unlimited is not counted — otherwise a long healthy run
-        // before the first signal would dilute the first capped window's ratio.
-        // While unlimited with the sustained-health clock still running, successes
-        // are counted too, so `judge_unlimited_window` can tell a tolerated trickle
-        // from sustained interleaved pressure.
-        if st.permits_max.is_some() || st.healthy_since.is_some() {
-            st.window_healthy = st.window_healthy.saturating_add(1);
-        }
-        self.judge_unlimited_window(&mut st, now);
-        self.maybe_recover(&mut st, now);
-    }
-
-    /// While unlimited, the sustained-health clock left set by phase 3 makes lone
-    /// signals tolerated. Judge that tolerance once per recovery interval by the
-    /// window ratio: a well-sampled window that is not low-ratio (e.g. alternating
-    /// 503s and successes, never two in a row) is sustained pressure, so the clock is
-    /// cleared and the next signal boots a cap. Caller must hold the lock.
-    fn judge_unlimited_window(&self, st: &mut Inner, now: Instant) {
-        if self.observe_only || st.permits_max.is_some() || st.healthy_since.is_none() {
-            return;
-        }
-        if let Some(last) = st.last_recover_check {
-            if now.duration_since(last) < RECOVERY_INTERVAL {
-                return;
-            }
-        }
-        st.last_recover_check = Some(now);
-        let bp = st.window_backpressure;
-        let total = bp.saturating_add(st.window_healthy);
-        let sampled = total >= MIN_RATIO_SAMPLES;
-        // An undersampled window is carried over, not discarded: at a low request rate
-        // (e.g. eight alternating outcomes per second) every single interval falls
-        // short of MIN_RATIO_SAMPLES, and discarding them would hide sustained 50%
-        // pressure forever. A quiet check (no signal for DECAY_QUIET) does not drop it
-        // either — at one outcome every few seconds every check is quiet — only a real
-        // idle gap does (see begin_outcome).
-        if sampled {
-            st.window_backpressure = 0;
-            st.window_healthy = 0;
-        }
-        let low_ratio = sampled && (bp as f64) < (total as f64) * LOW_BACKPRESSURE_RATIO;
-        if sampled && !low_ratio {
-            st.healthy_since = None;
-        }
-    }
-
-    /// Passive recovery check. Caller must hold the lock.
-    fn maybe_recover(&self, st: &mut Inner, now: Instant) {
-        if self.observe_only || st.permits_max.is_none() {
-            return;
-        }
-        if let Some(last) = st.last_recover_check {
-            if now.duration_since(last) < RECOVERY_INTERVAL {
-                return;
-            }
-        }
-        st.last_recover_check = Some(now);
-
-        // Backpressure ratio over the window since the previous recovery check.
-        // An undersampled window is carried over into the next check (see
-        // judge_unlimited_window) so a low-rate high-ratio stream still accumulates
-        // enough samples to be judged; only an idle gap with no outcomes at all drops
-        // it (see begin_outcome).
-        let bp = st.window_backpressure;
-        let total = bp.saturating_add(st.window_healthy);
-        let sampled = total >= MIN_RATIO_SAMPLES;
-        if sampled {
-            st.window_backpressure = 0;
-            st.window_healthy = 0;
-        }
-        let low_ratio = sampled && (bp as f64) < (total as f64) * LOW_BACKPRESSURE_RATIO;
-
-        // A well-sampled window whose ratio is NOT low is real, sustained pressure —
-        // e.g. alternating 503s and successes, where no two signals are consecutive so
-        // record_backpressure never clears the clock and severity never escalates.
-        // Invalidate the sustained-health stretch so phase 2 stops growing the cap
-        // toward unlimited while the cluster is still failing half its requests, and
-        // re-raise severity so throttling resumes. A quiet window (too few samples to
-        // trust the ratio) is not pressure and never lands here.
-        let worsening = sampled && !low_ratio;
-        if worsening {
-            st.healthy_since = None;
-            if st.severity == BackpressureSeverity::Healthy {
-                st.severity = BackpressureSeverity::Soft;
-            }
-        }
-
-        // Decay severity (severe -> soft -> healthy) if the cluster has been quiet, or if
-        // only a small fraction of recent requests hit backpressure — a steady trickle of
-        // signals must not pin the gate in `severe` forever. A worsening window never
-        // decays, even when it also happens to be quiet: the sampled high ratio is the
-        // fresher evidence, and decaying on the quiet clause would undo the escalation
-        // above in the same check.
-        // The quiet clause only applies while no unjudged signal is carried over: a
-        // low-rate stream (one outcome every few seconds) is "quiet" at every check,
-        // and decaying on it would walk a half-failing stream back to unlimited before
-        // its window ever gathered enough samples to be judged.
-        let quiet = is_quiet(st, now) && st.window_backpressure == 0;
-        if (quiet || low_ratio) && !worsening {
-            match st.severity {
-                BackpressureSeverity::Severe => st.severity = BackpressureSeverity::Soft,
-                BackpressureSeverity::Soft => st.severity = BackpressureSeverity::Healthy,
-                BackpressureSeverity::Healthy => {}
-            }
-            if st.severity == BackpressureSeverity::Healthy {
-                st.consecutive = 0;
-                // A window that decays severity to healthy also starts the
-                // sustained-health clock: the window just proved the cluster is coping,
-                // and the trickle signal that follows would otherwise leave the clock
-                // unset until the next window — resetting the stretch every second.
-                // This holds for a quiet decay too: with too few samples to trust the
-                // ratio (e.g. one 503 + one success per second), `low_ratio` stays
-                // false, and without seeding here the clock would never start — phase 3
-                // could never return to unlimited even though severity reached Healthy.
-                // An already-running clock keeps its timestamp: a lone signal does not
-                // interrupt the stretch (see record_backpressure), so re-seeding would
-                // wrongly extend it.
-                if st.healthy_since.is_none() {
-                    st.healthy_since = Some(now);
-                }
-            }
-        }
-        let permits_max = st.permits_max.unwrap_or(FLOOR);
-
-        // While the carried window still holds an unjudged backpressure signal, a
-        // Healthy gate must not grow or go unlimited: the pending signals may be the
-        // start of sustained interleaved pressure that the window has not yet gathered
-        // enough samples to judge. Growth resumes once the window is judged.
-        if st.severity == BackpressureSeverity::Healthy && st.window_backpressure > 0 {
-            return;
-        }
-        if st.severity == BackpressureSeverity::Healthy {
-            // Phase 3: sustained healthy -> return to unlimited. This runs before the
-            // growth below so a window that crosses the 30s mark ends the cap era
-            // instead of growing the cap once more.
-            if now.duration_since(st.healthy_since.unwrap_or(now)) >= UNLIMITED_AFTER_HEALTHY {
-                // Ending the cap era: bump the generation so any still-counted permit
-                // from this era is not released against a future era's count, and reset
-                // the recovery window so the next capped period starts from a clean
-                // slate.
-                st.generation = st.generation.wrapping_add(1);
-                st.permits_max = None;
-                st.permits_current = 0;
-                st.backoff = Duration::ZERO;
-                st.window_backpressure = 0;
-                st.window_healthy = 0;
-                self.notify.notify_waiters();
-                return;
-            }
-            // Phase 2: multiplicative growth while healthy (no ceiling).
-            let next_max = (permits_max as f64 * HEALTHY_RECOVERY_MULTIPLIER).ceil() as u32;
-            if next_max > permits_max {
-                st.permits_max = Some(next_max);
-                self.notify.notify_one();
-            }
-            return;
-        }
-
-        if low_ratio {
-            // Mostly-successful window: decaying toward healthy; grow multiplicatively,
-            // past the bootstrap cap.
-            let next_max = (permits_max as f64 * HEALTHY_RECOVERY_MULTIPLIER).ceil() as u32;
-            st.permits_max = Some(next_max.max(permits_max + RECOVERY_STEP));
-            self.notify.notify_one();
-            return;
-        }
-        // Phase 1: additive recovery while not yet healthy (bounded by the bootstrap cap).
-        if permits_max < INITIAL_MAX {
-            st.permits_max = Some((permits_max + RECOVERY_STEP).min(INITIAL_MAX));
-            self.notify.notify_one();
-        }
-    }
-}
-
-/// Records the outcome of an acquisition: whether a permit was actually counted against
-/// the cap, and which cap era (`generation`) it belongs to. Releasing is a no-op unless a
-/// permit was counted and the manager is still in the same era.
-#[derive(Clone, Copy)]
-struct Acquisition {
-    counted: bool,
-    generation: u64,
-}
-
-impl Acquisition {
-    fn counted(generation: u64) -> Self {
-        Acquisition {
-            counted: true,
-            generation,
-        }
-    }
-
-    fn uncounted(generation: u64) -> Self {
-        Acquisition {
-            counted: false,
-            generation,
+        // Under the lock, for the same monotonic-ordering reason as `record_backpressure`.
+        let mut st = self.lock();
+        let now = self.now_ms();
+        let before = (st.gate.unlimited, st.gate.permits_max);
+        st.gate.on_healthy(now);
+        let after = (st.gate.unlimited, st.gate.permits_max);
+        drop(st);
+        if after != before {
+            // The cap grew or the gate went unlimited: let every parked waiter re-check.
+            self.notify.notify_waiters();
         }
     }
 }
 
 /// RAII guard returned by [`BackpressureManager::acquire_guard`]. Releases the held
-/// permit exactly once when dropped, so a cancelled operation cannot leak it. The release
-/// is a no-op unless the acquisition actually counted a permit in the still-current cap
-/// era, so a permit taken while unlimited never decrements a counted permit after a later
-/// cap, and a permit counted before a full recovery never decrements a new era's count.
+/// permit exactly once when dropped, so a cancelled operation cannot leak it. The kernel
+/// release consumes the token: a permit from an earlier cap era drains only that era's
+/// carried count and never the current era's.
 #[must_use = "the permit is released as soon as the guard is dropped"]
 pub(crate) struct PermitGuard {
     mgr: Arc<BackpressureManager>,
-    acq: Acquisition,
+    token: PermitToken,
 }
 
 impl Drop for PermitGuard {
     fn drop(&mut self) {
-        self.mgr.release_acquisition(self.acq);
-    }
-}
-
-/// Reduce the permit cap by `factor` (never below the floor). Caller must hold the lock.
-/// Start recording an outcome: drop a carried-over recovery window if no outcome at all
-/// was seen for [`WINDOW_IDLE_RESET`], then stamp the outcome time. Caller holds the lock.
-fn begin_outcome(st: &mut Inner, now: Instant) {
-    if st
-        .last_outcome_at
-        .is_some_and(|t| now.duration_since(t) > WINDOW_IDLE_RESET)
-    {
-        // Discarding unjudged backpressure must not leave a sustained-health stretch
-        // standing on evidence that was never judged: otherwise a stream slower than
-        // the idle reset (e.g. alternating 503/success every 12s) would keep the
-        // unlimited gate's tolerance alive forever.
-        if st.window_backpressure > 0 {
-            st.healthy_since = None;
-        }
-        st.window_backpressure = 0;
-        st.window_healthy = 0;
-    }
-    st.last_outcome_at = Some(now);
-}
-
-/// No backpressure signal for longer than [`DECAY_QUIET`].
-fn is_quiet(st: &Inner, now: Instant) -> bool {
-    st.last_event_at
-        .is_none_or(|t| now.duration_since(t) > DECAY_QUIET)
-}
-
-fn scale_permits(st: &mut Inner, factor: f64) {
-    if let Some(max) = st.permits_max {
-        let next = ((max as f64 * factor).ceil() as u32).max(FLOOR);
-        if next < max {
-            st.permits_max = Some(next);
-        }
+        self.mgr.release_token(&mut self.token);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The kernel's default (JS BALANCED) knobs, as the tests below read them.
+    const INITIAL_MAX: u32 = 16;
+    const SOFT_FACTOR: f64 = 0.70;
+    const SEVERE_FACTOR: f64 = 0.50;
+    const SEVERE_THRESHOLD: u32 = 3;
+    const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
+    const DECAY_QUIET: Duration = Duration::from_secs(2);
+    const SOFT_DECREASE_INTERVAL: Duration = Duration::from_secs(1);
 
     #[test]
     fn profile_parsing_is_case_insensitive() {
