@@ -102,6 +102,11 @@ pub(crate) struct Lease {
     /// [`bind_send_cutoff`]: a connect still waiting for its grant then never goes out past
     /// it. `i64::MAX` when the call has none.
     send_stop_ms: AtomicI64,
+    /// The kernel counts this call as orphaned: its connect found the kept-alive
+    /// connection closed and its replacement has not opened. Its release then frees no
+    /// stream (`Pool_Release` on a closed connection), so the orphan count never lands on
+    /// another active call.
+    orphaned: AtomicBool,
 }
 
 impl Lease {
@@ -317,7 +322,8 @@ fn connect_abandoned(k: &mut contract::TransportPool) {
 /// Adapter reconciliation (the shared kernel has no event for it): the replacement for a
 /// kept-alive connection found closed while idle opened outside a grant. No-op when every
 /// connection slot is already open.
-fn replacement_opened(k: &mut contract::TransportPool) {
+/// Returns whether the reconnecting call stopped counting as orphaned.
+fn replacement_opened(k: &mut contract::TransportPool) -> bool {
     if k.open < k.connections {
         k.open += 1;
         if k.lost > 0 {
@@ -325,8 +331,11 @@ fn replacement_opened(k: &mut contract::TransportPool) {
             k.reconnects = k.reconnects.saturating_add(1);
         }
         // The reconnecting call is live again on its replacement.
+        let was = k.orphaned;
         k.orphaned = k.orphaned.saturating_sub(1);
+        return was > k.orphaned;
     }
+    false
 }
 
 /// The per-client transport pool: the kernel plus its waiters.
@@ -386,8 +395,12 @@ impl TransportPool {
     }
 
     /// `Pool_Connection_Closed` for a kept-alive connection found closed while idle.
-    fn idle_connection_lost(&self) {
-        self.kernel.lock().unwrap().connection_closed(0);
+    /// Returns whether the kernel now counts a call as orphaned by the close.
+    fn idle_connection_lost(&self) -> bool {
+        let mut k = self.kernel.lock().unwrap();
+        let before = k.orphaned;
+        k.connection_closed(0);
+        k.orphaned > before
     }
 
     /// A granted connect failed: the
@@ -397,8 +410,8 @@ impl TransportPool {
     }
 
     /// The ungranted replacement for an idle connection found closed opened.
-    fn replacement_opened(&self) {
-        replacement_opened(&mut self.kernel.lock().unwrap());
+    fn replacement_opened(&self) -> bool {
+        replacement_opened(&mut self.kernel.lock().unwrap())
     }
 
     pub(crate) fn stats(&self) -> TransportPoolStats {
@@ -456,6 +469,7 @@ impl TransportPool {
                         done: AtomicBool::new(false),
                         finished: Notify::new(),
                         send_stop_ms: AtomicI64::new(i64::MAX),
+                        orphaned: AtomicBool::new(false),
                     }));
                 }
                 InitiationAdmission::Rejected => {
@@ -490,7 +504,10 @@ impl TransportPool {
         if lease.done.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.kernel.lock().unwrap().release(false);
+        // A call whose replacement connect failed or was cancelled is still the orphan
+        // the kernel counted for the idle close: release it as such.
+        let orphaned = lease.orphaned.swap(false, Ordering::AcqRel);
+        self.kernel.lock().unwrap().release(orphaned);
         lease.finished.notify_waiters();
         self.released.notify_one();
         self.grants.returned.notify_waiters();
@@ -660,7 +677,9 @@ where
                     }
                     if !granted {
                         // The replacement for the idle connection found closed is open now.
-                        pool.replacement_opened();
+                        if pool.replacement_opened() {
+                            lease.orphaned.store(false, Ordering::Release);
+                        }
                     }
                     // The request goes on the wire only now that its connection is open:
                     // connect time is client-side, not server time.
@@ -765,7 +784,9 @@ async fn wait_for_grant(
             continue;
         }
         grants.connects_ungranted.fetch_add(1, Ordering::Relaxed);
-        pool.idle_connection_lost();
+        if pool.idle_connection_lost() {
+            lease.orphaned.store(true, Ordering::Release);
+        }
         tracing::debug!("kept-alive connection closed while idle: opening its replacement");
         return Ok(false);
     }
@@ -1077,6 +1098,41 @@ mod reconcile_tests {
         );
         let (_, new) = k.acquire(0);
         assert!(new, "a concurrent call gets a connection grant");
+    }
+
+    #[test]
+    fn a_failed_replacement_releases_its_own_orphan() {
+        let mut k = contract::TransportPool::from_cap(2, 1, InitiationOverflow::FailFast, 0);
+        let (_, new) = k.acquire(0);
+        assert!(new);
+        k.release(false);
+        // A call finds the kept-alive connection closed and starts its replacement.
+        let (_, new) = k.acquire(0);
+        assert!(!new);
+        k.connection_closed(0);
+        assert_eq!(k.orphaned, 1);
+        // Another call is admitted meanwhile on its own granted connection.
+        let (_, new) = k.acquire(0);
+        assert!(new);
+        // The replacement fails: the reconnecting call releases as the orphan it is.
+        k.release(true);
+        assert_eq!((k.in_flight, k.open, k.orphaned), (1, 1, 0));
+        assert_eq!(k.idle_streams(), 0, "the surviving connection is busy");
+        let (_, new) = k.acquire(0);
+        assert!(new, "a new call gets a connection grant");
+    }
+
+    #[test]
+    fn replacement_opened_reports_whether_it_cleared_the_orphan() {
+        let mut k = contract::TransportPool::from_cap(1, 1, InitiationOverflow::FailFast, 0);
+        let (_, _) = k.acquire(0);
+        assert!(
+            !super::replacement_opened(&mut k),
+            "every slot already open"
+        );
+        k.connection_closed(0);
+        assert!(super::replacement_opened(&mut k));
+        assert_eq!(k.orphaned, 0);
     }
 
     #[tokio::test]
