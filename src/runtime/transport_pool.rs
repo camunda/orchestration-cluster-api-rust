@@ -37,7 +37,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -80,11 +80,19 @@ pub(crate) struct Lease {
     sent_at: Mutex<Option<Instant>>,
     done: AtomicBool,
     finished: Notify,
+    /// A lease-bound job-command retry's send cut-off (epoch millis), bound by
+    /// [`bind_send_cutoff`]: a connect still waiting for its grant then never goes out past
+    /// it. `i64::MAX` when the call has none.
+    send_stop_ms: AtomicI64,
 }
 
 impl Lease {
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
+    }
+
+    fn send_stop_ms(&self) -> Option<i64> {
+        Some(self.send_stop_ms.load(Ordering::Acquire)).filter(|&s| s != i64::MAX)
     }
 
     /// Record when the request is handed to the wire. `overwrite`: a later, more precise
@@ -108,6 +116,22 @@ pub(crate) fn wire_client(clock: &dyn Clock) -> Option<reqwest::Client> {
         })
         .ok()
         .flatten()
+}
+
+/// Bind a lease-bound retry's send cut-off (epoch millis) to the current admitted call, so
+/// time spent waiting for a connection cannot carry the request past it: the call's
+/// connect fails with [`PastSendCutoff`] instead. A no-op outside an admitted call.
+pub(crate) fn bind_send_cutoff(stop_ms: i64) {
+    let _ = CURRENT.try_with(|lease| lease.send_stop_ms.store(stop_ms, Ordering::Release));
+}
+
+/// The clock's wall time in epoch milliseconds.
+fn wall_millis(clock: &dyn Clock) -> i64 {
+    clock
+        .now_wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Releases one admission when dropped, unless it moved to a response body.
@@ -413,6 +437,7 @@ impl TransportPool {
                         sent_at: Mutex::new(None),
                         done: AtomicBool::new(false),
                         finished: Notify::new(),
+                        send_stop_ms: AtomicI64::new(i64::MAX),
                     }));
                 }
                 InitiationAdmission::Rejected => {
@@ -523,6 +548,19 @@ impl std::fmt::Display for NotNeeded {
 
 impl std::error::Error for NotNeeded {}
 
+/// The call's send cut-off ([`bind_send_cutoff`]) passed while its connect waited: the
+/// request was never sent.
+#[derive(Debug)]
+pub(crate) struct PastSendCutoff;
+
+impl std::fmt::Display for PastSendCutoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connect abandoned: the job-command retry's lease cut-off passed")
+    }
+}
+
+impl std::error::Error for PastSendCutoff {}
+
 impl<S, R> tower_service::Service<R> for ConnectGate<S>
 where
     S: tower_service::Service<R, Error = BoxError> + Clone + Send + 'static,
@@ -622,6 +660,14 @@ async fn wait_for_grant(
         if !in_call(lease) || lease.is_done() {
             return Err(Box::new(NotNeeded));
         }
+        // A lease-bound retry never opens a connection past its cut-off: by then another
+        // worker may hold the job, and nothing fences this command.
+        let stop_ms = lease.send_stop_ms();
+        let remaining_ms =
+            stop_ms.map(|stop| stop.saturating_sub(wall_millis(pool.clock.as_ref())));
+        if remaining_ms.is_some_and(|r| r <= 0) {
+            return Err(Box::new(PastSendCutoff));
+        }
         if grants.try_take() {
             return Ok(true);
         }
@@ -632,9 +678,22 @@ async fn wait_for_grant(
             // finishes. A move to the background re-polls this future from the new task,
             // where the check above ends it.
             idle_turns = 0;
+            let cutoff = async {
+                match remaining_ms {
+                    Some(r) => {
+                        pool.clock
+                            .sleep(std::time::Duration::from_millis(
+                                u64::try_from(r).unwrap_or(0),
+                            ))
+                            .await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = granted => {}
                 _ = returned => {}
+                _ = cutoff => {}
             }
             continue;
         }
@@ -798,6 +857,78 @@ mod tests {
         assert!(!connect.await.unwrap().unwrap());
         assert_eq!(p.stats().connects_ungranted, 1);
         p.release(&waiter);
+    }
+
+    fn wall_now_ms() -> i64 {
+        wall_millis(crate::runtime::clock::live_clock().as_ref())
+    }
+
+    #[tokio::test]
+    async fn a_lease_bound_retry_waiting_for_a_connection_never_connects_past_its_cutoff() {
+        // Cap 2: a long poll holds one connection, the other kept-alive connection closed
+        // while idle. A within-lease retry's connect waits for the long poll's connection;
+        // its cut-off passes first, so it must give up rather than open a socket late.
+        let p = pool(2, PoolOverflow::Block, 1_000);
+        let long_poll = p.acquire().await.unwrap();
+        let retry = p.acquire().await.unwrap();
+        while p.grants.try_take() {}
+        let connect = tokio::spawn({
+            let (p, retry) = (p.clone(), retry.clone());
+            async move {
+                CURRENT
+                    .scope(retry.clone(), async {
+                        bind_send_cutoff(wall_now_ms() + 50);
+                        wait_for_grant(&p, &retry).await
+                    })
+                    .await
+            }
+        });
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), connect)
+            .await
+            .expect("the cut-off ends the wait")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is::<PastSendCutoff>(), "{err:?}");
+        assert_eq!(p.stats().connects_ungranted, 0);
+        p.release(&long_poll);
+        p.release(&retry);
+    }
+
+    #[tokio::test]
+    async fn a_passed_cutoff_blocks_even_a_granted_or_replacement_connect() {
+        let p = pool(2, PoolOverflow::Block, 1_000);
+        let lease = p.acquire().await.unwrap();
+        // A grant is available, but the cut-off already passed.
+        let err = CURRENT
+            .scope(lease.clone(), async {
+                bind_send_cutoff(wall_now_ms() - 1);
+                wait_for_grant(&p, &lease).await
+            })
+            .await
+            .unwrap_err();
+        assert!(err.is::<PastSendCutoff>(), "{err:?}");
+        // With no grant and nothing on the wire (the replacement path), likewise.
+        while p.grants.try_take() {}
+        let err = CURRENT
+            .scope(lease.clone(), wait_for_grant(&p, &lease))
+            .await
+            .unwrap_err();
+        assert!(err.is::<PastSendCutoff>(), "{err:?}");
+        assert_eq!(p.stats().connects_ungranted, 0);
+        p.release(&lease);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_cutoff_is_unaffected_and_binding_outside_a_call_is_a_no_op() {
+        bind_send_cutoff(0);
+        let p = pool(2, PoolOverflow::Block, 1_000);
+        let lease = p.acquire().await.unwrap();
+        assert_eq!(lease.send_stop_ms(), None);
+        assert!(CURRENT
+            .scope(lease.clone(), wait_for_grant(&p, &lease))
+            .await
+            .unwrap());
+        p.release(&lease);
     }
 }
 
