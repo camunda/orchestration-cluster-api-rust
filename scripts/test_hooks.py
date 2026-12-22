@@ -2078,5 +2078,35 @@ class DefaultedDiscriminatorsTest(unittest.TestCase):
             self._run(self._ENUM.replace('"TERMINATE"', '"OTHER"'), self._schemas())
 
 
+
+class DocsUniqueItemsVecTest(unittest.TestCase):
+    def test_rewrites_hashset_in_docs_idempotently(self):
+        from scripts.hooks import hook_23_docs_unique_items_vec as hook
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "docs").mkdir()
+            (tmp / "src" / "models").mkdir(parents=True)
+            (tmp / "src" / "models" / "m.rs").write_text("pub tags: Option<Vec<String>>,\n")
+            doc = tmp / "docs" / "M.md"
+            doc.write_text("**tags** | Option<**HashSet<String>**> | x | [optional]\n")
+            ctx = Context(client_dir=tmp, spec={}, schemas={})
+            hook.run(ctx)
+            hook.run(ctx)
+            self.assertEqual(
+                doc.read_text(), "**tags** | Option<**Vec<String>**> | x | [optional]\n"
+            )
+
+    def test_fails_if_model_uses_hashset(self):
+        from scripts.hooks import hook_23_docs_unique_items_vec as hook
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "src" / "models").mkdir(parents=True)
+            (tmp / "src" / "models" / "m.rs").write_text("pub tags: HashSet<String>,\n")
+            with self.assertRaises(RuntimeError):
+                hook.run(Context(client_dir=tmp, spec={}, schemas={}))
+
+
 if __name__ == "__main__":
     unittest.main()
