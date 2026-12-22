@@ -306,7 +306,9 @@ impl Drop for InitiationSlot {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .release();
-            self.1.released.notify_waiters();
+            // Wake one waiter per released slot: waking all of them would make every
+            // waiter re-check capacity for a single slot (quadratic work under load).
+            self.1.released.notify_one();
         }
     }
 }
@@ -552,6 +554,9 @@ impl CamundaClient {
         use super::contract::InitiationAdmission as A;
         let limit = self.initiation_limit;
         let mut start = None;
+        // Set when this call consumed a release wake; if it then gives up, it passes the
+        // wake on so the released slot is not stranded with waiters still queued.
+        let mut woken = false;
         loop {
             // Register for the release notification before checking capacity, so a slot
             // freed between the check and the wait still wakes this call.
@@ -581,10 +586,13 @@ impl CamundaClient {
                     ))
                 }
                 A::Rejected => {
+                    if woken {
+                        self.initiation.released.notify_one();
+                    }
                     return Err(CamundaError::Backpressure(format!(
                         "initiation limit reached: {} initiating calls in flight (CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT)",
                         limit.max_in_flight
-                    )))
+                    )));
                 }
                 A::Wait => {
                     // Wake on a release or at the deadline, whichever is first; the next
@@ -593,7 +601,7 @@ impl CamundaClient {
                     let step = limit.max_wait_ms.saturating_sub(waited_ms).max(1);
                     tokio::select! {
                         biased;
-                        _ = released => {}
+                        _ = released => { woken = true; }
                         _ = self.clock.sleep(std::time::Duration::from_millis(step)) => {}
                     }
                 }
@@ -2929,6 +2937,62 @@ mod tests {
             .expect("first try waits 0 ms");
         let err = client.admit_initiation().await.err().expect("at the cap");
         assert!(matches!(err, CamundaError::Backpressure(_)), "{err:?}");
+    }
+
+    /// A BLOCK client on the system clock: a manual clock's sleep advances time at once,
+    /// so a waiter would hit its deadline before any release is observed.
+    fn realtime_block_client() -> CamundaClient {
+        CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT", "1")
+                .with("CAMUNDA_SDK_INITIATION_OVERFLOW", "BLOCK")
+                .with("CAMUNDA_SDK_INITIATION_MAX_WAIT_MS", "60000"),
+        )
+        .expect("client builds")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initiation_limiter_block_admits_every_waiter_in_turn_at_cap_one() {
+        let client = Arc::new(realtime_block_client());
+        let first = client.admit_initiation().await.expect("first");
+        let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let (c, n) = (client.clone(), admitted.clone());
+            tasks.push(tokio::spawn(async move {
+                let slot = c.admit_initiation().await.expect("admitted in turn");
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                drop(slot);
+            }));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(first);
+        for t in tasks {
+            t.await.expect("waiter task");
+        }
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 20);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initiation_limiter_cancelled_waiter_does_not_lose_the_wake() {
+        let client = Arc::new(realtime_block_client());
+        let first = client.admit_initiation().await.expect("first");
+        // The cancelled waiter queues first, so it is the one a release would wake.
+        let c = client.clone();
+        let cancelled = tokio::spawn(async move { c.admit_initiation().await.map(|_| ()) });
+        tokio::task::yield_now().await;
+        let c = client.clone();
+        let survivor = tokio::spawn(async move { c.admit_initiation().await.map(|_| ()) });
+        tokio::task::yield_now().await;
+        // Release, then cancel the notified waiter before it runs.
+        drop(first);
+        cancelled.abort();
+        survivor
+            .await
+            .expect("survivor task")
+            .expect("the wake passes on to the next waiter");
     }
 
     #[test]
