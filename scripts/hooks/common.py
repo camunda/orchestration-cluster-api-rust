@@ -58,6 +58,17 @@ def resolve_constraints(name: str, schemas: dict, seen: set[str] | None = None) 
                 out[k] = inherited.get(k)
         if not out.get("description"):
             out["description"] = inherited.get("description")
+    # oneOf of string variants: inherit a constraint only when every variant agrees.
+    variants = [
+        resolve_constraints(ref_name(sub["$ref"]), schemas, set(seen))
+        for sub in schema.get("oneOf", [])
+        if sub.get("$ref")
+    ]
+    if variants:
+        for k in ("pattern", "minLength", "maxLength"):
+            vals = {v.get(k) for v in variants}
+            if out.get(k) is None and len(vals) == 1:
+                out[k] = vals.pop()
     return out
 
 
@@ -74,6 +85,14 @@ def discover_domain_keys(schemas: dict) -> list[dict]:
         else:
             refs = [ref_name(s["$ref"]) for s in schema.get("allOf", []) if s.get("$ref")]
             if len(refs) == 1 and is_string_scalar(schemas.get(refs[0])):
+                is_key = True
+            # `type: string` + `oneOf` of string scalars (e.g. ResourceKey): the
+            # generator emits an empty struct; treat it as a string newtype.
+            one_of = schema.get("oneOf") or []
+            one_refs = [ref_name(s["$ref"]) for s in one_of if s.get("$ref")]
+            if one_of and len(one_refs) == len(one_of) and all(
+                is_string_scalar(schemas.get(r)) for r in one_refs
+            ):
                 is_key = True
         if is_key:
             c = resolve_constraints(name, schemas)
