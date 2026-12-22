@@ -356,9 +356,9 @@ pub struct RetryConfig {
 impl Default for RetryConfig {
     fn default() -> Self {
         RetryConfig {
-            max_attempts: 4,
+            max_attempts: 3,
             base_delay_ms: 100,
-            max_delay_ms: 5_000,
+            max_delay_ms: 2_000,
         }
     }
 }
@@ -481,6 +481,74 @@ impl TlsConfig {
     }
 }
 
+/// What an initiating call does when the [`InitiationLimitConfig`] cap is reached
+/// (`CAMUNDA_SDK_INITIATION_OVERFLOW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitiationOverflow {
+    /// Fail at once with [`CamundaError::Backpressure`] (`FAIL_FAST`, the default; any
+    /// unrecognised value also resolves here).
+    #[default]
+    FailFast,
+    /// Wait up to [`InitiationLimitConfig::max_wait_ms`] for a slot, then fail with
+    /// [`CamundaError::Backpressure`] (`BLOCK`).
+    Block,
+}
+
+/// Optional client-side cap on the number of **initiating calls** (`createProcessInstance`,
+/// `deployResource`, `publishMessage`, `broadcastSignal`) in flight at once. Disabled by
+/// default, so initiating calls are not gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InitiationLimitConfig {
+    /// Maximum initiating calls in flight (`CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT`, default
+    /// `0` = disabled; a negative or malformed value resolves to `0`). Capped at 10 000.
+    pub max_in_flight: u32,
+    /// What a call does when the cap is reached (`CAMUNDA_SDK_INITIATION_OVERFLOW`:
+    /// `FAIL_FAST` (default) or `BLOCK`).
+    pub overflow: InitiationOverflow,
+    /// How long a `BLOCK` call waits for a slot, in milliseconds
+    /// (`CAMUNDA_SDK_INITIATION_MAX_WAIT_MS`, default `0`; a malformed value resolves to `0`).
+    pub max_wait_ms: u64,
+}
+
+impl InitiationLimitConfig {
+    /// Resolve from environment variables (`CAMUNDA_SDK_INITIATION_*`).
+    pub fn from_env() -> Self {
+        Self::resolve(&env_lookup, &HashMap::new())
+    }
+
+    /// Resolve from environment variables, with `overrides` taking precedence.
+    pub fn from_env_with_overrides(overrides: &HashMap<String, String>) -> Self {
+        Self::resolve(&env_lookup, overrides)
+    }
+
+    /// Kept off [`CamundaConfig`] so that adding it does not break struct literals of that
+    /// exhaustive public type; the client resolves it beside the config.
+    pub(crate) fn resolve(
+        env: &dyn Fn(&str) -> Option<String>,
+        overrides: &HashMap<String, String>,
+    ) -> Self {
+        let get = |key: &str| -> Option<String> {
+            overrides
+                .get(key)
+                .cloned()
+                .or_else(|| env(key))
+                .filter(|v| !v.is_empty())
+        };
+        InitiationLimitConfig {
+            max_in_flight: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT")
+                .min(u64::from(super::contract::SLOTS_LAST)) as u32,
+            overflow: match get("CAMUNDA_SDK_INITIATION_OVERFLOW")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("block") => InitiationOverflow::Block,
+                _ => InitiationOverflow::FailFast,
+            },
+            max_wait_ms: lenient_u64(&get, "CAMUNDA_SDK_INITIATION_MAX_WAIT_MS"),
+        }
+    }
+}
+
 /// Default job-worker settings sourced from `CAMUNDA_WORKER_*`. Used to seed
 /// [`JobWorkerConfig`](super::job_worker::JobWorkerConfig) defaults.
 #[derive(Debug, Clone)]
@@ -501,7 +569,7 @@ impl Default for WorkerDefaults {
     fn default() -> Self {
         WorkerDefaults {
             timeout_ms: 60_000,
-            max_concurrent_jobs: 10,
+            max_concurrent_jobs: 32,
             request_timeout_ms: 10_000,
             name: "rust-sdk-worker".to_string(),
             startup_jitter_max_seconds: 0,
@@ -595,9 +663,9 @@ impl CamundaConfig {
                 10_000,
             )?,
             retry: RetryConfig {
-                max_attempts: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", 4)? as u32,
+                max_attempts: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS", 3)? as u32,
                 base_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS", 100)?,
-                max_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", 5_000)?,
+                max_delay_ms: parse_u64(&get, "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS", 2_000)?,
             },
             job_command_retry: JobCommandRetryConfig {
                 unfenced_fail_and_error: match get("CAMUNDA_JOB_COMMAND_RETRY_UNFENCED") {
@@ -627,7 +695,7 @@ impl CamundaConfig {
             },
             worker_defaults: WorkerDefaults {
                 timeout_ms: parse_u64(&get, "CAMUNDA_WORKER_TIMEOUT", 60_000)? as i64,
-                max_concurrent_jobs: parse_u64(&get, "CAMUNDA_WORKER_MAX_CONCURRENT_JOBS", 10)?
+                max_concurrent_jobs: parse_u64(&get, "CAMUNDA_WORKER_MAX_CONCURRENT_JOBS", 32)?
                     as i32,
                 request_timeout_ms: parse_u64(&get, "CAMUNDA_WORKER_REQUEST_TIMEOUT", 10_000)?
                     as i64,
@@ -709,6 +777,14 @@ fn parse_u64(get: &dyn Fn(&str) -> Option<String>, key: &str, default: u64) -> R
         }),
         None => Ok(default),
     }
+}
+
+/// Parse a non-negative integer env var leniently: unset, negative or malformed is 0
+/// (the Ada `initiation.*` resolution, where 0 means "off" / "no wait").
+fn lenient_u64(get: &dyn Fn(&str) -> Option<String>, key: &str) -> u64 {
+    get(key)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Parse a boolean env var (`1/true/yes/on` → true, `0/false/no/off` → false),
@@ -1138,5 +1214,16 @@ mod tests {
             let err = cfg(&pairs).unwrap_err();
             assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
         }
+    }
+
+    #[test]
+    fn initiation_max_in_flight_is_clamped_to_the_kernel_cap() {
+        let mut o = HashMap::new();
+        o.insert(
+            "CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT".to_string(),
+            "20000".to_string(),
+        );
+        let c = InitiationLimitConfig::resolve(&|_| None, &o);
+        assert_eq!(c.max_in_flight, super::super::contract::SLOTS_LAST);
     }
 }

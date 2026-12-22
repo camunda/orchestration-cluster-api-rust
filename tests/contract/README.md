@@ -16,7 +16,7 @@ trace here against that kernel in `cargo test` (no broker), and fails if a trace
 added here without being replayed. `traces/defaults.json` has no steps: it is replayed by
 `every_defaults_case_resolves` against the SDK's resolved configuration, with the keys the
 SDK does not match yet listed in `DEFAULTS_EXCEPTIONS` (tracked in
-https://github.com/camunda/orchestration-cluster-api-rust/issues/397).
+https://github.com/camunda/orchestration-cluster-api-rust/issues/403).
 
 Exception: `traces/transport_pool.json` is copied verbatim from the newer commit
 `e48c2eacecb70a3456a76e76c817c9a31686a2fd` (the transport pool machine, decision

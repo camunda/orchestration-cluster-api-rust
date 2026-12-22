@@ -282,10 +282,13 @@ default header on that client.
 | `CAMUNDA_OAUTH_CACHE_DIR` | Directory for the cross-process OAuth token cache. Unset disables disk caching (in-memory only). |
 | `CAMUNDA_SDK_LOG_LEVEL` | SDK log level for `CamundaClient::init_logging`: `OFF` \| `ERROR` \| `WARN` \| `INFO` (default) \| `DEBUG` \| `TRACE`. |
 | `CAMUNDA_SDK_EVENTUAL_POLL_DEFAULT_MS` | Default timeout for `CamundaClient::eventual` consistency polling (default `10000`). |
-| `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | Max attempts for transient-error retry of initiating operations (default `4`; `1` disables retry). |
+| `CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS` | Max attempts for transient-error retry of initiating operations (default `3`; `1` disables retry). |
 | `CAMUNDA_SDK_INITIATION_RETRY_BACKPRESSURE` | `on`/`true` retries initiating calls (`create_process_instance`, `deploy_resources` / `create_deployment`, `publish_message`, `broadcast_signal`) on `429`/`503` with the `CAMUNDA_SDK_HTTP_RETRY_*` backoff and budget; default `false`: sent once, fail with `CamundaError::ServerBackpressure`. |
 | `CAMUNDA_SDK_RETRY_UNKNOWN_OUTCOME` | `true` resends non-idempotent calls (`create_process_instance`) after an unknown outcome (500/502/504, reset after send); default `false`: fail with `CamundaError::OutcomeUnknown`. |
-| `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` / `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | Full-jitter backoff bounds for HTTP retry (defaults `250` / `5000`). |
+| `CAMUNDA_SDK_INITIATION_MAX_IN_FLIGHT` | Client-side cap on initiating calls in flight at once (default `0`: no cap; a negative or malformed value is `0`). |
+| `CAMUNDA_SDK_INITIATION_OVERFLOW` | At the cap: `FAIL_FAST` (default; fail at once with `CamundaError::Backpressure`) or `BLOCK` (wait for a slot, up to `CAMUNDA_SDK_INITIATION_MAX_WAIT_MS`). |
+| `CAMUNDA_SDK_INITIATION_MAX_WAIT_MS` | How long a `BLOCK` call waits for a slot (default `0`). |
+| `CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS` / `CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS` | Full-jitter backoff bounds for HTTP retry (defaults `100` / `2000`). |
 | `CAMUNDA_SDK_HTTP_MAX_IN_FLIGHT` | Most REST calls a client puts on the wire at once (default `256`, `1`–`10000`). The connection pool is sized from it: one kept-alive HTTP/1.1 connection per call, at most this many. See [HTTP transport pool](#http-transport-pool). |
 | `CAMUNDA_SDK_HTTP_POOL_OVERFLOW` | What a call does when the cap is reached: `block` (default) waits for room, `fail-fast` fails at once with `CamundaError::Backpressure`. |
 | `CAMUNDA_SDK_HTTP_POOL_MAX_WAIT_MS` | How long a `block` call waits for room before it fails with `CamundaError::Backpressure` (default `30000`, at most `600000`). |
@@ -294,7 +297,7 @@ default header on that client.
 | `CAMUNDA_MTLS_CA` / `CAMUNDA_MTLS_CA_PATH` | Additional CA root (inline PEM or file path) to trust. |
 | `CAMUNDA_MTLS_KEY_PASSPHRASE` | Passphrase for an encrypted client key (not supported by either TLS backend yet; errors clearly if set). |
 | `CAMUNDA_WORKER_NAME` | Default worker name for `CamundaClient::worker_config`. |
-| `CAMUNDA_WORKER_MAX_CONCURRENT_JOBS` | Default max concurrent jobs per worker. |
+| `CAMUNDA_WORKER_MAX_CONCURRENT_JOBS` | Default max concurrent jobs per worker (default `32`). |
 | `CAMUNDA_WORKER_TIMEOUT` / `CAMUNDA_WORKER_REQUEST_TIMEOUT` | Default job-activation and long-poll timeouts (ms). |
 | `CAMUNDA_WORKER_STARTUP_JITTER_MAX_SECONDS` | Max random startup delay before a worker's first poll, to spread activation stampedes. |
 | `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` | `off` (default) \| `within-lease`: whether an unfenced `failJob` / `throwError` is retried after an unknown outcome. See [Job-command retry](#job-command-retry). |

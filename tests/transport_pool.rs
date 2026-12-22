@@ -98,7 +98,7 @@ async fn burst(client: &CamundaClient, workers: usize, calls_each: usize) {
         }));
     }
     for t in tasks {
-        t.await.unwrap();
+        bounded("a burst call", t).await.unwrap();
     }
 }
 
@@ -146,11 +146,35 @@ async fn fail_fast_rejects_a_call_over_the_cap() {
         tokio::spawn(async move { client.topology().await })
     };
     // Wait (through the SDK's own view) until the first call is on the wire.
-    while client.transport_pool_stats().in_flight == 0 {
-        tokio::task::yield_now().await;
-    }
-    let err = client.topology().await.expect_err("over the cap");
+    wait_until("the first call is in flight", &first, || {
+        client.transport_pool_stats().in_flight > 0
+    })
+    .await;
+    let err = bounded("the over-cap call", client.topology())
+        .await
+        .expect_err("over the cap");
     assert!(matches!(err, CamundaError::Backpressure(_)), "{err:?}");
-    first.await.unwrap().expect("the admitted call succeeds");
+    bounded("the first call", first)
+        .await
+        .unwrap()
+        .expect("the admitted call succeeds");
     assert_eq!(client.transport_pool_stats().rejected, 1);
+}
+
+/// Bounds a test await so a regression fails the test instead of hanging CI.
+async fn bounded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after 10s: {what}"))
+}
+
+/// Waits (bounded) until `cond` holds, failing at once if `task` ends first.
+async fn wait_until<T>(what: &str, task: &tokio::task::JoinHandle<T>, cond: impl Fn() -> bool) {
+    bounded(what, async {
+        while !cond() {
+            assert!(!task.is_finished(), "the call finished before: {what}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
 }

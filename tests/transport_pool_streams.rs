@@ -135,7 +135,9 @@ async fn a_streaming_download_holds_its_admission_until_the_body_is_read() {
     let release = Arc::new(Notify::new());
     let (base, server) = serve(release.clone()).await;
     let client = client(&base, &[]);
-    let response = client.get_document(document("d1")).await.expect("headers");
+    let response = bounded("first download", client.get_document(document("d1")))
+        .await
+        .expect("headers");
     // The response keeps what the caller reads from it.
     assert_eq!(response.status(), 200);
     assert_eq!(response.url().path(), "/v2/documents/d1");
@@ -147,12 +149,20 @@ async fn a_streaming_download_holds_its_admission_until_the_body_is_read() {
     // The body still occupies the connection: the call is still in flight.
     assert_eq!(client.transport_pool_stats().in_flight, 1);
     release.notify_one();
-    assert_eq!(&response.bytes().await.unwrap()[..], b"hello world");
+    assert_eq!(
+        &bounded("first body", response.bytes()).await.unwrap()[..],
+        b"hello world"
+    );
     assert_eq!(client.transport_pool_stats().in_flight, 0);
     // The next download reuses the connection the first body freed.
     release.notify_one();
-    let second = client.get_document(document("d2")).await.unwrap();
-    assert_eq!(&second.bytes().await.unwrap()[..], b"hello world");
+    let second = bounded("second download", client.get_document(document("d2")))
+        .await
+        .unwrap();
+    assert_eq!(
+        &bounded("second body", second.bytes()).await.unwrap()[..],
+        b"hello world"
+    );
     assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
 
@@ -161,9 +171,15 @@ async fn a_dropped_download_releases_its_admission() {
     let release = Arc::new(Notify::new());
     let (base, _server) = serve(release.clone()).await;
     let client = client(&base, &[("CAMUNDA_SDK_HTTP_POOL_OVERFLOW", "fail-fast")]);
-    let response = client.get_document(document("d1")).await.unwrap();
+    let response = bounded("first download", client.get_document(document("d1")))
+        .await
+        .unwrap();
     // At cap 1 a second call is rejected while the body is unread.
-    assert!(client.get_document(document("d2")).await.is_err());
+    assert!(
+        bounded("over-cap download", client.get_document(document("d2")))
+            .await
+            .is_err()
+    );
     drop(response);
     assert_eq!(client.transport_pool_stats().in_flight, 0);
 }
@@ -185,9 +201,10 @@ async fn an_answer_progresses_while_a_pending_probe_holds_the_only_slot() {
                 .await
         })
     };
-    while client.transport_pool_stats().in_flight == 0 {
-        tokio::task::yield_now().await;
-    }
+    wait_until("the probe is in flight", &create, || {
+        client.transport_pool_stats().in_flight > 0
+    })
+    .await;
     tokio::time::timeout(
         Duration::from_secs(10),
         client.answer_probe(probe_api::AnswerProbeParams {
@@ -231,13 +248,10 @@ async fn a_worker_call_progresses_while_an_awaiting_create_is_pending() {
         })
     };
     // Let the create reach the server: it is in flight outside the main pool.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while _server.accepted.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+    wait_until("the create reaches the server", &create, || {
+        _server.accepted.load(Ordering::SeqCst) > 0
     })
-    .await
-    .expect("the create reaches the server");
+    .await;
     assert_eq!(client.transport_pool_stats().in_flight, 0);
     tokio::time::timeout(Duration::from_secs(10), client.complete_job("1", None))
         .await
@@ -278,4 +292,22 @@ async fn a_cross_origin_redirect_is_not_followed() {
     assert!(result.is_err(), "the cross-origin redirect is refused");
     assert_eq!(other_server.accepted.load(Ordering::SeqCst), 0);
     assert_eq!(client.transport_pool_stats().in_flight, 0);
+}
+
+/// Bounds a test await so a regression fails the test instead of hanging CI.
+async fn bounded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after 10s: {what}"))
+}
+
+/// Waits (bounded) until `cond` holds, failing at once if `task` ends first.
+async fn wait_until<T>(what: &str, task: &tokio::task::JoinHandle<T>, cond: impl Fn() -> bool) {
+    bounded(what, async {
+        while !cond() {
+            assert!(!task.is_finished(), "the call finished before: {what}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
 }

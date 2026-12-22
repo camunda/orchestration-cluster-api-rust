@@ -200,6 +200,9 @@ pub async fn detect(
     probe_topology(rest_address, exact, http, bearer, tls).await
 }
 
+/// Upper bound on reading a non-2xx topology body to reuse its connection.
+const ERROR_BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The environment-independent part of [`detect`]: probe `/topology` regardless of the
 /// `CAMUNDA_FALCON` / `CAMUNDA_FORCE_REST` flags.
 async fn probe_topology(
@@ -216,6 +219,10 @@ async fn probe_topology(
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
+        // Read the body so the connection goes back to the pool instead of being closed,
+        // but bounded: a gateway that stalls the body must not hold capability detection
+        // open. On expiry the connection is dropped (closed) and we fall back to REST.
+        let _ = tokio::time::timeout(ERROR_BODY_DRAIN_TIMEOUT, resp.bytes()).await;
         return None;
     }
     let body: Value = resp.json().await.ok()?;
@@ -984,7 +991,7 @@ impl FalconProducer {
 // ----------------------------------------------------------------------------
 
 /// How long a job command waits for its `commandResult` when the caller gives no bound.
-pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_JOB_COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Job commands sent on the worker link and still waiting for their `commandResult`, keyed
 /// by `corr`. Shared between the worker's public surface and the link hooks.
@@ -1670,6 +1677,94 @@ mod tests {
             "probe lacked the bearer header: {head}"
         );
         assert!(caps.is_some());
+    }
+
+    /// Serve keep-alive `404` responses with a body; count accepted connections.
+    async fn serve_keepalive_404(
+        stall_body: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut head = Vec::new();
+                    loop {
+                        while let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head.drain(..end + 4);
+                            let body = "not found";
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            if stall_body {
+                                // Never send the promised body; hold the socket open.
+                                std::future::pending::<()>().await;
+                            }
+                            if sock.write_all(body.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v2"), accepts)
+    }
+
+    /// A non-2xx topology response is read, so its connection returns to the pool and
+    /// the next request reuses it instead of opening another socket.
+    #[tokio::test]
+    async fn probe_drains_a_non_2xx_body_so_the_connection_is_reused() {
+        use std::sync::atomic::Ordering;
+        let (address, accepts) = serve_keepalive_404(false).await;
+        let http = reqwest::Client::new();
+        let caps = probe_topology(&address, false, &http, None, FalconTls::plain()).await;
+        assert!(caps.is_none());
+        let resp = http
+            .get(format!("{address}/topology"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+        resp.bytes().await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the probe connection was not reused"
+        );
+    }
+
+    /// A gateway that stalls a non-2xx body does not hold capability detection open.
+    #[tokio::test]
+    async fn probe_bounds_the_read_of_a_stalled_non_2xx_body() {
+        let (address, _accepts) = serve_keepalive_404(true).await;
+        let caps = tokio::time::timeout(
+            ERROR_BODY_DRAIN_TIMEOUT + Duration::from_secs(5),
+            probe_topology(
+                &address,
+                false,
+                &reqwest::Client::new(),
+                None,
+                FalconTls::plain(),
+            ),
+        )
+        .await
+        .expect("the error-body read was not bounded");
+        assert!(caps.is_none());
     }
 
     /// The Falcon WebSocket upgrade request carries the static bearer token.

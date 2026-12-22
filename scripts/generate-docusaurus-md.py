@@ -866,6 +866,8 @@ CONFIGURATION_TYPES = [
     "AuthStrategy",
     "TlsConfig",
     "RetryConfig",
+    "InitiationLimitConfig",
+    "InitiationOverflow",
     "JobCommandRetryConfig",
     "UnfencedFailAndError",
     "WorkerDefaults",
