@@ -2807,7 +2807,18 @@ mod tests {
             )
             .await
         });
-        tokio::task::yield_now().await;
+        // Wait until the queued activation is parked as a backpressure waiter.
+        for _ in 0..1000 {
+            if client.bp.state().waiters == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            client.bp.state().waiters,
+            1,
+            "the activation must be queued"
+        );
         tx.send(()).unwrap();
         let out = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
             .await
@@ -2815,6 +2826,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(out, Activation::Abandoned));
+        // The abandoned wait deregistered: no waiter leaks toward MAX_WAITERS.
+        assert_eq!(client.bp.state().waiters, 0);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
         // The abandoned wait took no permit: once the holder releases, one is free.
         drop(hold);
