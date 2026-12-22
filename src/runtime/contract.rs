@@ -1995,6 +1995,54 @@ pub(crate) fn split_timing(
     }
 }
 
+/// `Pool_Call_Kind`: the class of a call that `Pool_Acquire` rejected locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolCallKind {
+    /// A user's ordinary request: the rejection is final.
+    Ordinary,
+    /// A terminal job command (complete / fail / throw error).
+    JobCommand,
+}
+
+/// `Pool_Rejection_Step` (decision `transport.pool-rejected-command`): what to do with a
+/// call the transport pool rejected locally (it was never sent). An ordinary call gives
+/// up (`Terminal`). A job command retries with [`retry_delay_ms`] while the retry would be
+/// sent before the job's lease deadline (`now_ms + delay < deadline_ms`), else gives up
+/// (`Exhausted`). A deadline at or before `now_ms` (or unknown, 0) never retries.
+pub(crate) fn pool_rejection_step(
+    kind: PoolCallKind,
+    attempt: u32,
+    now_ms: u64,
+    deadline_ms: u64,
+    base_ms: u64,
+    max_delay_ms: u64,
+) -> RetryDecision {
+    let attempt = attempt.clamp(1, MAX_ATTEMPT);
+    let give_up = |reason| RetryDecision {
+        action: RetryAction::GiveUp,
+        reason,
+        delay_ms: 0,
+        next_attempt: attempt,
+    };
+    if kind == PoolCallKind::Ordinary {
+        return give_up(GiveUpReason::Terminal);
+    }
+    // Bound the delays as `step` does, so both paths honour `RetryConfig`'s documented range.
+    let max_delay_ms = max_delay_ms.clamp(1, MAX_DELAY_MS);
+    let base_ms = base_ms.clamp(1, max_delay_ms);
+    let delay = retry_delay_ms(attempt, base_ms, max_delay_ms);
+    if deadline_ms > now_ms && delay < deadline_ms - now_ms {
+        RetryDecision {
+            action: RetryAction::Retry,
+            reason: GiveUpReason::None,
+            delay_ms: delay,
+            next_attempt: (attempt + 1).min(MAX_ATTEMPT),
+        }
+    } else {
+        give_up(GiveUpReason::Exhausted)
+    }
+}
+
 /// `Transport_Pool_State`: admitted in-flight calls never exceed the wire capacity, so the
 /// HTTP library holds no hidden queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2131,5 +2179,22 @@ impl TransportPool {
             self.open -= 1;
             self.lost += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_rejection_bounds_tests {
+    use super::*;
+
+    /// `pool_rejection_step` bounds its delays like `step`: a base above the cap is
+    /// capped, and a zero base still backs off.
+    #[test]
+    fn pool_rejection_step_normalizes_delays() {
+        let d = pool_rejection_step(PoolCallKind::JobCommand, 1, 0, 2_500, 3_000, 2_000);
+        assert_eq!(d.action, RetryAction::Retry);
+        assert!(d.delay_ms <= 2_000, "{d:?}");
+        let d = pool_rejection_step(PoolCallKind::JobCommand, 3, 0, 60_000, 0, 1_000);
+        assert_eq!(d.action, RetryAction::Retry);
+        assert!(d.delay_ms > 0, "{d:?}");
     }
 }

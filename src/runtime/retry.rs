@@ -15,7 +15,8 @@ use std::time::Duration;
 use super::clock::Clock;
 use super::config::{JobCommandRetryConfig, RetryConfig, UnfencedFailAndError};
 use super::contract::{
-    self, CallClass, GiveUpReason, InitiationStepInput, RetryAction, RetryCommand, StepInput,
+    self, CallClass, GiveUpReason, InitiationStepInput, PoolCallKind, RetryAction, RetryCommand,
+    StepInput,
 };
 use super::errors::{CamundaError, Result};
 use super::random::Random;
@@ -194,11 +195,17 @@ where
     // any retryable error) must land before `stop_at_ms`: the first may still apply.
     let mut lease_bound = false;
     let mut last_err: Option<CamundaError> = None;
+    // Once a pool rejection is retried, every later attempt must be sent before the job's
+    // lease deadline: a late send of an unfenced command could hit a re-activated job.
+    let mut pool_deadline_ms: Option<i64> = None;
     loop {
         // A lease-bound retry carries the cut-off, so the send path can re-check it after
         // work that may take time (an OAuth refresh) and right before the request goes out.
         let cutoff = SendCutoff {
-            stop_ms: if lease_bound { stop_at_ms } else { None },
+            stop_ms: earliest(
+                if lease_bound { stop_at_ms } else { None },
+                pool_deadline_ms,
+            ),
         };
         let (err, status) = match op(cutoff).await {
             Ok(Attempt::Sent) => return JobCommandOutcome::Done,
@@ -206,6 +213,58 @@ where
                 let err = last_err.expect("a cut-off is only set on a retry");
                 log_exhausted(job_key, command, attempt, &err);
                 return JobCommandOutcome::Exhausted(err);
+            }
+            Ok(Attempt::PoolRejected(err)) => {
+                // Never sent: retry with the contract backoff while the retry is sent
+                // before the job's lease deadline, then report the failure.
+                attempt = (attempt + 1).min(contract::MAX_ATTEMPT);
+                let now = u64::try_from(wall_millis(clock)).unwrap_or(0);
+                let deadline = policy
+                    .deadline_ms
+                    .and_then(|d| u64::try_from(d).ok())
+                    .unwrap_or(0);
+                let decision = contract::pool_rejection_step(
+                    PoolCallKind::JobCommand,
+                    attempt,
+                    now,
+                    deadline,
+                    cfg.base_delay_ms,
+                    cfg.max_delay_ms,
+                );
+                if decision.action != RetryAction::Retry {
+                    tracing::warn!(
+                        job_key,
+                        command,
+                        attempts = attempt,
+                        error = %err,
+                        "job {job_key}: {command} was never sent: the transport pool stayed \
+                         full until the job's lease deadline; the job will time out and be \
+                         re-activated"
+                    );
+                    return JobCommandOutcome::Exhausted(err);
+                }
+                // Jitter only shortens the delay, so the retry still lands before the deadline.
+                let delay = jitter(decision.delay_ms, random);
+                tracing::debug!(
+                    job_key,
+                    command,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "transport pool full: retrying job command"
+                );
+                pool_deadline_ms = policy.deadline_ms;
+                clock.sleep(delay).await;
+                let stop = earliest(
+                    if lease_bound { stop_at_ms } else { None },
+                    pool_deadline_ms,
+                );
+                if stop.is_some_and(|stop| wall_millis(clock) >= stop) {
+                    log_exhausted(job_key, command, attempt, &err);
+                    return JobCommandOutcome::Exhausted(err);
+                }
+                last_err = Some(err);
+                continue;
             }
             // Unknown whatever its type: a transport failure after the request was sent.
             Ok(Attempt::Unknown(err)) => (err, Some((0, true))),
@@ -325,6 +384,17 @@ pub(crate) enum Attempt {
     /// The command failed with an error whose outcome is unknown whatever its type: e.g. a
     /// connect failure after a redirect (the original request was sent and answered).
     Unknown(CamundaError),
+    /// The transport pool rejected the attempt locally: nothing was sent. Decided by
+    /// `Pool_Rejection_Step` (decision `transport.pool-rejected-command`).
+    PoolRejected(CamundaError),
+}
+
+/// The stricter (earlier) of two optional cut-offs.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Converts to `i64`, clamping values above `i64::MAX` instead of wrapping negative.
@@ -1193,6 +1263,133 @@ mod tests {
             "{outcome:?}"
         );
         assert!(wall_millis(&clock) < now + 5_500);
+    }
+
+    fn pool_full() -> CamundaError {
+        CamundaError::Backpressure("transport pool full".into())
+    }
+
+    /// Decision `transport.pool-rejected-command`: a job command the transport pool
+    /// rejected locally was never sent; it is retried with the contract backoff and sent
+    /// once the pool admits it.
+    #[tokio::test]
+    async fn pool_rejected_job_command_is_retried_until_admitted() {
+        let clock = super::super::clock::ManualClock::new();
+        let mut p = policy(JobCommandKind::Complete, true);
+        p.deadline_ms = Some(wall_millis(&clock) + 60_000);
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg(), &clock, &Fixed(1.0), "7", p, |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Ok(Attempt::PoolRejected(pool_full()))
+                } else {
+                    Ok(Attempt::Sent)
+                }
+            }
+        })
+        .await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A rejected job command stops retrying once the next retry would not be sent before
+    /// the job's lease deadline, and reports the failure.
+    #[tokio::test]
+    async fn pool_rejected_job_command_gives_up_at_the_lease_deadline() {
+        let clock = super::super::clock::ManualClock::new();
+        let now = wall_millis(&clock);
+        let cfg = RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 1_000,
+            max_delay_ms: 1_000,
+        };
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.deadline_ms = Some(now + 5_500);
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg, &clock, &Fixed(1.0), "7", p, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Attempt::PoolRejected(pool_full())) }
+        })
+        .await;
+        // Not bounded by max_attempts: retries at +1 .. +5 s; the next (+6 s) is past it.
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(
+            matches!(
+                outcome,
+                JobCommandOutcome::Exhausted(CamundaError::Backpressure(_))
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// Without a known deadline (a command issued directly through the client) a
+    /// rejection is not retried.
+    #[tokio::test]
+    async fn pool_rejected_job_command_without_deadline_is_not_retried() {
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(
+            &cfg(),
+            &**LIVE,
+            &Fixed(1.0),
+            "7",
+            policy(JobCommandKind::Complete, true),
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Attempt::PoolRejected(pool_full())) }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
+    }
+
+    /// A pool-rejection retry carries the lease deadline as its send cut-off, and a late
+    /// wake-up past the deadline gives up without sending.
+    #[tokio::test]
+    async fn pool_rejected_retry_is_bound_by_the_lease_deadline() {
+        let manual = super::super::clock::ManualClock::new();
+        let now = wall_millis(&manual);
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.deadline_ms = Some(now + 5_500);
+        let cutoffs = std::sync::Mutex::new(Vec::new());
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg(), &manual, &Fixed(1.0), "7", p, |c| {
+            cutoffs.lock().unwrap().push(c.stop_ms);
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Ok(Attempt::PoolRejected(pool_full()))
+                } else {
+                    Ok(Attempt::Sent)
+                }
+            }
+        })
+        .await;
+        assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
+        assert_eq!(*cutoffs.lock().unwrap(), vec![None, Some(now + 5_500)]);
+
+        let late = LateClock {
+            inner: super::super::clock::ManualClock::new(),
+            extra: Duration::from_millis(10_000),
+        };
+        let now = wall_millis(&late);
+        let mut p = policy(JobCommandKind::Fail, false);
+        p.deadline_ms = Some(now + 5_500);
+        let calls = AtomicU32::new(0);
+        let outcome = run_job_command(&cfg(), &late, &Fixed(1.0), "7", p, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Attempt::PoolRejected(pool_full())) }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(outcome, JobCommandOutcome::Exhausted(_)),
+            "{outcome:?}"
+        );
     }
 
     /// A clock whose sleeps overshoot by a fixed amount (a late wake-up).
