@@ -31,7 +31,7 @@ pub struct ElementInstanceResult {
     /// The element name for this element instance.
     #[serde(rename = "elementName")]
     pub element_name: String,
-    /// Type of element as defined set of values.
+    /// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
     #[serde(rename = "type")]
     pub r#type: Type,
     /// State of element instance as defined set of values.
@@ -114,7 +114,7 @@ impl ElementInstanceResult {
         }
     }
 }
-/// Type of element as defined set of values.
+/// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Type {
     #[serde(rename = "UNSPECIFIED")]

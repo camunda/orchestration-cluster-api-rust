@@ -23,7 +23,7 @@ pub struct ElementInstanceFilterFields {
     /// State of element instance as defined set of values.
     #[serde(rename = "state", skip_serializing_if = "Option::is_none")]
     pub state: Option<Box<models::ElementInstanceStateFilterProperty>>,
-    /// Type of element as defined set of values.
+    /// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub r#type: Option<Type>,
     /// The element ID for this element instance.
@@ -88,7 +88,7 @@ impl ElementInstanceFilterFields {
         }
     }
 }
-/// Type of element as defined set of values.
+/// Type of element as defined set of values. `SEQUENCE_FLOW` is deprecated and is never returned, because sequence flows are not element instances. Use `GET /v2/process-instances/{processInstanceKey}/sequence-flows` to get sequence flows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Type {
     #[serde(rename = "UNSPECIFIED")]
