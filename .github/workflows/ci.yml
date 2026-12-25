@@ -94,7 +94,7 @@ jobs:
         run: make docs-md
 
       - name: Check example coverage
-        uses: camunda/sdk-infra/actions/check-example-coverage@80bde385181f698726bd7f6c812ecc794d768a29 # v1
+        uses: camunda/sdk-infra/actions/check-example-coverage@3443640d6649e9d382229f2617b855121cf355bc # v1
         with:
           spec: external-spec/bundled/rest-api.bundle.json
           operation-map: examples/operation-map.json
