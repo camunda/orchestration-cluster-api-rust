@@ -42,6 +42,12 @@ pub struct CamundaOptions {
     pub config: HashMap<String, String>,
     /// A pre-built `reqwest::Client` to use for all requests (including OAuth token
     /// fetches). When `None`, a default client is created.
+    ///
+    /// Under the `BEARER` auth strategy, a custom client must carry the
+    /// `Authorization: Bearer <token>` header itself (e.g. via
+    /// `reqwest::ClientBuilder::default_headers`): the SDK attaches the token to operations
+    /// the spec marks unauthenticated (`/status`, `/topology`, …) only on the client it
+    /// builds, and a Nano >= 0.16.0 gateway rejects those calls without it.
     pub http_client: Option<reqwest::Client>,
     /// The clock the client's cadence resolves through. When `None`, real time is used.
     pub clock: Option<Arc<dyn Clock>>,
@@ -65,7 +71,8 @@ impl CamundaOptions {
         self
     }
 
-    /// Use a custom `reqwest::Client`.
+    /// Use a custom `reqwest::Client`. See [`http_client`](Self::http_client) for the
+    /// header a custom client must carry under the `BEARER` auth strategy.
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
@@ -147,7 +154,10 @@ impl CamundaClient {
         let http = match options.http_client {
             Some(client) => client,
             None => tls::apply_tls(
-                reqwest::Client::builder().redirect(observed_redirect_policy()),
+                bearer_default_headers(
+                    reqwest::Client::builder().redirect(observed_redirect_policy()),
+                    &config,
+                )?,
                 &config.tls,
             )?
             .build()
@@ -347,6 +357,7 @@ impl CamundaClient {
                     &self.config.rest_address,
                     self.config.rest_address_exact,
                     &self.http,
+                    self.auth.static_bearer_token(),
                 )
                 .await
             })
@@ -361,7 +372,12 @@ impl CamundaClient {
         self.falcon
             .producer
             .get_or_try_init(|| async {
-                FalconProducer::start(endpoints, self.random.clone()).await
+                FalconProducer::start(
+                    endpoints,
+                    self.random.clone(),
+                    self.auth.static_bearer_token().map(str::to_owned),
+                )
+                .await
             })
             .await
     }
@@ -1250,6 +1266,30 @@ async fn observe_redirects<F: std::future::Future>(fut: F) -> (F::Output, bool) 
         .await
 }
 
+/// Under the `BEARER` strategy, attach the static token as a default header on the SDK's
+/// HTTP client. Operations the spec marks unauthenticated (`/status`, `/topology`, …) skip
+/// the generated client's bearer handling, but a Nano >= 0.16.0 gateway requires the token
+/// on every request from a non-loopback peer. The header is marked sensitive.
+fn bearer_default_headers(
+    builder: reqwest::ClientBuilder,
+    config: &CamundaConfig,
+) -> Result<reqwest::ClientBuilder> {
+    if config.auth_strategy != super::auth::AuthStrategy::Bearer {
+        return Ok(builder);
+    }
+    let Some(token) = config.bearer_token.as_deref() else {
+        return Ok(builder);
+    };
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            CamundaError::config("CAMUNDA_BEARER_TOKEN is not a valid HTTP header value")
+        })?;
+    value.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    Ok(builder.default_headers(headers))
+}
+
 /// Build a terminal job command's request exactly as the generated operation does (same
 /// URL, headers and body). The generated operation builds the request before dispatch, so
 /// a failure here (e.g. an invalid auth header) never left the client; it is returned
@@ -1687,4 +1727,188 @@ mod tests {
             I::ProcessInstanceCreationInstructionById(_)
         ));
     }
+<<<<<<< HEAD
+=======
+
+    #[test]
+    fn key_payload_still_decodes_as_by_key() {
+        use models::ProcessInstanceCreationInstruction as I;
+        let decoded: I = serde_json::from_str(r#"{"processDefinitionKey":"2251799813686749"}"#)
+            .expect("decodes");
+        assert!(matches!(
+            decoded,
+            I::ProcessInstanceCreationInstructionByKey(_)
+        ));
+    }
+
+    // --- Enum-backed exact-match wrappers (hook 15) --------------------------
+
+    #[test]
+    fn enum_exact_match_preserves_the_enum_value() {
+        use models::BatchOperationStateFilterProperty as P;
+        // A bare enum string must decode as the exact-match branch and round-trip.
+        let decoded: P = serde_json::from_str(r#""ACTIVE""#).expect("decodes");
+        match &decoded {
+            P::BatchOperationStateExactMatch(b) => {
+                assert_eq!(b.0, models::BatchOperationStateEnum::Active);
+            }
+            other => panic!("expected BatchOperationStateExactMatch, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&decoded).expect("encodes"), "ACTIVE");
+    }
+
+    #[test]
+    fn enum_advanced_filter_is_not_swallowed_by_exact_match() {
+        use models::BatchOperationStateFilterProperty as P;
+        // The advanced-filter object must NOT be captured by the exact-match branch.
+        let decoded: P = serde_json::from_str(r#"{"$in":["ACTIVE"]}"#).expect("decodes");
+        match &decoded {
+            P::AdvancedBatchOperationStateFilter(b) => {
+                assert_eq!(
+                    b.dollar_in.as_deref(),
+                    Some(&[models::BatchOperationStateEnum::Active][..])
+                );
+            }
+            other => panic!("expected AdvancedBatchOperationStateFilter, got {other:?}"),
+        }
+    }
+
+    // --- Drain operations bypass the backpressure gate -----------------------
+
+    // Regression: a probe answer finishes work a worker already activated, so it must not queue
+    // behind the permits that pending probe creations and activation long polls hold. With the
+    // only permit held, the answer must still be sent. The address refuses connections, so the
+    // request fails at once; a gated answer would instead wait for the permit and time out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn answer_probe_is_sent_while_every_permit_is_held() {
+        // Authentication is pinned off: the environment may export OAuth settings, and a token
+        // request would then be what this test waits on, not the refused connection.
+        let client = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", "http://127.0.0.1:1")
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE"),
+        )
+        .expect("client builds");
+        client.bp.test_force_cap(1);
+        let _held = client.bp.acquire_guard().await.expect("first permit");
+
+        let params = probe_api::AnswerProbeParams {
+            probe_key: "2251799813685249".to_string(),
+            probe_answer_request: models::ProbeAnswerRequest::Unsupported(Box::new(
+                models::ProbeUnsupportedAnswerRequest::new(),
+            )),
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.answer_probe(params),
+        )
+        .await;
+
+        let result =
+            outcome.expect("answer_probe queued behind a held permit instead of being sent");
+        assert!(
+            matches!(result, Err(CamundaError::Network(_))),
+            "expected the refused connection, got {result:?}"
+        );
+    }
+
+    // --- Gated operations defer auth until a permit is acquired --------------
+
+    // Regression: a gated, non-idempotent operation (`add_clock`) must build its
+    // `Configuration` — which captures / refreshes the OAuth bearer token — *inside* the
+    // guarded future, so the token is read only after a backpressure permit is acquired.
+    // Capturing it before `guarded_once` meant a request queued behind a capped gate could
+    // send a token that expired while it waited. We prove the ordering generically at the
+    // `guarded_once` seam: with the only permit held, the op future must not be polled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_once_defers_op_until_a_permit_is_available() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let client = client_with_tenant(None);
+        // Pin the gate to a single permit and take it, so any further acquire must queue.
+        client.bp.test_force_cap(1);
+        let hold = client.bp.acquire_guard().await.expect("first permit");
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let worker = client.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .guarded_once(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok::<(), CamundaError>(())
+                })
+                .await
+        });
+
+        // Let the spawned task run until it parks waiting for the (held) permit.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "op future (which would capture the auth token) was polled before a permit was acquired"
+        );
+
+        // Releasing the permit lets the queued op acquire one and only then run.
+        drop(hold);
+        task.await.expect("task joins").expect("op succeeds");
+        assert!(
+            polled.load(Ordering::SeqCst),
+            "op future must run once a permit is available"
+        );
+    }
+
+    // --- Static bearer token (BEARER strategy) -------------------------------
+
+    /// With `CAMUNDA_AUTH_STRATEGY=BEARER` a REST operation carries the static token.
+    #[tokio::test]
+    async fn bearer_strategy_sends_the_token_on_rest_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        let client = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+                .with("CAMUNDA_BEARER_TOKEN", "static-token-123"),
+        )
+        .expect("client builds");
+        client.get_status().await.expect("status call succeeds");
+        let head = server.await.unwrap();
+        assert!(
+            head.contains("authorization: bearer static-token-123"),
+            "REST request lacked the bearer header: {head}"
+        );
+    }
+
+    /// `BEARER` without a token fails at client construction.
+    #[test]
+    fn bearer_strategy_without_token_fails_client_construction() {
+        let err = CamundaClient::new(
+            CamundaOptions::new()
+                .with("CAMUNDA_AUTH_STRATEGY", "BEARER")
+                .with("CAMUNDA_BEARER_TOKEN", ""),
+        )
+        .err()
+        .expect("construction must fail");
+        assert!(err.to_string().contains("CAMUNDA_BEARER_TOKEN"), "{err}");
+    }
+>>>>>>> 32822f8 (feat(auth): static bearer token strategy (CAMUNDA_AUTH_STRATEGY=BEARER) (#253))
 }

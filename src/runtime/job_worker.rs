@@ -930,7 +930,10 @@ impl JobWorker {
             self.config.fetch_variables.clone(),
             Some(self.config.job_timeout_ms.max(0) as u64),
             Some(self.config.worker_name.clone()),
-            self.client.random().clone(),
+            super::falcon::LinkSettings {
+                random: self.client.random().clone(),
+                bearer: self.client.auth().static_bearer_token().map(str::to_owned),
+            },
         )
         .await
         {
@@ -2064,6 +2067,241 @@ mod tests {
         }
     }
 
+<<<<<<< HEAD
+=======
+    /// Await `fut`, failing the test rather than hanging if it does not finish in time.
+    async fn bounded<T>(what: &str, fut: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    /// A Falcon stream worker subscribed to a local stub gateway, and the frames the stub
+    /// receives after the subscribe.
+    async fn falcon_worker() -> (
+        super::super::falcon::FalconStreamWorker,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/falcon", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                return;
+            };
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Ok(text) = msg.into_text() {
+                    if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                        let _ = tx.send(frame);
+                    }
+                }
+            }
+        });
+        let worker = bounded(
+            "the stream to connect",
+            super::super::falcon::FalconStreamWorker::subscribe(
+                vec![endpoint],
+                "t",
+                1,
+                None,
+                None,
+                None,
+                super::super::falcon::LinkSettings {
+                    random: Arc::new(super::super::random::LiveRandom),
+                    bearer: None,
+                },
+            ),
+        )
+        .await
+        .expect("the stream connects to the stub");
+        let subscribe = bounded("the subscribe frame", rx.recv()).await.unwrap();
+        assert_eq!(subscribe["type"], "subscribe");
+        (worker, rx)
+    }
+
+    #[tokio::test]
+    async fn stream_path_fails_result_completions() {
+        use super::super::job_result::UserTaskResult;
+        let (worker, mut frames) = falcon_worker().await;
+
+        let action = JobAction::complete_with_result(UserTaskResult::deny("no"));
+        apply_action_falcon(&worker, "42", action);
+
+        // The job is failed, never completed (that would approve a denied task); the fail
+        // frame names the limitation and the workaround. `apply_action_falcon` has no
+        // client, so nothing can go over REST.
+        let fail = bounded("the fail frame", frames.recv()).await.unwrap();
+        assert_eq!(fail["type"], "failJob");
+        assert_eq!(fail["jobKey"], "42");
+        assert_eq!(fail["errorMessage"], FALCON_JOB_RESULT_UNSUPPORTED);
+        assert!(fail.get("retries").is_none());
+        let credit = bounded("the credit frame", frames.recv()).await.unwrap();
+        assert_eq!(credit["type"], "jobCredits");
+        assert_eq!(credit["n"], 1);
+        assert!(
+            FALCON_JOB_RESULT_UNSUPPORTED.contains("CAMUNDA_FORCE_REST=true"),
+            "the message names the workaround"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_path_sends_plain_completions_as_frames() {
+        let (worker, mut frames) = falcon_worker().await;
+
+        apply_action_falcon(&worker, "1", JobAction::complete());
+        apply_action_falcon(
+            &worker,
+            "2",
+            JobAction::complete_with(serde_json::json!({ "ok": true })),
+        );
+
+        let mut completes = Vec::new();
+        while completes.len() < 2 {
+            let frame = bounded("the completion frames", frames.recv())
+                .await
+                .unwrap();
+            if frame["type"] == "completeJob" {
+                completes.push(frame);
+            }
+        }
+        assert_eq!(completes[0]["jobKey"], "1");
+        assert!(completes[0].get("variables").is_none());
+        assert_eq!(completes[1]["jobKey"], "2");
+        assert_eq!(completes[1]["variables"], serde_json::json!({ "ok": true }));
+    }
+
+    /// Build an activation-response body whose single job carries one variable nested
+    /// `depth` levels deep, as the JSON the server would send.
+    fn activation_body_with_nesting(depth: usize) -> String {
+        let mut nested = Value::from(0);
+        for _ in 0..depth {
+            nested = Value::Array(vec![nested]);
+        }
+        let mut body =
+            serde_json::to_value(models::JobActivationResult::new(vec![fake_activated()]))
+                .expect("the fake activation result serializes");
+        body["jobs"][0]["variables"] = serde_json::json!({ "payload": nested });
+        serde_json::to_string(&body).expect("the response body serializes")
+    }
+
+    /// Serve `body` as the response to one activation request, and return a client pointed
+    /// at it. The nesting tests go through `CamundaClient::activate_jobs` rather than
+    /// calling `serde_json::from_str` themselves, so what they exercise is the production
+    /// parse — the one a future change to the reader (an `unbounded_depth` builder, a
+    /// hand-rolled parse) would actually affect. A test that parsed the payload itself
+    /// would keep passing through exactly that change.
+    async fn client_serving_activation(body: String) -> CamundaClient {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                            }
+                        }
+                    };
+                    let content_len = String::from_utf8_lossy(&buf[..header_end])
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        CamundaClient::new(
+            crate::CamundaOptions::new()
+                .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                // Pinned, as `recording_rest_server` does: configuration merges these
+                // overrides with the process environment, so exported `CAMUNDA_*` OAuth
+                // settings on a developer's machine would otherwise send these tests to a
+                // real token endpoint and fail them before the local response is ever
+                // parsed.
+                .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                .with("CAMUNDA_FALCON", "false"),
+        )
+        .expect("client should build from an address alone")
+    }
+
+    /// The README and the `Job::variables` rustdoc state that variable nesting depth is
+    /// bounded at `serde_json`'s default 128 levels by the activation-response parse, and
+    /// that this is what keeps a hostile payload from recursing without bound. The bound is
+    /// inherited rather than chosen, so nothing in this repo pinned it: a later switch to a
+    /// reader configured with `unbounded_depth`, or a hand-rolled parse, would remove it
+    /// silently and leave the documentation claiming a guarantee that no longer holds.
+    /// These two cases make the documented position an asserted one.
+    #[tokio::test]
+    async fn variable_nesting_is_bounded_by_the_activation_response_parse() {
+        // Past the limit: the parse must fail cleanly as a deserialization error rather
+        // than exhausting the stack.
+        let client = client_serving_activation(activation_body_with_nesting(200)).await;
+        let err = client
+            .activate_jobs(models::JobActivationRequest::new(
+                "test-type".to_string(),
+                1_000,
+                1,
+            ))
+            .await
+            .expect_err("a 200-level nested variable payload must be rejected");
+
+        assert!(
+            err.to_string().contains("recursion limit exceeded"),
+            "expected a recursion-limit error, got: {err}"
+        );
+    }
+
+    /// The other side of the same bound: it must sit well clear of payloads a legitimate
+    /// process produces, so the limit is a guard rather than a functional ceiling.
+    #[tokio::test]
+    async fn ordinary_variable_nesting_is_accepted() {
+        let client = client_serving_activation(activation_body_with_nesting(32)).await;
+        let result = client
+            .activate_jobs(models::JobActivationRequest::new(
+                "test-type".to_string(),
+                1_000,
+                1,
+            ))
+            .await
+            .expect("a 32-level nested variable payload is ordinary and must parse");
+
+        assert_eq!(result.jobs.len(), 1);
+        assert!(result.jobs[0].variables.contains_key("payload"));
+    }
+
+>>>>>>> 32822f8 (feat(auth): static bearer token strategy (CAMUNDA_AUTH_STRATEGY=BEARER) (#253))
     #[test]
     fn value_to_map_handles_objects_and_null() {
         assert!(value_to_map(Value::Null).is_none());
