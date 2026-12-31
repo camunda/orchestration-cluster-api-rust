@@ -16,7 +16,7 @@ TS, C#, Python, PHP, Rust, …) can replay them with only a JSON parser.
 | `traces/poll.json` | Activation pacing (error backoff, reset, empty pacing, re-poll threshold) | `Make_Poll`, `Poll_Step`, `Classify_Activate_Error`, `Should_Repoll` |
 | `traces/auth.json` | Client-scoped auth backoff | `Make_Auth_Backoff`, `Auth_Step` |
 | `traces/initiation.json` | Call-class routing and the optional initiation limiter (#85): initiating calls ungated and fail fast by default; opt-in fixed cap (fail fast, or block with a deadline) | `Route_Of`, `Route_Outcome`, `Make_Initiation_Limiter`, `Initiation_Acquire`, `Initiation_Release`, `Initiation_Step` |
-| `traces/transport_pool.json` | Transport pool (#108): admitted in-flight ≤ wire capacity (no hidden queue in the HTTP library), overflow policy, connection reuse and reconnect count, `queuedMs` / `serverMs` split | `Pool_Size_For`, `Wire_Capacity`, `Make_Transport_Pool`, `Make_Bounded_Transport_Pool`, `Pool_Acquire`, `Pool_Release`, `Pool_Connection_Closed`, `Idle_Streams`, `Split_Timing` |
+| `traces/transport_pool.json` | Transport pool (#108): admitted in-flight ≤ wire capacity (no hidden queue in the HTTP library), overflow policy, connection reuse and reconnect count, `queuedMs` / `serverMs` split | `Pool_Size_For`, `Wire_Capacity`, `Make_Transport_Pool`, `Make_Bounded_Transport_Pool`, `Pool_Acquire`, `Pool_Release`, `Pool_Connection_Closed`, `Idle_Streams`, `Split_Timing`, `Pool_Rejection_Step` |
 | `traces/settle.json` | Job command settlement (REST + Falcon ack) | `Make_Command_Settle`, `Settle_Step`, `Counts_As_Completed`, `May_Release_Slot`, `May_Send`, `May_Retry` |
 | `traces/defaults.json` | Defaults conformance (#105): what a client and worker built with no configuration resolve each `defaults.json` key to, and how the env vars override it | generated from `defaults.json` by `scripts/gen-defaults.py`; replayed by `tests/defaults_replay_test.adb`, see [Defaults conformance](#defaults-conformance) |
 | `defaults.json` | SDK defaults as data (#104): one entry per configuration knob | not a trace; generated from the Ada constants, see [SDK defaults](#sdk-defaults) |
@@ -48,6 +48,7 @@ Events:
 | `acquire` (transportPool) | `Pool_Acquire(waitedMs)` | `admission` (`admitted` / `wait` / `rejected`), `newConnection` (the adapter connects one more connection for this call; otherwise it reuses an open one) |
 | `release` (transportPool) | `Pool_Release(onClosedConnection)` (clamps at 0); the connection stays open (keep-alive). `onClosedConnection`: the call's connection closed while it was in flight, so its release frees no stream | `{}` |
 | `connectionClosed` (transportPool) | `Pool_Connection_Closed(callsOnConnection)`: an open connection closed with `callsOnConnection` calls in flight on it (clamped to `streamsPerConnection` and the live calls, and raised to the live calls the remaining open connections cannot carry, so `inFlight − orphanedCalls <= openConnections × streamsPerConnection` always holds); they move to `orphanedCalls`. The next connection opened replaces it and counts in `reconnects` | `{}` |
+| `rejectionStep` (transportPool) | none; `Pool_Rejection_Step(kind, attempt, nowMs, deadlineMs, baseMs, maxDelayMs)` for a call `acquire` answered `rejected` (never sent, #124). `jobCommand`: retry after `Retry_Delay_Ms(attempt)` while `nowMs + delayMs < deadlineMs` (the job's lease deadline), else give up `exhausted`. `ordinary`: give up `terminal` at once | `action` (`retry`/`giveUp`), `reason`, `delayMs` (jitter stays in the adapter), `nextAttempt` |
 | `timing` (transportPool) | none; `Split_Timing(admittedAtMs, sentAtMs, respondedAtMs)` | `queuedMs` (admission to bytes on the wire), `serverMs` (bytes on the wire to response) |
 | `admits` (rpcGate) | none; args `rpc` (`activate`/`complete`/`fail`/`throw`), `outstanding` | `usesBackpressureGate`, `admitted` |
 | `observe` (lease) | none | `maySettle` |
@@ -118,6 +119,13 @@ unsupported, not silently skipped, so a new key fails the test until the
 SDK decides. An SDK that reads `env` must use the same variable name. A
 deliberate divergence is a decision for `decisions.json`, not a local
 override.
+
+Reviewed divergences of other SDKs are recorded in the `sdkDivergences`
+list of `decisions.json`: one entry per `defaults.json` key or
+`traces/defaults.json` case, with the SDK, `kind` (`accepted` or
+`not-applicable`), what the SDK does instead, the reason and the issue
+that decided it. `scripts/check-decisions.py` fails when an entry names a
+key or case that no longer exists.
 
 ### Defaults conformance
 
@@ -363,6 +371,13 @@ worker poller's limit and for SDKs that already replay it; it is not retired
      `idleStreams = openConnections × streamsPerConnection −
      (inFlight − orphanedCalls)` and a live connection freed after a loss
      is reused rather than a new one opened.
+   - *Rejected calls (#124):* a call `acquire` rejects was never sent.
+     A terminal job command (complete / fail / throw error) is retried
+     (`rejectionStep`, `Pool_Rejection_Step`) with the contract backoff
+     (`Retry_Delay_Ms`) while the retry would be sent before the job's lease
+     deadline, then its failure is reported; a pending long poll holding the
+     pool must not make finished work run again. A user's ordinary request
+     keeps fail-fast semantics: the rejection is final.
    - *Timing:* every call reports `queuedMs = sentAt - admittedAt` and
      `serverMs = respondedAt - sentAt` (monotonic clock), the same
      definition in every SDK. With `inFlight <= cap`, `queuedMs` stays near
