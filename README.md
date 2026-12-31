@@ -565,6 +565,23 @@ needs a server that supports it: rather than silently sending unfenced commands,
 that asked for a lease and is handed a job without a token stops with
 `CamundaError::LeaseNotHonored`.
 
+### Worker tenants
+
+A worker activates jobs for the tenants in `JobWorkerConfig::tenant_ids([..])`, or for the
+default tenant when none are set. To activate jobs for **all tenants assigned to the
+authenticated principal**, set the tenant filter to `Assigned`; the default tenant is then not
+injected. Such a worker always uses REST polling, because the Falcon command stream cannot
+carry a tenant selection.
+
+<!-- snippet-source: examples/readme.rs | regions: JobWorkerAssignedTenants -->
+```rust
+use camunda_orchestration_sdk::{models::TenantFilterEnum, JobWorkerConfig};
+
+let worker = client.create_job_worker(
+    JobWorkerConfig::new("payment-service").tenant_filter(TenantFilterEnum::Assigned),
+);
+```
+
 ### Job-command retry
 
 A job command (complete, fail, throw BPMN error) that fails is classified as:

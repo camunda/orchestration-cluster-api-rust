@@ -84,6 +84,21 @@ async fn job_worker() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn job_worker_assigned_tenants() -> Result<(), Box<dyn std::error::Error>> {
+    use camunda_orchestration_sdk::CamundaClient;
+    let client = CamundaClient::from_env()?;
+    // region JobWorkerAssignedTenants
+    use camunda_orchestration_sdk::{models::TenantFilterEnum, JobWorkerConfig};
+
+    let worker = client.create_job_worker(
+        JobWorkerConfig::new("payment-service").tenant_filter(TenantFilterEnum::Assigned),
+    );
+    // endregion JobWorkerAssignedTenants
+    use camunda_orchestration_sdk::JobAction;
+    worker.run(|_job| async { JobAction::complete() }).await?;
+    Ok(())
+}
+
 async fn job_action_options() -> Result<(), Box<dyn std::error::Error>> {
     use camunda_orchestration_sdk::CamundaClient;
     let client = CamundaClient::from_env()?;
