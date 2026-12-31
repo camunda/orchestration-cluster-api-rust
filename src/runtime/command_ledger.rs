@@ -18,8 +18,8 @@
 //!
 //! Each recorded command is a contract-kernel [`CommandSettle`]: dispatching it is `Send`,
 //! and the attempt's outcome is fed as the matching settle event. A command the kernel puts
-//! back to `Pending` (refused before dispatch, or answered 429 / 503) was definitely not
-//! applied and does not count as sent. One in flight, answered, or with an unknown outcome
+//! back to `Pending` (refused before dispatch, or itself answered 429 / 503, not a redirect
+//! target it led to) was definitely not applied and does not count as sent. One in flight, answered, or with an unknown outcome
 //! does, so no automatic command (in particular no `failJob`) follows it; final phases are
 //! sticky in the kernel, so a later attempt never undoes them.
 //!

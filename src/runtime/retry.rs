@@ -432,7 +432,8 @@ pub(crate) enum Attempt {
     /// The cut-off passed before sending; nothing was sent.
     PastCutoff,
     /// The command failed with an error whose outcome is unknown whatever its type: e.g. a
-    /// connect failure after a redirect (the original request was sent and answered).
+    /// connect failure or a 429 / 503 after a redirect (the original request was sent and
+    /// answered).
     Unknown(CamundaError),
     /// The transport pool rejected the attempt locally: nothing was sent. Decided by
     /// `Pool_Rejection_Step` (decision `transport.pool-rejected-command`).

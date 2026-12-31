@@ -495,9 +495,9 @@ completion or a `fail`/`error` from the handler's error path. The worker records
 command for the running activation right before it is dispatched, so a command with an
 unknown outcome (a timeout or 504) also counts, while one that was definitely not applied does
 not: it never left the client (e.g. authentication failed, or the request could not be built),
-or its last answer was `429` / `503`. A refused connection
-counts as never sent only when no redirect was followed and the client is the SDK's own:
-with a client passed through `with_http_client`, redirects cannot be observed, so it
+its connection was refused, or its last answer was `429` / `503`. The last two
+count as not applied only when no redirect was followed and the client is the SDK's own:
+with a client passed through `with_http_client`, redirects cannot be observed, so the command
 counts as sent. Each activation is tracked separately: a reactivation of
 the same job never inherits an earlier handler's command. The skip is logged at debug level. Previously the worker
 sent its own command as well, which the engine then rejected.
@@ -571,8 +571,8 @@ A job command (complete, fail, throw BPMN error) that fails is classified as:
 
 - **not applied** — `429`, `503`, or a connection failure before the request was sent
   (connect refused, DNS);
-- **unknown** — `504`, a timeout, or a connection reset after the request was sent: the
-  command may have been applied;
+- **unknown** — `504`, a timeout, a connection reset after the request was sent, or any of the
+  not-applied failures above after a followed redirect: the command may have been applied;
 - **not found** — `404`.
 
 Whether it is retried depends on whether it carries a **job lease token**:

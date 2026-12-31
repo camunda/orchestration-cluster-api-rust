@@ -3902,6 +3902,83 @@ mod tests {
         );
     }
 
+    /// A POST answered 303 may have been applied; the 429 / 503 is the follow-up GET's. The
+    /// command counts as sent, so no automatic command follows, and an unfenced fail / throw
+    /// is not resent.
+    #[tokio::test]
+    async fn a_not_applied_status_after_a_redirect_counts_as_sent() {
+        use super::super::command_ledger::TerminalCommand;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counter = posts.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let counter = counter.clone();
+                    tokio::spawn(async move {
+                        let mut tmp = [0u8; 4096];
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        let head = if tmp[..n].starts_with(b"POST") {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            "303 See Other\r\nLocation: /v2/result".to_string()
+                        } else {
+                            status.to_string()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            let client = CamundaClient::new(
+                super::super::client::CamundaOptions::new()
+                    .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                    .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                    .with("CAMUNDA_FALCON", "false"),
+            )
+            .expect("client builds");
+            for command in [
+                TerminalCommand::Complete,
+                TerminalCommand::Fail,
+                TerminalCommand::ThrowError,
+            ] {
+                posts.store(0, Ordering::SeqCst);
+                let activation = client.command_ledger().register("1", None);
+                let result = bounded(
+                    "the redirected command",
+                    activation.scope(async {
+                        match command {
+                            TerminalCommand::Complete => client.complete_job("1", None).await,
+                            TerminalCommand::Fail => client.fail_job("1", None).await,
+                            TerminalCommand::ThrowError => {
+                                let request = models::JobErrorRequest::new("E".into());
+                                client.throw_job_error("1", request).await
+                            }
+                        }
+                    }),
+                )
+                .await;
+                assert!(result.is_err(), "{command:?} {status}");
+                assert_eq!(
+                    activation.finish().0,
+                    Some(command),
+                    "{command:?} {status}: no automatic command may follow"
+                );
+                if command != TerminalCommand::Complete {
+                    assert_eq!(
+                        posts.load(Ordering::SeqCst),
+                        1,
+                        "{command:?} {status}: an unknown outcome is not resent"
+                    );
+                }
+            }
+        }
+    }
+
     /// Issue #232: tracking is keyed by job key and lease token. With two overlapping
     /// activations, a command sent from outside any handler scope (a spawned task) marks
     /// only the activation holding its lease token; a stale token marks neither.

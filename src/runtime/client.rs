@@ -1841,9 +1841,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -1906,9 +1906,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -1974,9 +1974,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -2323,33 +2323,75 @@ fn preflight_job_command<B: serde::Serialize>(
     Ok(())
 }
 
-/// Map a terminal attempt's result for the retry loop. A connect failure that is not known
-/// to be pre-dispatch (a redirect was followed, or the client cannot report redirects) has
-/// an unknown outcome: the original request was sent, so it must not be retried as safe.
+/// Which request an attempt's result belongs to. Once a redirect is followed, the original
+/// POST was sent and answered, and may have been applied (e.g. a 303 followed by a GET), so
+/// a failure of a later hop says nothing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsweredBy {
+    /// No redirect was followed: the result is the original request's.
+    Original,
+    /// A redirect was followed: the result is a later hop's.
+    LaterHop,
+    /// A caller-supplied client, which cannot report redirects.
+    Unobserved,
+}
+
+impl AnsweredBy {
+    fn new(observes_redirects: bool, redirected: bool) -> Self {
+        match (observes_redirects, redirected) {
+            (_, true) => AnsweredBy::LaterHop,
+            (true, false) => AnsweredBy::Original,
+            (false, false) => AnsweredBy::Unobserved,
+        }
+    }
+}
+
+/// Whether an error reads as "not applied": 429 / 503, or a connect failure. It proves that
+/// for the original request only when [`AnsweredBy::Original`].
+fn reads_as_not_applied(err: &CamundaError) -> bool {
+    match err {
+        CamundaError::Network(e) => e.is_connect(),
+        CamundaError::Api { status, .. } => {
+            super::contract::is_not_applied_status(i32::from(*status))
+        }
+        _ => false,
+    }
+}
+
+/// Map a terminal attempt's result for the retry loop. A not-applied failure of a later
+/// redirect hop leaves the original request's outcome unknown, so it must not be retried as
+/// safe. On a client that cannot report redirects a connect failure is unknown too, but a
+/// 429 / 503 keeps its normal retry: it is almost always the gateway's own backpressure.
 fn finish_attempt(
     result: std::result::Result<(), CamundaError>,
-    pre_dispatch_known: bool,
+    answered_by: AnsweredBy,
 ) -> Result<retry::Attempt> {
-    match result {
-        Ok(()) => Ok(retry::Attempt::Sent),
-        Err(CamundaError::Network(e)) if e.is_connect() && !pre_dispatch_known => {
-            Ok(retry::Attempt::Unknown(CamundaError::Network(e)))
-        }
-        Err(e) => Err(e),
+    let Err(err) = result else {
+        return Ok(retry::Attempt::Sent);
+    };
+    let unknown = match answered_by {
+        AnsweredBy::Original => false,
+        AnsweredBy::LaterHop => reads_as_not_applied(&err),
+        AnsweredBy::Unobserved => matches!(&err, CamundaError::Network(e) if e.is_connect()),
+    };
+    if unknown {
+        Ok(retry::Attempt::Unknown(err))
+    } else {
+        Err(err)
     }
 }
 
 /// Feed an attempt's outcome to a handler command's settle machine in the ledger. An
-/// attempt that was definitely not applied (429 / 503, or a connect failure while
-/// `pre_dispatch_known`: no redirect was followed, on a client that reports redirects) puts
-/// the command back to `Pending`, so it never suppresses the worker's own command. After a
-/// redirect the original request was sent and answered, so a connect failure is unknown.
+/// attempt that was definitely not applied (429 / 503, or a connect failure, known to be
+/// the original request's) puts the command back to `Pending`, so it never suppresses the
+/// worker's own command. When a redirect was followed, or the client cannot report one,
+/// the original request may have been applied, so the same failure is unknown.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
-    pre_dispatch_known: bool,
+    answered_by: AnsweredBy,
 ) {
-    use super::contract::{is_not_applied_status, SettleEvent};
+    use super::contract::SettleEvent;
     let Some(pending) = pending else { return };
     if let Err(CamundaError::Api {
         status: 404 | 409, ..
@@ -2359,12 +2401,10 @@ fn settle_pending(
     }
     pending.settle(match result {
         Ok(()) => SettleEvent::AckOk,
-        Err(CamundaError::Network(e)) if e.is_connect() && pre_dispatch_known => {
-            SettleEvent::AckNotApplied
-        }
-        Err(CamundaError::Api { status, .. }) if is_not_applied_status(i32::from(*status)) => {
-            SettleEvent::AckNotApplied
-        }
+        Err(e) if reads_as_not_applied(e) => match answered_by {
+            AnsweredBy::Original => SettleEvent::AckNotApplied,
+            AnsweredBy::LaterHop | AnsweredBy::Unobserved => SettleEvent::ErrorAfterSend,
+        },
         Err(e) if retry::is_unknown_outcome(e) => SettleEvent::ErrorAfterSend,
         Err(CamundaError::Api { .. }) => SettleEvent::AckRejected,
         Err(_) => SettleEvent::ErrorAfterSend,
@@ -2760,14 +2800,47 @@ mod tests {
     async fn only_a_definite_not_applied_answer_clears_the_ledger_mark() {
         use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
         let sent = Some(TerminalCommand::Complete);
-        for (status, expected) in [(429u16, None), (503, None), (400, sent), (504, sent)] {
+        use super::AnsweredBy::{LaterHop, Original, Unobserved};
+        for (status, answered_by, expected) in [
+            (429u16, Original, None),
+            (503, Original, None),
+            (400, Original, sent),
+            (504, Original, sent),
+            // Not provably the original request's answer: it may have been applied.
+            (429, LaterHop, sent),
+            (503, LaterHop, sent),
+            (429, Unobserved, sent),
+            (503, Unobserved, sent),
+        ] {
             let ledger = CommandLedger::default();
             let act = ledger.register("1", None);
             let pending = ledger.pending("1", None, TerminalCommand::Complete);
             pending.record();
             let err = super::CamundaError::Api { status, body: None };
-            super::settle_pending(Some(&pending), &Err(err), true);
-            assert_eq!(act.terminal_command_sent(), expected, "status {status}");
+            super::settle_pending(Some(&pending), &Err(err), answered_by);
+            assert_eq!(
+                act.terminal_command_sent(),
+                expected,
+                "status {status} {answered_by:?}"
+            );
+        }
+    }
+
+    /// A 429 / 503 is retried as not-applied unless a redirect was followed.
+    #[test]
+    fn a_not_applied_status_of_a_later_hop_is_an_unknown_attempt() {
+        use super::AnsweredBy::{LaterHop, Original, Unobserved};
+        for status in [429u16, 503] {
+            for (answered_by, unknown) in [(Original, false), (Unobserved, false), (LaterHop, true)]
+            {
+                let err = super::CamundaError::Api { status, body: None };
+                let got = super::finish_attempt(Err(err), answered_by);
+                assert_eq!(
+                    matches!(got, Ok(super::retry::Attempt::Unknown(_))),
+                    unknown,
+                    "status {status} {answered_by:?}"
+                );
+            }
         }
     }
 
@@ -2796,7 +2869,12 @@ mod tests {
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/x", dead.local_addr().unwrap());
         drop(dead);
-        for (known, expected) in [(true, None), (false, Some(TerminalCommand::Complete))] {
+        let sent = Some(TerminalCommand::Complete);
+        for (answered_by, expected) in [
+            (super::AnsweredBy::Original, None),
+            (super::AnsweredBy::LaterHop, sent),
+            (super::AnsweredBy::Unobserved, sent),
+        ] {
             let ledger = CommandLedger::default();
             let act = ledger.register("1", None);
             let pending = ledger.pending("1", None, TerminalCommand::Complete);
@@ -2806,7 +2884,7 @@ mod tests {
             super::settle_pending(
                 Some(&pending),
                 &Err(super::CamundaError::Network(err)),
-                known,
+                answered_by,
             );
             assert_eq!(act.terminal_command_sent(), expected);
         }
