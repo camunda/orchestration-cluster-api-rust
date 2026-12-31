@@ -2,7 +2,7 @@
 //
 // Full-surface ergonomic facade: one method per REST operation, mirroring the flat
 // clients of the JS / Python / C# SDKs. Every method builds an authenticated
-// `Configuration`, runs the call under the adaptive backpressure gate + transient retry
+// `Configuration`, runs the call under the transient retry
 // policy (`guarded`), and maps the typed low-level error to `CamundaError`.
 //
 // Operations with a hand-written, more-ergonomic curated wrapper (semantic keys, typed
