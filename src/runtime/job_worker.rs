@@ -3158,6 +3158,8 @@ mod tests {
         // developer's shell cannot send this client to a real token endpoint first.
         let client = CamundaClient::new(
             super::super::client::CamundaOptions::new()
+                // Pinned so a tenant set in the environment cannot change the requests.
+                .with("CAMUNDA_DEFAULT_TENANT_ID", "<default>")
                 .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
                 .with("CAMUNDA_AUTH_STRATEGY", "NONE")
                 .with("CAMUNDA_FALCON", "false")
