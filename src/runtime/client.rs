@@ -2464,7 +2464,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let retried = Arc::new(AtomicUsize::new(0));
-        // The two setup calls are answered only once both arrived: two connections open.
+        // `/close` is answered only once `/slow` arrived too: two connections open.
         let setup = Arc::new(tokio::sync::Barrier::new(2));
         // `/slow` is answered only once released, after the retry's outcome is known.
         let slow_seen = Arc::new(tokio::sync::Notify::new());
@@ -2498,10 +2498,11 @@ mod tests {
                             "/retry" => {
                                 r.fetch_add(1, Ordering::SeqCst);
                             }
-                            "/close" | "/open" => {
+                            "/close" => {
                                 setup.wait().await;
                             }
                             "/slow" => {
+                                setup.wait().await;
                                 seen.notify_one();
                                 let _ = released.wait_for(|r| *r).await;
                             }
@@ -2559,15 +2560,17 @@ mod tests {
                 })
                 .await
         };
-        // Two connections: the pool counts both, but one closes after its response.
-        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/open"));
-        a.unwrap();
-        b.unwrap();
-        // A long call holds the live connection: the pool is at capacity on the wire. Wait
-        // until the server has it, so the retry cannot take that connection first.
-        let seen = slow_seen.notified();
+        // Two connections: the pool counts both, but one closes after its response and the
+        // long call holds the other, so the pool is at capacity on the wire. The long call
+        // opens its own connection rather than reusing one a finished call returns: if that
+        // return came late, it would open a replacement and leave the returned connection
+        // idle, for the retry to be sent on (correctly) before its cut-off.
         let long = tokio::spawn(get(client.clone(), "/slow"));
-        seen.await;
+        get(client.clone(), "/close").await.unwrap();
+        slow_seen.notified().await;
+        let stats = client.transport_pool_stats();
+        assert_eq!((stats.in_flight, stats.open_connections), (1, 2));
+        assert_eq!(stats.connects_ungranted, 0, "no idle connection is left");
         let policy = super::retry::JobCommandPolicy {
             kind: super::retry::JobCommandKind::Fail,
             fenced: false,
