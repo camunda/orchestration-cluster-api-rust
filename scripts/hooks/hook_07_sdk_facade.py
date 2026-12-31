@@ -11,7 +11,7 @@ and emits ``src/runtime/facade_generated.rs``: an ``impl CamundaClient`` block w
 method per operation that
 
   * builds an authenticated ``Configuration`` via ``self.configuration()``,
-  * runs the call under ``self.guarded(..)`` (adaptive backpressure + transient retry), and
+  * runs the call under ``self.guarded(..)`` (transient retry), and
   * maps the typed ``Error<E>`` to :class:`CamundaError` via the blanket ``From`` impl.
 
 Operations already covered by a hand-written, more-ergonomic curated method (semantic
@@ -91,7 +91,7 @@ HEADER = """\
 //
 // Full-surface ergonomic facade: one method per REST operation, mirroring the flat
 // clients of the JS / Python / C# SDKs. Every method builds an authenticated
-// `Configuration`, runs the call under the adaptive backpressure gate + transient retry
+// `Configuration`, runs the call under the transient retry
 // policy (`guarded`), and maps the typed low-level error to `CamundaError`.
 //
 // Operations with a hand-written, more-ergonomic curated wrapper (semantic keys, typed
