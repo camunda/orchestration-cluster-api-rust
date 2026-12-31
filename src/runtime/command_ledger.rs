@@ -48,8 +48,9 @@ pub(crate) enum TerminalCommand {
     ThrowError,
 }
 
-/// Whether a recorded command counts as sent: everything except a definite not-applied,
-/// which the kernel returns to `Pending`.
+/// Whether a recorded command's outcome counts as sent: everything except a definite
+/// not-applied, which the kernel returns to `Pending`. A command whose call is still running
+/// counts as sent regardless (see `ActivationEntry::live`).
 fn counts_as_sent(settle: &CommandSettle) -> bool {
     !settle.may_send()
 }
@@ -71,6 +72,9 @@ struct ActivationEntry {
     commands: Vec<(u64, TerminalCommand, CommandSettle)>,
     /// The right to settle the job.
     lease: Lease,
+    /// Commands whose [`PendingCommand`] is still alive: the call may still send another
+    /// attempt (e.g. after a 503 back-off), so it counts as sent until it returns.
+    live: std::collections::HashSet<u64>,
 }
 
 /// Live activations per job key, by activation id.
@@ -98,6 +102,7 @@ impl CommandLedger {
                 lease_token: lease_token.map(str::to_owned),
                 commands: Vec::new(),
                 lease: Lease::Held,
+                live: Default::default(),
             },
         );
         Activation {
@@ -203,6 +208,7 @@ impl PendingCommand {
                     }
                 };
                 command.2.step(SettleEvent::Send);
+                entry.live.insert(self.id);
             }
         }
     }
@@ -238,6 +244,16 @@ impl PendingCommand {
                 f(self.id, entry);
             }
         }
+    }
+}
+
+impl Drop for PendingCommand {
+    /// The call is over: no further attempt can follow, so only the settle phase decides
+    /// whether the command counts as sent from now on.
+    fn drop(&mut self) {
+        self.on_targets(|command_id, entry| {
+            entry.live.remove(&command_id);
+        });
     }
 }
 
@@ -278,10 +294,11 @@ impl Activation {
             return (None, Lease::Held);
         };
         let mut lease = entry.lease;
+        let live = entry.live;
         let sent = entry
             .commands
             .into_iter()
-            .find(|(_, _, s)| counts_as_sent(s))
+            .find(|(id, _, s)| counts_as_sent(s) || live.contains(id))
             .map(|(_, c, _)| c);
         if activations.is_empty() {
             entries.remove(&self.job_key);
@@ -320,6 +337,28 @@ impl Drop for Activation {
 mod tests {
     use super::super::contract::SettlePhase;
     use super::*;
+
+    #[tokio::test]
+    async fn a_command_backing_off_after_503_counts_as_sent_until_its_call_returns() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1", None);
+        // A handler-spawned completion, answered 503 and sleeping before its retry.
+        let pending = ledger.pending("1", None, TerminalCommand::Complete);
+        pending.record();
+        pending.settle(SettleEvent::AckNotApplied);
+        // Still in its call: the worker must not send an automatic command.
+        let (sent, _) = a.finish();
+        assert_eq!(sent, Some(TerminalCommand::Complete));
+        drop(pending);
+
+        let a = ledger.register("1", None);
+        let pending = ledger.pending("1", None, TerminalCommand::Complete);
+        pending.record();
+        pending.settle(SettleEvent::AckNotApplied);
+        drop(pending);
+        // The call gave up: definitely not applied, the automatic command may follow.
+        assert_eq!(a.finish().0, None);
+    }
 
     #[tokio::test]
     async fn records_only_registered_keys_and_cleans_up() {

@@ -2214,9 +2214,31 @@ async fn apply_action_falcon_or_rest(
 
 /// The action as the command stream can carry it. Its `completeJob` frame has neither a
 /// result nor a business id field: completing without them would silently drop them
-/// (approving a denied task, say), so the job is failed loudly instead.
+/// (approving a denied task, say), so the job is failed loudly instead. Its `failJob` frame
+/// has no variables field: the failure keeps its retries and back-off, drops the variables
+/// and says so in the message. A REST resend after link loss sends exactly this action, so
+/// it never carries what the possibly-applied stream command did not.
 fn falcon_action(action: JobAction) -> JobAction {
     match action {
+        JobAction::Fail {
+            error_message,
+            retries,
+            variables,
+            retry_backoff_ms,
+        } => {
+            let error_message = match variables.and_then(value_to_obj) {
+                Some(vars) if !vars.is_empty() => {
+                    format!("{error_message}; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
+                }
+                _ => error_message,
+            };
+            JobAction::Fail {
+                error_message,
+                retries,
+                retry_backoff_ms,
+                variables: None,
+            }
+        }
         JobAction::CompleteWithResult {
             variables,
             result,
@@ -2252,22 +2274,13 @@ fn action_frame(job_key: &str, action: JobAction) -> Option<(JobCommandKind, Val
         JobAction::Fail {
             error_message,
             retries,
-            variables,
             retry_backoff_ms,
-        } => {
-            // The gateway's failJob frame has no variables field: still fail the job (with
-            // its retries and back-off), but say in the message that they were not set.
-            let error_message = match variables.and_then(value_to_obj) {
-                Some(vars) if !vars.is_empty() => {
-                    format!("{error_message}; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
-                }
-                _ => error_message,
-            };
-            (
-                JobCommandKind::Fail,
-                fail_frame(job_key, retries, Some(error_message), retry_backoff_ms),
-            )
-        }
+            ..
+        } => (
+            JobCommandKind::Fail,
+            // Variables were already dropped (and noted) by `falcon_action`.
+            fail_frame(job_key, retries, Some(error_message), retry_backoff_ms),
+        ),
         JobAction::Error {
             error_code,
             error_message,
@@ -3370,6 +3383,34 @@ mod tests {
             frame["errorMessage"],
             format!("boom; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
         );
+    }
+
+    /// A REST resend after link loss sends `falcon_action`'s output: a failure carrying
+    /// variables must be the same variable-free failure the stream command carried.
+    #[test]
+    fn falcon_failure_action_matches_its_frame() {
+        let action: JobAction = JobFailure::new("boom")
+            .retries(2)
+            .retry_backoff_ms(500)
+            .variables(serde_json::json!({ "k": 1 }))
+            .into();
+        match falcon_action(action) {
+            JobAction::Fail {
+                error_message,
+                retries,
+                retry_backoff_ms,
+                variables,
+            } => {
+                assert_eq!(variables, None);
+                assert_eq!(retries, Some(2));
+                assert_eq!(retry_backoff_ms, Some(500));
+                assert_eq!(
+                    error_message,
+                    format!("boom; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
+                );
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
     }
 
     /// Builder variables must serialize to an object (or null): anything else would be

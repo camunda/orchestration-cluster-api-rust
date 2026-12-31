@@ -126,7 +126,10 @@ impl Aimd {
         if self.observe_only {
             return;
         }
-        let reduced = (self.current_limit - 1).min((self.current_limit * 9 + 5) / 10);
+        // `u64` so the largest capacity (`i32::MAX`) cannot overflow `* 9`.
+        let ninety = (u64::from(self.current_limit) * 9 + 5) / 10;
+        let ninety = u32::try_from(ninety).unwrap_or(u32::MAX);
+        let reduced = self.current_limit.saturating_sub(1).min(ninety);
         self.current_limit = reduced.max(self.min_limit);
     }
 
@@ -135,7 +138,7 @@ impl Aimd {
         let step = self.max_limit.div_ceil(4);
         if self.healthy_streak + 1 >= self.recovery_window {
             self.healthy_streak = 0;
-            self.current_limit = (self.current_limit + step).min(self.max_limit);
+            self.current_limit = self.current_limit.saturating_add(step).min(self.max_limit);
         } else {
             self.healthy_streak += 1;
         }
@@ -2138,6 +2141,27 @@ impl TransportPool {
             self.open -= 1;
             self.lost += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod aimd_bounds_tests {
+    use super::*;
+
+    /// The largest worker capacity (`i32::MAX`) neither overflows nor panics.
+    #[test]
+    fn aimd_handles_the_largest_capacity() {
+        let max = i32::MAX as u32;
+        let mut a = Aimd::new(1, max, 1, false);
+        a.on_backpressure();
+        assert_eq!(a.current_limit, ((u64::from(max) * 9 + 5) / 10) as u32);
+        a.on_healthy();
+        assert_eq!(a.current_limit, max);
+        let mut a = Aimd::new(1, u32::MAX, 1, false);
+        a.on_backpressure();
+        a.on_healthy();
+        a.on_healthy();
+        assert_eq!(a.current_limit, u32::MAX);
     }
 }
 
