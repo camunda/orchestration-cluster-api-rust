@@ -16,10 +16,18 @@
 //! carries a lease token is matched by job key and token instead: it marks only the
 //! activation holding that token, wherever it was sent from.
 //!
-//! Each recorded command has a [`DispatchState`]. One that failed before dispatch (the
-//! connection was refused) is `NotSent`: it stays retryable and never counts as sent. One
-//! whose outcome is unknown counts as sent, so no automatic command (in particular no
-//! `failJob`) follows it.
+//! Each recorded command is a contract-kernel [`CommandSettle`]: dispatching it is `Send`,
+//! and the attempt's outcome is fed as the matching settle event. A command the kernel puts
+//! back to `Pending` (refused before dispatch, or itself answered 429 / 503, not a redirect
+//! target it led to) was definitely not applied and does not count as sent. One in flight, answered, or with an unknown outcome
+//! does, so no automatic command (in particular no `failJob`) follows it; final phases are
+//! sticky in the kernel, so a later attempt never undoes them.
+//!
+//! The activation's right to settle its job is the kernel's [`Lease`]: a handler command that
+//! counts as sent settles it, and one answered 404 / 409 (the job is gone or re-activated)
+//! means it is lost. Either way the worker's automatic command is no longer permitted.
+//! Passing the job's deadline does not lose the lease: the engine still accepts the command
+//! until the job is activated again.
 //!
 //! [`CamundaClient::complete_job`]: super::client::CamundaClient::complete_job
 //! [`CamundaClient::fail_job`]: super::client::CamundaClient::fail_job
@@ -30,6 +38,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::contract::{CommandSettle, Lease, SettleEvent, SettleTransport};
+
 /// A terminal job command a handler sent itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminalCommand {
@@ -38,23 +48,11 @@ pub(crate) enum TerminalCommand {
     ThrowError,
 }
 
-/// What is known about whether a handler's command reached the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchState {
-    /// The command never left the client (e.g. the connection was refused). It is
-    /// retryable and never counts as sent.
-    NotSent,
-    /// The server answered (success or rejection): the command was sent.
-    Sent,
-    /// The command may have reached the server (in flight, timeout, 504, a post-send
-    /// network error). Treated as sent: nothing automatic may follow it.
-    Unknown,
-}
-
-impl DispatchState {
-    fn counts_as_sent(self) -> bool {
-        !matches!(self, DispatchState::NotSent)
-    }
+/// Whether a recorded command's outcome counts as sent: everything except a definite
+/// not-applied, which the kernel returns to `Pending`. A command whose call is still running
+/// counts as sent regardless (see `ActivationEntry::live`).
+fn counts_as_sent(settle: &CommandSettle) -> bool {
+    !settle.may_send()
 }
 
 /// Process-wide activation and command ids, unique across ledgers.
@@ -68,10 +66,15 @@ tokio::task_local! {
 /// One live activation of a job: its lease token (when activated with a lease) and the
 /// commands recorded for it, by pending command id in record order. Each command owns its
 /// own entry, so settling one never changes another's.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ActivationEntry {
     lease_token: Option<String>,
-    commands: Vec<(u64, TerminalCommand, DispatchState)>,
+    commands: Vec<(u64, TerminalCommand, CommandSettle)>,
+    /// The right to settle the job.
+    lease: Lease,
+    /// Commands whose [`PendingCommand`] is still alive: the call may still send another
+    /// attempt (e.g. after a 503 back-off), so it counts as sent until it returns.
+    live: std::collections::HashSet<u64>,
 }
 
 /// Live activations per job key, by activation id.
@@ -98,6 +101,8 @@ impl CommandLedger {
             ActivationEntry {
                 lease_token: lease_token.map(str::to_owned),
                 commands: Vec::new(),
+                lease: Lease::Held,
+                live: Default::default(),
             },
         );
         Activation {
@@ -143,8 +148,8 @@ impl CommandLedger {
 /// - otherwise, the activation whose scope it was sent from, if still live;
 /// - otherwise, every live activation of the job key.
 ///
-/// A recorded command is [`DispatchState::Unknown`] while in flight, then is settled by
-/// [`settle`](Self::settle). Only [`DispatchState::NotSent`] does not count as sent.
+/// A recorded command is `Sent` while in flight, then takes the attempt's outcome through
+/// [`settle`](Self::settle).
 #[derive(Debug)]
 pub(crate) struct PendingCommand {
     ledger: CommandLedger,
@@ -161,8 +166,6 @@ pub(crate) struct PendingCommand {
 struct PendingState {
     /// The activations targeted, fixed at the first record.
     targets: Option<Vec<u64>>,
-    /// An attempt may have reached the server: the command never reverts to not-sent.
-    reached: bool,
 }
 
 impl PendingCommand {
@@ -170,8 +173,8 @@ impl PendingCommand {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Record the command right before an attempt is dispatched; until it is settled it
-    /// counts as [`DispatchState::Unknown`]. Idempotent across retries.
+    /// Record the command right before an attempt is dispatched (`Send`). Idempotent across
+    /// retries: the kernel ignores it once the command is final.
     pub(crate) fn record(&self) {
         let mut state = self.state();
         let mut entries = self.ledger.lock();
@@ -193,44 +196,64 @@ impl PendingCommand {
                 },
             })
             .clone();
-        let dispatch = DispatchState::Unknown;
         for id in targets {
             if let Some(entry) = activations.get_mut(&id) {
-                match entry.commands.iter_mut().find(|(cid, ..)| *cid == self.id) {
-                    Some(existing) if existing.2 != DispatchState::Sent => existing.2 = dispatch,
-                    Some(_) => {}
-                    None => entry.commands.push((self.id, self.command, dispatch)),
-                }
+                let command = match entry.commands.iter().position(|(id, ..)| *id == self.id) {
+                    Some(i) => &mut entry.commands[i],
+                    None => {
+                        // The ack timeout is the HTTP client's own; no `Tick` is fed here.
+                        let settle = CommandSettle::new(SettleTransport::Rest, u64::MAX);
+                        entry.commands.push((self.id, self.command, settle));
+                        entry.commands.last_mut().expect("just pushed")
+                    }
+                };
+                command.2.step(SettleEvent::Send);
+                entry.live.insert(self.id);
             }
         }
     }
 
-    /// Settle the last attempt. `NotSent` (a known pre-dispatch failure) is downgraded to
-    /// `Unknown` when an earlier attempt may have reached the server.
-    pub(crate) fn settle(&self, outcome: DispatchState) {
-        let mut state = self.state();
-        let outcome = if outcome == DispatchState::NotSent && state.reached {
-            DispatchState::Unknown
-        } else {
-            outcome
-        };
-        state.reached |= outcome.counts_as_sent();
+    /// Feed the last attempt's outcome to the command's settle machine.
+    pub(crate) fn settle(&self, outcome: SettleEvent) {
+        self.on_targets(|command_id, entry| {
+            let command = entry.commands.iter_mut().find(|(id, ..)| *id == command_id);
+            if let Some((_, _, settle)) = command {
+                settle.step(outcome);
+            }
+        });
+    }
+
+    /// The server answered that the job is no longer this activation's (404: gone, 409:
+    /// re-activated): its lease is lost.
+    pub(crate) fn lease_lost(&self) {
+        self.on_targets(|_, entry| entry.lease.expire());
+    }
+
+    /// Run `f` on every live activation this command marked.
+    fn on_targets(&self, f: impl Fn(u64, &mut ActivationEntry)) {
+        let state = self.state();
         let Some(targets) = state.targets.as_ref() else {
             return;
         };
         let mut entries = self.ledger.lock();
-        if let Some(activations) = entries.get_mut(&self.job_key) {
-            for id in targets {
-                if let Some(entry) = activations.get_mut(id) {
-                    if let Some(c) = entry.commands.iter_mut().find(|(cid, ..)| *cid == self.id) {
-                        // A response is final: a later not-applied attempt cannot undo it.
-                        if c.2 != DispatchState::Sent {
-                            c.2 = outcome;
-                        }
-                    }
-                }
+        let Some(activations) = entries.get_mut(&self.job_key) else {
+            return;
+        };
+        for id in targets {
+            if let Some(entry) = activations.get_mut(id) {
+                f(self.id, entry);
             }
         }
+    }
+}
+
+impl Drop for PendingCommand {
+    /// The call is over: no further attempt can follow, so only the settle phase decides
+    /// whether the command counts as sent from now on.
+    fn drop(&mut self) {
+        self.on_targets(|command_id, entry| {
+            entry.live.remove(&command_id);
+        });
     }
 }
 
@@ -249,42 +272,51 @@ impl Activation {
     }
 
     /// The first terminal command the handler sent (or may have sent) for this activation,
-    /// if any. A command recorded as [`DispatchState::NotSent`] does not count.
+    /// if any.
     #[cfg(test)]
     pub(crate) fn terminal_command_sent(&self) -> Option<TerminalCommand> {
         self.commands()
             .into_iter()
-            .find(|(_, s)| s.counts_as_sent())
+            .find(|(_, phase)| *phase != super::contract::SettlePhase::Pending)
             .map(|(c, _)| c)
     }
 
-    /// Unregister this activation and return the first terminal command that counts as
-    /// sent, both under one ledger lock. A handler-spawned command recorded before this
-    /// call is seen; one recorded after it finds no live activation and marks nothing, so
-    /// no command can slip in between the check and the removal.
-    pub(crate) fn finish(self) -> Option<TerminalCommand> {
+    /// Unregister this activation and return the first terminal command that counts as sent,
+    /// with the activation's lease, both under one ledger lock. A handler-spawned command
+    /// recorded before this call is seen; one recorded after it finds no live activation and
+    /// marks nothing, so no command can slip in between the check and the removal.
+    pub(crate) fn finish(self) -> (Option<TerminalCommand>, Lease) {
         let mut entries = self.ledger.lock();
-        let activations = entries.get_mut(&self.job_key)?;
-        let sent = activations.remove(&self.id).and_then(|e| {
-            e.commands
-                .into_iter()
-                .find(|(_, _, s)| s.counts_as_sent())
-                .map(|(_, c, _)| c)
-        });
+        let Some(activations) = entries.get_mut(&self.job_key) else {
+            return (None, Lease::Held);
+        };
+        let Some(entry) = activations.remove(&self.id) else {
+            return (None, Lease::Held);
+        };
+        let mut lease = entry.lease;
+        let live = entry.live;
+        let sent = entry
+            .commands
+            .into_iter()
+            .find(|(id, _, s)| counts_as_sent(s) || live.contains(id))
+            .map(|(_, c, _)| c);
         if activations.is_empty() {
             entries.remove(&self.job_key);
         }
-        sent
+        if sent.is_some() {
+            lease.settle();
+        }
+        (sent, lease)
     }
 
-    /// Every command recorded for this activation, with its dispatch state.
+    /// Every command recorded for this activation, with its settle phase.
     #[cfg(test)]
-    pub(crate) fn commands(&self) -> Vec<(TerminalCommand, DispatchState)> {
+    pub(crate) fn commands(&self) -> Vec<(TerminalCommand, super::contract::SettlePhase)> {
         self.ledger
             .lock()
             .get(&self.job_key)
             .and_then(|a| a.get(&self.id))
-            .map(|e| e.commands.iter().map(|(_, c, s)| (*c, *s)).collect())
+            .map(|e| e.commands.iter().map(|(_, c, s)| (*c, s.phase)).collect())
             .unwrap_or_default()
     }
 }
@@ -303,7 +335,30 @@ impl Drop for Activation {
 
 #[cfg(test)]
 mod tests {
+    use super::super::contract::SettlePhase;
     use super::*;
+
+    #[tokio::test]
+    async fn a_command_backing_off_after_503_counts_as_sent_until_its_call_returns() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1", None);
+        // A handler-spawned completion, answered 503 and sleeping before its retry.
+        let pending = ledger.pending("1", None, TerminalCommand::Complete);
+        pending.record();
+        pending.settle(SettleEvent::AckNotApplied);
+        // Still in its call: the worker must not send an automatic command.
+        let (sent, _) = a.finish();
+        assert_eq!(sent, Some(TerminalCommand::Complete));
+        drop(pending);
+
+        let a = ledger.register("1", None);
+        let pending = ledger.pending("1", None, TerminalCommand::Complete);
+        pending.record();
+        pending.settle(SettleEvent::AckNotApplied);
+        drop(pending);
+        // The call gave up: definitely not applied, the automatic command may follow.
+        assert_eq!(a.finish().0, None);
+    }
 
     #[tokio::test]
     async fn records_only_registered_keys_and_cleans_up() {
@@ -423,12 +478,12 @@ mod tests {
             .scope(async { ledger.pending("1", None, TerminalCommand::Fail) })
             .await;
         pending.record();
-        pending.settle(DispatchState::NotSent);
+        pending.settle(SettleEvent::AckNotApplied);
         assert_eq!(a.terminal_command_sent(), None);
         pending.record();
-        pending.settle(DispatchState::Sent);
+        pending.settle(SettleEvent::AckOk);
         pending.record();
-        pending.settle(DispatchState::NotSent);
+        pending.settle(SettleEvent::AckNotApplied);
         assert_eq!(a.terminal_command_sent(), Some(TerminalCommand::Fail));
     }
 
@@ -439,10 +494,10 @@ mod tests {
         let a = ledger.register("1", None);
         let first = ledger.pending("1", None, TerminalCommand::Complete);
         first.record();
-        first.settle(DispatchState::Sent);
+        first.settle(SettleEvent::AckOk);
         let second = ledger.pending("1", None, TerminalCommand::Fail);
         second.record();
-        second.settle(DispatchState::NotSent);
+        second.settle(SettleEvent::AckNotApplied);
         assert_eq!(a.terminal_command_sent(), Some(TerminalCommand::Complete));
     }
 
@@ -455,8 +510,8 @@ mod tests {
         let b = ledger.pending("1", None, TerminalCommand::Fail);
         a.record();
         b.record();
-        b.settle(DispatchState::Sent);
-        a.settle(DispatchState::NotSent);
+        b.settle(SettleEvent::AckOk);
+        a.settle(SettleEvent::AckNotApplied);
         assert_eq!(act.terminal_command_sent(), Some(TerminalCommand::Fail));
         drop(act);
         assert!(ledger.is_empty());
@@ -503,10 +558,10 @@ mod tests {
         ledger
             .pending("1", Some("t"), TerminalCommand::Fail)
             .record();
-        assert_eq!(a.finish(), Some(TerminalCommand::Fail));
+        assert_eq!(a.finish(), (Some(TerminalCommand::Fail), Lease::Settled));
         assert!(ledger.is_empty());
         let b = ledger.register("1", Some("u"));
-        assert_eq!(b.finish(), None);
+        assert_eq!(b.finish(), (None, Lease::Held));
         ledger
             .pending("1", Some("u"), TerminalCommand::Complete)
             .record();
@@ -523,31 +578,48 @@ mod tests {
         pending.record();
         assert_eq!(
             a.commands(),
-            vec![(TerminalCommand::Complete, DispatchState::Unknown)],
-            "in flight counts as unknown"
+            vec![(TerminalCommand::Complete, SettlePhase::Sent)],
+            "in flight counts as sent"
         );
-        pending.settle(DispatchState::NotSent);
+        pending.settle(SettleEvent::AckNotApplied);
         assert_eq!(
             a.commands(),
-            vec![(TerminalCommand::Complete, DispatchState::NotSent)]
+            vec![(TerminalCommand::Complete, SettlePhase::Pending)]
         );
         assert_eq!(a.terminal_command_sent(), None);
         pending.record();
-        pending.settle(DispatchState::Unknown);
+        pending.settle(SettleEvent::ErrorAfterSend);
         pending.record();
-        pending.settle(DispatchState::NotSent);
+        pending.settle(SettleEvent::AckNotApplied);
         assert_eq!(
             a.commands(),
-            vec![(TerminalCommand::Complete, DispatchState::Unknown)],
+            vec![(TerminalCommand::Complete, SettlePhase::Unknown)],
             "not-sent after an unknown attempt stays unknown"
         );
-        pending.record();
-        pending.settle(DispatchState::Sent);
-        pending.record();
-        pending.settle(DispatchState::NotSent);
+        // A response is final too.
+        let answered = ledger.pending("1", Some("t"), TerminalCommand::Fail);
+        answered.record();
+        answered.settle(SettleEvent::AckOk);
+        answered.record();
+        answered.settle(SettleEvent::AckNotApplied);
         assert_eq!(
-            a.commands(),
-            vec![(TerminalCommand::Complete, DispatchState::Sent)]
+            a.commands()[1],
+            (TerminalCommand::Fail, SettlePhase::Confirmed)
         );
+    }
+
+    /// A 404 / 409 answer loses the lease (`lease.json`, `expire`), which then never settles.
+    #[tokio::test]
+    async fn a_lost_lease_is_not_settled() {
+        let ledger = CommandLedger::default();
+        let a = ledger.register("1", None);
+        let pending = ledger.pending("1", None, TerminalCommand::Complete);
+        pending.record();
+        pending.settle(SettleEvent::AckRejected);
+        pending.lease_lost();
+        let (sent, mut lease) = a.finish();
+        assert_eq!(sent, Some(TerminalCommand::Complete));
+        assert_eq!(lease, Lease::Lost);
+        assert!(!lease.settle());
     }
 }

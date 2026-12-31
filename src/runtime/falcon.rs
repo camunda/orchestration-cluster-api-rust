@@ -39,7 +39,6 @@ use camunda_orchestration_api_client::models;
 
 use super::errors::{CamundaError, Result};
 use super::random::Random;
-use super::retry::Attempt;
 
 /// Default Falcon command-stream path advertised by a nanobpmn gateway.
 const DEFAULT_COMMAND_STREAM_PATH: &str = "/falcon";
@@ -1370,20 +1369,13 @@ impl FalconStreamWorker {
     }
 
     /// Send one job-command frame with a fresh non-zero `corr` and wait for its
-    /// `commandResult`. This is one attempt of the job-command retry rule:
-    ///
-    /// * 2xx ack -> [`Attempt::Sent`];
-    /// * non-2xx ack -> `Err(CamundaError::Api { status, body })`;
-    /// * link not connected (nothing sent) -> a synthetic `503`, i.e. *not applied*;
-    /// * link dropped before the ack, or no ack within `ack_timeout` ->
-    ///   [`Attempt::Unknown`]: the command may have been applied, never report success.
-    ///
-    /// Does not replenish the delivery credit: the caller settles the job.
+    /// `commandResult`. Reports what happened; the caller feeds it to the kernel's settle
+    /// machine. Does not replenish the delivery credit: the caller settles the job.
     pub(crate) async fn send_command(
         &self,
         mut frame: Value,
         ack_timeout: Duration,
-    ) -> Result<Attempt> {
+    ) -> CommandReply {
         let corr = self.next_corr.fetch_add(1, Ordering::SeqCst);
         frame
             .as_object_mut()
@@ -1398,11 +1390,7 @@ impl FalconStreamWorker {
             // disconnect path releases the writer before taking pending, so no deadlock.
             let mut pending = self.commands.pending.lock().unwrap();
             if let Err(e) = self.link.send(Message::Text(frame.to_string().into())) {
-                // Nothing left the client: the command was not applied, so it may be retried.
-                return Err(CamundaError::Api {
-                    status: 503,
-                    body: Some(format!("{e}; job command not sent")),
-                });
+                return CommandReply::NotSent(e.to_string());
             }
             pending.insert(corr, tx);
         }
@@ -1411,32 +1399,17 @@ impl FalconStreamWorker {
             corr,
         };
         match tokio::time::timeout(ack_timeout, rx).await {
-            Ok(Ok((status, body))) => {
-                if (200..300).contains(&status) {
-                    Ok(Attempt::Sent)
-                } else {
-                    let detail = match body {
-                        Value::Null => None,
-                        Value::String(s) => Some(s),
-                        other => Some(other.to_string()),
-                    };
-                    Err(CamundaError::Api {
-                        status,
-                        body: detail,
-                    })
-                }
-            }
-            Ok(Err(_)) => Ok(Attempt::Unknown(CamundaError::Config(
-                "falcon link dropped before the job command was acknowledged; outcome unknown"
-                    .into(),
-            ))),
-            Err(_) => {
-                // `_guard` removes the correlation entry, so a late ack finds no waiter.
-                Ok(Attempt::Unknown(CamundaError::Config(format!(
-                    "no falcon commandResult within {} ms; outcome unknown",
-                    ack_timeout.as_millis()
-                ))))
-            }
+            Ok(Ok((status, body))) => CommandReply::Answered {
+                status,
+                body: match body {
+                    Value::Null => None,
+                    Value::String(s) => Some(s),
+                    other => Some(other.to_string()),
+                },
+            },
+            Ok(Err(_)) => CommandReply::LinkLost,
+            // `_guard` removes the correlation entry, so a late ack finds no waiter.
+            Err(_) => CommandReply::TimedOut,
         }
     }
 
@@ -1526,6 +1499,19 @@ impl FalconStreamWorker {
     pub(crate) fn subscribe_credits(&self) -> i64 {
         self.credits.subscribe_credits()
     }
+}
+
+/// What happened to one job-command frame sent by [`FalconStreamWorker::send_command`].
+#[derive(Debug)]
+pub(crate) enum CommandReply {
+    /// The link was down: nothing left the client.
+    NotSent(String),
+    /// The gateway's `commandResult`.
+    Answered { status: u16, body: Option<String> },
+    /// The link dropped after the frame was written and before its answer.
+    LinkLost,
+    /// No answer within the ack timeout.
+    TimedOut,
 }
 
 /// A `completeJob` frame (without `corr`; [`FalconStreamWorker::send_command`] assigns it).

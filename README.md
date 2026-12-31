@@ -339,9 +339,9 @@ connections. A `Configuration` from `CamundaClient::configuration()` is not admi
 ## Backpressure
 
 The client includes an adaptive global backpressure controller, mirroring the JS/Python
-SDKs. Initiating operations (`create_process_instance`, `activate_jobs`, `deploy_resources`,
-`topology`) pass through an AIMD-style concurrency gate that reacts to cluster backpressure
-signals (HTTP `429` / `503` / `RESOURCE_EXHAUSTED`):
+SDKs. Job activation (`activate_jobs` and the job workers' polls) passes through an
+AIMD-style concurrency gate that reacts to the cluster's answers to activations (HTTP `429` /
+`503` / `RESOURCE_EXHAUSTED`):
 
 - Starts **unlimited**; on the first backpressure signal it boots to an initial permit cap
   and shrinks multiplicatively (soft ×0.70, severe ×0.50 after 3 consecutive signals) down
@@ -350,6 +350,13 @@ signals (HTTP `429` / `503` / `RESOURCE_EXHAUSTED`):
   healthy, returning to unlimited after a sustained-healthy period.
 - **Drain operations** (`complete_job`, `fail_job`, `throw_job_error`) bypass the gate so
   in-flight work always drains, even while new load is being shed.
+- **All other calls** (`create_process_instance`, `deploy_resources`, `topology`, searches, ...)
+  are not gated, and their `429` / `503` answers do not move the gate. Initiating calls fail
+  fast instead (see below).
+
+Each REST job worker also holds its activations to an adaptive limit: it starts at
+`max_jobs_to_activate`, shrinks by 10% (never below a quarter) each time an activation is
+answered with backpressure, and grows back while activations succeed.
 
 Set `CAMUNDA_SDK_BACKPRESSURE_PROFILE=LEGACY` to observe signals without gating. Inspect the
 live state via `CamundaClient::backpressure_state`.
@@ -486,13 +493,18 @@ through the client (`complete_job`, `fail_job` or `throw_job_error` with the job
 worker does not send the command for the returned `JobAction`, whether that is a
 completion or a `fail`/`error` from the handler's error path. The worker records each such
 command for the running activation right before it is dispatched, so a command with an
-unknown outcome (a timeout or 504) also counts, while one that never left the client (e.g.
-authentication failed, or the request could not be built) does not. A refused connection
-counts as never sent only when no redirect was followed and the client is the SDK's own:
-with a client passed through `with_http_client`, redirects cannot be observed, so it
+unknown outcome (a timeout or 504) also counts, while one that was definitely not applied does
+not: it never left the client (e.g. authentication failed, or the request could not be built),
+its connection was refused, or its last answer was `429` / `503`. The last two
+count as not applied only when no redirect was followed and the client is the SDK's own:
+with a client passed through `with_http_client`, redirects cannot be observed, so the command
 counts as sent. Each activation is tracked separately: a reactivation of
 the same job never inherits an earlier handler's command. The skip is logged at debug level. Previously the worker
 sent its own command as well, which the engine then rejected.
+
+If the handler **panics**, the worker logs the panic and sends one `failJob` with the message
+`job handler panicked` (never the panic's own text) and one retry less, unless the handler had
+already sent a terminal command for the job.
 
 The `Job` exposes `key()`, `job_type()`, `process_instance_key()`, `variables()`, and
 `variables_as::<T>()` for typed deserialization.
@@ -559,8 +571,8 @@ A job command (complete, fail, throw BPMN error) that fails is classified as:
 
 - **not applied** — `429`, `503`, or a connection failure before the request was sent
   (connect refused, DNS);
-- **unknown** — `504`, a timeout, or a connection reset after the request was sent: the
-  command may have been applied;
+- **unknown** — `504`, a timeout, a connection reset after the request was sent, or any of the
+  not-applied failures above after a followed redirect: the command may have been applied;
 - **not found** — `404`.
 
 Whether it is retried depends on whether it carries a **job lease token**:
@@ -580,12 +592,16 @@ late retry would fail or error-throw *that* worker's activation.
 
 - A `404` on a retry means the first attempt landed or the job is gone: done (debug log).
 - A `409` on a retry of a leased command means the job was re-activated: done (info log).
+- On the Falcon command stream a command is sent once. If it was not sent, or was answered
+  `429` / `503`, it continues over REST. If the link drops before the answer, a completion or
+  failure continues over REST under the rules above, and a BPMN error is not resent. A command
+  not acknowledged in time is not resent.
 - When retries run out, the SDK logs one warning (`job <key>: <command> outcome unknown
   after N attempts; the job will time out and be re-activated`) and sends **no** `failJob`:
   the engine is unreachable, so it would fail the same way.
 
-`failJob` is only ever sent for the handler's own outcome (`JobAction::fail`, or a job
-result that cannot be serialized), never because a job command failed.
+`failJob` is only ever sent for the handler's own outcome (`JobAction::fail`, a panic, or a
+job result that cannot be serialized), never because a job command failed.
 
 **The switch.** `CAMUNDA_JOB_COMMAND_RETRY_UNFENCED` (or
 `CamundaOptions::with_job_command_retry(JobCommandRetryConfig { .. })` on the client, or
@@ -885,8 +901,7 @@ the semantic-key schemas correctly (it emits broken empty structs or drops them)
 
 The ergonomic facade is **flat and complete**: every REST operation has a method directly
 on `CamundaClient` (mirroring the JavaScript, Python, and C# SDKs). Each method builds an
-authenticated request, runs under the adaptive backpressure gate and transient-retry
-policy, and maps failures to a typed `CamundaError`. Parameter types are re-exported
+authenticated request, runs under the transient-retry policy, and maps failures to a typed `CamundaError`. Parameter types are re-exported
 under `camunda_orchestration_sdk::apis::<area>_api`, so everything imports from one crate:
 
 <!-- snippet-source: examples/readme.rs | regions: FullSurface -->

@@ -98,6 +98,24 @@ impl JobCommandKind {
         }
     }
 
+    /// The kernel's `RPC_Kind`, for the backpressure-gate rule.
+    pub(crate) fn rpc(self) -> contract::RpcKind {
+        match self {
+            JobCommandKind::Complete => contract::RpcKind::Complete,
+            JobCommandKind::Fail => contract::RpcKind::Fail,
+            JobCommandKind::ThrowError => contract::RpcKind::Throw,
+        }
+    }
+
+    /// The kernel's `Settle_Kind`, for `Rest_Resend_Safe`.
+    pub(crate) fn settle_kind(self) -> contract::SettleKind {
+        match self {
+            JobCommandKind::Complete => contract::SettleKind::Complete,
+            JobCommandKind::Fail => contract::SettleKind::Fail,
+            JobCommandKind::ThrowError => contract::SettleKind::Throw,
+        }
+    }
+
     fn contract(self) -> RetryCommand {
         match self {
             JobCommandKind::Complete => RetryCommand::Complete,
@@ -118,6 +136,33 @@ pub(crate) struct JobCommandPolicy {
     /// The job's deadline (epoch millis), when known. `within-lease` needs it: without a
     /// deadline there is no point before which a retry is safe, so it behaves as `off`.
     pub deadline_ms: Option<i64>,
+    /// The answer an earlier attempt got on the Falcon command stream, counted as attempt 1
+    /// of this (REST) command. `None` for a fresh command.
+    pub prior: Option<PriorAttempt>,
+}
+
+/// How a Falcon attempt of a job command ended before the command moved to REST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorAttempt {
+    /// Answered with a not-applied status (429 / 503).
+    NotApplied(u16),
+    /// Sent, but the link dropped before its answer.
+    Unknown,
+}
+
+impl PriorAttempt {
+    fn into_result(self) -> Result<Attempt> {
+        match self {
+            PriorAttempt::NotApplied(status) => Err(CamundaError::Api {
+                status,
+                body: Some("rejected on the falcon command stream".into()),
+            }),
+            PriorAttempt::Unknown => Ok(Attempt::Unknown(CamundaError::Config(
+                "falcon link dropped before the job command was acknowledged; outcome unknown"
+                    .into(),
+            ))),
+        }
+    }
 }
 
 /// How a job command ended.
@@ -198,6 +243,7 @@ where
     // Once a pool rejection is retried, every later attempt must be sent before the job's
     // lease deadline: a late send of an unfenced command could hit a re-activated job.
     let mut pool_deadline_ms: Option<i64> = None;
+    let mut prior = policy.prior;
     loop {
         // A lease-bound retry carries the cut-off, so the send path can re-check it after
         // work that may take time (an OAuth refresh) and right before the request goes out.
@@ -207,7 +253,11 @@ where
                 pool_deadline_ms,
             ),
         };
-        let (err, status) = match op(cutoff).await {
+        let attempted = match prior.take() {
+            Some(prior) => prior.into_result(),
+            None => op(cutoff).await,
+        };
+        let (err, status) = match attempted {
             Ok(Attempt::Sent) => return JobCommandOutcome::Done,
             Ok(Attempt::PastCutoff) => {
                 let err = last_err.expect("a cut-off is only set on a retry");
@@ -382,7 +432,8 @@ pub(crate) enum Attempt {
     /// The cut-off passed before sending; nothing was sent.
     PastCutoff,
     /// The command failed with an error whose outcome is unknown whatever its type: e.g. a
-    /// connect failure after a redirect (the original request was sent and answered).
+    /// connect failure or a 429 / 503 after a redirect (the original request was sent and
+    /// answered).
     Unknown(CamundaError),
     /// The transport pool rejected the attempt locally: nothing was sent. Decided by
     /// `Pool_Rejection_Step` (decision `transport.pool-rejected-command`).
@@ -1183,6 +1234,7 @@ mod tests {
             fenced,
             retry: JobCommandRetryConfig::default(),
             deadline_ms: None,
+            prior: None,
         }
     }
 

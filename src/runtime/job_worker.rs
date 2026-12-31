@@ -24,19 +24,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::Value;
 
 use camunda_orchestration_api_client::models;
 
+use super::backpressure::{is_backpressure_error, BackpressureProfile};
 use super::client::{Activation as Admission, CamundaClient};
 use super::clock::Clock;
-use super::command_ledger::{Activation, TerminalCommand};
+use super::command_ledger::Activation;
 use super::config::{JobCommandRetryConfig, UnfencedFailAndError, WorkerDefaults};
 use super::contract;
 use super::errors::{CamundaError, Result};
+use super::falcon::CommandReply;
 use super::job_result::CompletionResult;
-use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy};
+use super::retry::{JobCommandKind, JobCommandOutcome, JobCommandPolicy, PriorAttempt};
 
 /// Upper bound on how many credits the REST poller materializes — and jobs it asks
 /// for — in a single `activate_jobs` request. `max_jobs_to_activate` is a positive
@@ -52,29 +55,97 @@ const MAX_ACTIVATE_BATCH: usize = 1024;
 /// size, reserve, release, wake-poller); this adapter only locks, waits and wakes. It is
 /// independent of the HTTP permit gate: settling a job never touches the gate.
 ///
+/// REST activations are also held to the kernel's worker-poller limit ([`Aimd`]): it starts
+/// at the capacity, shrinks when the server answers an activation with backpressure and
+/// grows back while activations succeed. Settling commands are never held by it.
+///
 /// [`SlotState`]: super::contract::SlotState
+/// [`Aimd`]: super::contract::Aimd
 struct WorkerSlots {
     state: std::sync::Mutex<super::contract::SlotState>,
+    limit: std::sync::Mutex<contract::Aimd>,
     freed: tokio::sync::Notify,
 }
 
+/// Successful activations before the worker's activation limit grows a step
+/// (`Aimd::recovery_window`).
+const ACTIVATION_RECOVERY_WINDOW: u32 = 16;
+
 impl WorkerSlots {
+    #[cfg(test)]
     fn new(capacity: usize) -> Arc<Self> {
-        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        Self::with_profile(capacity, BackpressureProfile::Balanced)
+    }
+
+    /// Slots for `capacity` jobs. The `Legacy` profile only observes backpressure, so its
+    /// activation limit never shrinks.
+    fn with_profile(capacity: usize, profile: BackpressureProfile) -> Arc<Self> {
+        // The kernel's arithmetic is over `i32`-sized capacities (`max_jobs_to_activate`).
+        let capacity = u32::try_from(capacity.clamp(1, i32::MAX as usize)).unwrap_or(1);
         Arc::new(WorkerSlots {
             state: std::sync::Mutex::new(super::contract::SlotState::new(capacity)),
+            limit: std::sync::Mutex::new(contract::Aimd::new(
+                contract::activation_floor(capacity),
+                capacity,
+                ACTIVATION_RECOVERY_WINDOW,
+                profile == BackpressureProfile::Legacy,
+            )),
             freed: tokio::sync::Notify::new(),
         })
     }
 
     /// Wait until at least `at_least` slots are free (`Free_Slots`).
     async fn wait_free(&self, at_least: u32) {
+        self.wait_until(|st| st.free_slots() >= at_least).await;
+    }
+
+    /// Wait until the next REST activation may go out: enough slots are free
+    /// (`Should_Repoll`, or the configured `threshold`) and the activation limit admits it
+    /// (`Admits_RPC`).
+    async fn wait_activatable(&self, threshold: Option<u32>) {
+        self.wait_until(|st| {
+            let batch_free = match threshold {
+                Some(n) => st.free_slots() >= n,
+                None => contract::should_repoll(st),
+            };
+            batch_free
+                && self
+                    .limit
+                    .lock()
+                    .unwrap()
+                    .admits(contract::RpcKind::Activate, st.in_flight)
+        })
+        .await;
+    }
+
+    /// Reserve the next REST activation's batch, within the activation limit.
+    fn reserve_activation(self: &Arc<Self>) -> SlotLease {
+        let limit = self.limit.lock().unwrap().current_limit;
+        let in_flight = self.state.lock().unwrap().in_flight;
+        self.reserve_batch(
+            limit
+                .saturating_sub(in_flight)
+                .min(MAX_ACTIVATE_BATCH as u32),
+        )
+    }
+
+    /// An activation succeeded (`On_Healthy`).
+    fn activation_healthy(&self) {
+        self.limit.lock().unwrap().on_healthy();
+    }
+
+    /// The server answered an activation with backpressure (`On_Backpressure`).
+    fn activation_backpressure(&self) {
+        self.limit.lock().unwrap().on_backpressure();
+    }
+
+    async fn wait_until(&self, ready: impl Fn(&contract::SlotState) -> bool) {
         loop {
             // Register interest before checking, so a concurrent release is not lost.
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            if self.state.lock().unwrap().free_slots() >= at_least {
+            if ready(&self.state.lock().unwrap()) {
                 return;
             }
             freed.await;
@@ -277,8 +348,8 @@ pub struct JobWorkerConfig {
     pub max_consecutive_poll_failures: Option<u32>,
     /// Minimum number of free in-flight credits the REST poller waits for before it sends
     /// the next activation while jobs are still in flight. `None` (the default) uses
-    /// `max(1, max_jobs_to_activate * 0.3)`, as the Go and Java clients do. When no job is
-    /// in flight the worker polls immediately regardless. Clamped to
+    /// `max(1, max_jobs_to_activate / 4)`, like the other Camunda SDKs. When no job is in
+    /// flight the worker polls immediately regardless. Clamped to
     /// `1..=max_jobs_to_activate`. Waiting for a batch of credits avoids a flood of tiny
     /// activations (one per finished handler) under load; the in-flight cap is unaffected.
     pub activation_threshold: Option<u32>,
@@ -495,17 +566,12 @@ impl JobWorkerConfig {
         }
     }
 
-    /// The effective activation threshold for this config: the configured value, or
-    /// `max(1, max_jobs_to_activate * 0.3)`, clamped to `1..=max_jobs_to_activate` and to
-    /// the per-poll batch cap.
-    pub(crate) fn effective_activation_threshold(&self) -> usize {
-        let capacity = self.max_jobs_to_activate.max(1) as usize;
-        let default = (capacity * 3) / 10;
-        let wanted = self
-            .activation_threshold
-            .map(|n| n as usize)
-            .unwrap_or(default);
-        wanted.clamp(1, capacity.min(MAX_ACTIVATE_BATCH))
+    /// The configured activation threshold, clamped to `1..=max_jobs_to_activate` and to the
+    /// per-poll batch cap. `None`: the kernel decides (`Should_Repoll`).
+    pub(crate) fn effective_activation_threshold(&self) -> Option<u32> {
+        let capacity = self.max_jobs_to_activate.max(1) as u32;
+        self.activation_threshold
+            .map(|n| n.clamp(1, capacity.min(MAX_ACTIVATE_BATCH as u32)))
     }
 
     /// Register a callback fired once when this worker becomes ready to receive jobs
@@ -1192,7 +1258,10 @@ impl JobWorker {
         // subscription handshake). Fires whether we're pure-REST or fell back from a
         // failed Falcon subscribe.
         self.fire_ready();
-        let slots = WorkerSlots::new(self.config.max_jobs_to_activate as usize);
+        let slots = WorkerSlots::with_profile(
+            self.config.max_jobs_to_activate as usize,
+            self.client.config().backpressure_profile,
+        );
         let mut tasks = tokio::task::JoinSet::new();
         self.rest_poll_loop(handler, None, &slots, &mut tasks).await
     }
@@ -1270,7 +1339,8 @@ impl JobWorker {
                 .await;
             }
 
-            // Block until at least `threshold` credits are free, then take up to a
+            // Block until enough credits are free (`Should_Repoll`, or the configured
+            // threshold) and the activation limit admits another activation, then take up to a
             // bounded batch of the other free credits without blocking. When the worker
             // is idle every credit is free, so this returns at once; while jobs are in
             // flight it waits for a worthwhile batch instead of polling for each credit
@@ -1287,7 +1357,7 @@ impl JobWorker {
                     // The wake-up is cadence, so it runs on the injected clock (a test
                     // clock drives the reconnect and shutdown checks it enables).
                     let freed = tokio::select! {
-                        () = slots.wait_free(threshold as u32) => true,
+                        () = slots.wait_activatable(threshold) => true,
                         () = self.client.clock().sleep(wait) => false,
                     };
                     if !freed {
@@ -1298,7 +1368,7 @@ impl JobWorker {
                         continue;
                     }
                 }
-                None => slots.wait_free(threshold as u32).await,
+                None => slots.wait_activatable(threshold).await,
             }
             // Shutdown may have been requested while we were parked waiting for a slot.
             // Recheck before building an activation request so we never activate and
@@ -1306,8 +1376,8 @@ impl JobWorker {
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
-            // The kernel sizes the batch: `min(capacity - inFlight, MAX_ACTIVATE_BATCH)`.
-            let permits = slots.reserve_batch(MAX_ACTIVATE_BATCH as u32);
+            // The kernel sizes the batch: `min(limit - inFlight, MAX_ACTIVATE_BATCH)`.
+            let permits = slots.reserve_activation();
             // In REST-only mode the link's delivery window is shared with this loop: hold
             // a credit per requested job (before the request goes out), so a re-probe that
             // reconnects mid-activation never re-grants credits REST jobs still occupy.
@@ -1382,6 +1452,7 @@ impl JobWorker {
                     continue;
                 }
                 Ok(Admission::Ran(jobs)) => {
+                    slots.activation_healthy();
                     // `activate.backoff-reset`: any successful activation, with or
                     // without jobs, resets the transient streak.
                     pacing.step(contract::PollEvent::ActivateOk {
@@ -1401,6 +1472,9 @@ impl JobWorker {
                 Ok(Admission::Rejected { .. }) => unreachable!("mapped to Err above"),
                 Err((e, recorded_auth)) => {
                     drop(permits);
+                    if is_backpressure_error(&e) {
+                        slots.activation_backpressure();
+                    }
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let give_up = is_fatal_poll_error(&e)
                         || self
@@ -1730,7 +1804,7 @@ impl JobWorker {
         // One slot window and one in-flight set across push dispatch and REST polling, so a
         // handover in either direction neither waits on the other's jobs nor exceeds
         // `max_jobs_to_activate`.
-        let slots = WorkerSlots::new(capacity);
+        let slots = WorkerSlots::with_profile(capacity, self.client.config().backpressure_profile);
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         let result = self
             .falcon_rest_handover_loop(&worker, &handler, ctx, &slots, &mut tasks)
@@ -1820,7 +1894,7 @@ async fn run_falcon_dispatch(
     ctx: FalconCommandCtx,
     stop: &AtomicBool,
 ) -> FalconDispatchEnd {
-    let slots = WorkerSlots::new(capacity.max(1));
+    let slots = WorkerSlots::with_profile(capacity, client.config().backpressure_profile);
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let end =
         run_falcon_dispatch_shared(client, worker, handler, ctx, stop, &slots, &mut tasks).await;
@@ -1979,12 +2053,11 @@ async fn run_job_falcon(
     let deadline_ms = job.inner.deadline;
     let lease_token = job.lease_token().map(str::to_owned);
     let activation = client.command_ledger().register(&key, job.lease_token());
-    let action = activation.scope(handler(job)).await;
-    if let Some(sent) = skip_automatic_command(activation, &action) {
-        log_skipped_command(&key, sent);
+    let run = run_handler(activation, job, handler).await;
+    let Some(action) = run.action else {
         // No frame is sent; `_settle` replenishes the consumed delivery credit.
-        return;
-    }
+        return resume_panic(run.panic);
+    };
     let outcome = apply_action_falcon_or_rest(
         client,
         &worker,
@@ -1999,6 +2072,7 @@ async fn run_job_falcon(
         JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
         JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
     }
+    resume_panic(run.panic);
 }
 
 /// Replenishes one Falcon delivery credit when dropped, so a job settles on every path.
@@ -2048,14 +2122,15 @@ async fn apply_action_falcon(
     apply_action_falcon_or_rest(client, worker, job_key, deadline_ms, None, ctx, action).await
 }
 
-/// Translate a [`JobAction`] into a command-stream frame and send it under the uniform
-/// job-command retry rule, settling on the gateway's `commandResult`. Does not replenish
-/// the delivery credit: the caller does, once the returned outcome is known.
+/// Send a [`JobAction`] over the command stream, once, and follow the kernel's settle
+/// machine from there. Does not replenish the delivery credit: the caller does, once the
+/// returned outcome is known.
 ///
-/// While the link is REST-only (it gave up reconnecting), the command is sent over REST
-/// instead -- but only while it is *definitely unsent*: once any command-stream attempt
-/// had an unknown outcome, it stays on the command stream under the usual retry rule, so
-/// a command that may have been applied is never re-sent on a second transport.
+/// The gateway's `commandResult` maps through `Map_Frame`. A command that was not sent, or
+/// was refused with a not-applied status (429 / 503), continues over REST with the Falcon
+/// answer counted as attempt 1. After a lost link the outcome is unknown: a command that is
+/// `Rest_Resend_Safe` continues over REST under the job-command retry rule, any other is
+/// left to the job timeout. An unacknowledged command is never resent.
 async fn apply_action_falcon_or_rest(
     client: &CamundaClient,
     worker: &super::falcon::FalconStreamWorker,
@@ -2065,100 +2140,147 @@ async fn apply_action_falcon_or_rest(
     ctx: FalconCommandCtx,
     action: JobAction,
 ) -> JobCommandOutcome {
-    use std::sync::atomic::AtomicBool;
-    let rest_ctx = CommandContext {
+    let mut rest_ctx = CommandContext {
         lease_token,
         deadline_ms,
         retry: ctx.retry,
+        prior: None,
     };
+    let ack_timeout_ms = u64::try_from(ctx.ack_timeout.as_millis()).unwrap_or(u64::MAX);
+    let mut settle =
+        contract::CommandSettle::new(contract::SettleTransport::Falcon, ack_timeout_ms);
     if worker.is_rest_only() {
+        settle.step(contract::SettleEvent::FallbackToRest);
         return apply_action(client, job_key, rest_ctx, action).await;
     }
-    let rest_action = action.clone();
-    // Set when an attempt found the link REST-only before anything was sent.
-    let hand_over = AtomicBool::new(false);
-    // Set once any attempt's outcome was unknown: the command may have been applied.
-    let maybe_applied = AtomicBool::new(false);
-    let outcome = apply_action_falcon_frames(
-        client,
-        worker,
-        job_key,
-        deadline_ms,
-        ctx,
-        action,
-        &hand_over,
-        &maybe_applied,
-    )
-    .await;
-    if hand_over.load(Ordering::SeqCst) {
-        return apply_action(client, job_key, rest_ctx, rest_action).await;
+    let sendable = falcon_action(action.clone());
+    let Some((kind, frame)) = action_frame(job_key, sendable.clone()) else {
+        return JobCommandOutcome::Done;
+    };
+    let reply = worker.send_command(frame, ctx.ack_timeout).await;
+    if !matches!(reply, CommandReply::NotSent(_)) {
+        settle.step(contract::SettleEvent::Send);
     }
-    outcome
+    let (error, link_lost) = match reply {
+        CommandReply::NotSent(reason) => {
+            settle.step(contract::SettleEvent::ErrorBeforeSend);
+            settle.step(contract::SettleEvent::FallbackToRest);
+            tracing::debug!(job_key, reason, "falcon link is down; sending over REST");
+            (CamundaError::Config(reason), false)
+        }
+        CommandReply::Answered { status, body } => {
+            let route =
+                contract::map_frame(contract::FalconFrame::CommandResult, i64::from(status));
+            if let Some(event) = route.settle {
+                settle.step(event);
+            }
+            if route.fallback {
+                settle.step(contract::SettleEvent::FallbackToRest);
+                rest_ctx.prior = Some(PriorAttempt::NotApplied(status));
+            }
+            (CamundaError::Api { status, body }, false)
+        }
+        CommandReply::LinkLost => {
+            settle.settle_on_link_loss();
+            rest_ctx.prior = Some(PriorAttempt::Unknown);
+            let e = "falcon link dropped before the job command was acknowledged; outcome unknown";
+            (CamundaError::Config(e.into()), true)
+        }
+        CommandReply::TimedOut => {
+            settle.step(contract::SettleEvent::Tick {
+                elapsed_ms: ack_timeout_ms,
+            });
+            let e = format!(
+                "no acknowledgement for the falcon job command within {ack_timeout_ms}ms; \
+                 outcome unknown"
+            );
+            (CamundaError::Config(e), false)
+        }
+    };
+    if settle.counts_as_completed() {
+        return JobCommandOutcome::Done;
+    }
+    if settle.may_send() {
+        // Definitely not applied, so REST may send the full action, including what the
+        // command stream cannot carry.
+        return apply_action(client, job_key, rest_ctx, action).await;
+    }
+    if link_lost && contract::rest_resend_safe(kind.settle_kind(), !job_key.is_empty()) {
+        // It may have been applied: only ever resend the same command.
+        return apply_action(client, job_key, rest_ctx, sendable).await;
+    }
+    JobCommandOutcome::Failed(error)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_action_falcon_frames(
-    client: &CamundaClient,
-    worker: &super::falcon::FalconStreamWorker,
-    job_key: &str,
-    deadline_ms: Option<i64>,
-    ctx: FalconCommandCtx,
-    action: JobAction,
-    hand_over: &std::sync::atomic::AtomicBool,
-    maybe_applied: &std::sync::atomic::AtomicBool,
-) -> JobCommandOutcome {
-    use super::falcon::{complete_frame, fail_frame, throw_error_frame};
-    let (kind, frame) = match action {
-        JobAction::Leave => return JobCommandOutcome::Done,
-        JobAction::Complete { variables } => (
-            JobCommandKind::Complete,
-            complete_frame(job_key, variables.and_then(value_to_obj)),
-        ),
-        // The gateway's completeJob frame has neither a result nor a business id field.
-        // Completing without them would silently drop them (approving a denied task, say),
-        // so fail the job loudly instead.
-        JobAction::CompleteWithResult {
-            variables,
-            result,
-            business_id,
-        } => {
-            let unsupported = if !result.is_absent() {
-                Some(FALCON_JOB_RESULT_UNSUPPORTED)
-            } else if business_id.is_some() {
-                Some(FALCON_BUSINESS_ID_UNSUPPORTED)
-            } else {
-                None
-            };
-            match unsupported {
-                Some(message) => (
-                    JobCommandKind::Fail,
-                    fail_frame(job_key, None, Some(message.to_string()), None),
-                ),
-                None => (
-                    JobCommandKind::Complete,
-                    complete_frame(job_key, variables.and_then(value_to_obj)),
-                ),
-            }
-        }
+/// The action as the command stream can carry it. Its `completeJob` frame has neither a
+/// result nor a business id field: completing without them would silently drop them
+/// (approving a denied task, say), so the job is failed loudly instead. Its `failJob` frame
+/// has no variables field: the failure keeps its retries and back-off, drops the variables
+/// and says so in the message. A REST resend after link loss sends exactly this action, so
+/// it never carries what the possibly-applied stream command did not.
+fn falcon_action(action: JobAction) -> JobAction {
+    match action {
         JobAction::Fail {
             error_message,
             retries,
             variables,
             retry_backoff_ms,
         } => {
-            // The gateway's failJob frame has no variables field: still fail the job (with
-            // its retries and back-off), but say in the message that they were not set.
             let error_message = match variables.and_then(value_to_obj) {
                 Some(vars) if !vars.is_empty() => {
                     format!("{error_message}; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
                 }
                 _ => error_message,
             };
-            (
-                JobCommandKind::Fail,
-                fail_frame(job_key, retries, Some(error_message), retry_backoff_ms),
-            )
+            JobAction::Fail {
+                error_message,
+                retries,
+                retry_backoff_ms,
+                variables: None,
+            }
         }
+        JobAction::CompleteWithResult {
+            variables,
+            result,
+            business_id,
+        } => {
+            let unsupported = if !result.is_absent() {
+                FALCON_JOB_RESULT_UNSUPPORTED
+            } else if business_id.is_some() {
+                FALCON_BUSINESS_ID_UNSUPPORTED
+            } else {
+                return JobAction::Complete { variables };
+            };
+            JobAction::Fail {
+                error_message: unsupported.to_string(),
+                retries: None,
+                retry_backoff_ms: None,
+                variables: None,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The command-stream frame for an action from [`falcon_action`]; `None` for `Leave`.
+fn action_frame(job_key: &str, action: JobAction) -> Option<(JobCommandKind, Value)> {
+    use super::falcon::{complete_frame, fail_frame, throw_error_frame};
+    Some(match action {
+        JobAction::Leave => return None,
+        JobAction::Complete { variables } | JobAction::CompleteWithResult { variables, .. } => (
+            JobCommandKind::Complete,
+            complete_frame(job_key, variables.and_then(value_to_obj)),
+        ),
+        JobAction::Fail {
+            error_message,
+            retries,
+            retry_backoff_ms,
+            ..
+        } => (
+            JobCommandKind::Fail,
+            // Variables were already dropped (and noted) by `falcon_action`.
+            fail_frame(job_key, retries, Some(error_message), retry_backoff_ms),
+        ),
         JobAction::Error {
             error_code,
             error_message,
@@ -2172,56 +2294,7 @@ async fn apply_action_falcon_frames(
                 variables.and_then(value_to_obj),
             ),
         ),
-    };
-    // Command-stream frames carry no lease token, so they are unfenced.
-    let policy = JobCommandPolicy {
-        kind,
-        fenced: false,
-        retry: ctx.retry,
-        deadline_ms,
-    };
-    client
-        .job_command(job_key, policy, |cutoff| {
-            let frame = frame.clone();
-            async move {
-                if cutoff.passed(client.clock().as_ref()) {
-                    return Ok(super::retry::Attempt::PastCutoff);
-                }
-                let definitely_unsent = !maybe_applied.load(Ordering::SeqCst);
-                if definitely_unsent && worker.is_rest_only() {
-                    // Nothing was sent: stop here and send it over REST instead.
-                    hand_over.store(true, Ordering::SeqCst);
-                    return Err(CamundaError::Config(
-                        "falcon link is REST-only; job command handed over to REST".into(),
-                    ));
-                }
-                let result = worker.send_command(frame, ctx.ack_timeout).await;
-                match &result {
-                    Ok(super::retry::Attempt::Unknown(_)) => {
-                        maybe_applied.store(true, Ordering::SeqCst)
-                    }
-                    // Not sent (synthetic 503 from the link): hand over if now REST-only.
-                    Err(CamundaError::Api { status: 503, body })
-                        if definitely_unsent
-                            && body
-                                .as_deref()
-                                .is_some_and(|b| b.ends_with("job command not sent"))
-                            && worker.is_rest_only() =>
-                    {
-                        hand_over.store(true, Ordering::SeqCst);
-                        return Err(CamundaError::Config(
-                            "falcon link is REST-only; job command handed over to REST".into(),
-                        ));
-                    }
-                    Err(e) if super::retry::is_unknown_outcome(e) => {
-                        maybe_applied.store(true, Ordering::SeqCst)
-                    }
-                    _ => {}
-                }
-                result
-            }
-        })
-        .await
+    })
 }
 
 /// Run one REST-path job: the handler, then the worker's automatic command for the
@@ -2241,43 +2314,118 @@ async fn run_job(
     let activation = client
         .command_ledger()
         .register(&key, lease_token.as_deref());
-    let action = activation.scope(handler(job)).await;
-    if let Some(sent) = skip_automatic_command(activation, &action) {
-        log_skipped_command(&key, sent);
-        return;
-    }
+    let run = run_handler(activation, job, handler).await;
+    let Some(action) = run.action else {
+        return resume_panic(run.panic);
+    };
     // A job-command error is only logged: it never turns into a failJob.
     let ctx = CommandContext {
         lease_token: lease_token.as_deref(),
         deadline_ms: Some(deadline_ms),
         retry: job_command_retry,
+        prior: None,
     };
     match apply_action(client, &key, ctx, action).await {
         JobCommandOutcome::Failed(e) => log_job_command_failure(&key, &e),
         // Already logged once by the retry loop.
         JobCommandOutcome::Exhausted(_) | JobCommandOutcome::Done => {}
     }
+    resume_panic(run.panic);
 }
 
-fn log_skipped_command(job_key: &str, sent: TerminalCommand) {
-    tracing::debug!(
-        job_key,
-        handler_sent = ?sent,
-        "skipping the worker's automatic job command: the handler already sent a terminal \
-         command for this job",
-    );
+/// What a finished handler leaves for the worker to do.
+struct HandlerRun {
+    /// The one automatic command to send; `None` when none may follow.
+    action: Option<JobAction>,
+    /// The handler's panic, to resume once the command settled so the task still reports it.
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
-/// The terminal command the handler already sent for this job itself, when the worker must
-/// therefore skip its automatic command. `Leave` sends nothing, so it is never skipped.
-/// Consumes the activation: the check and its unregistration happen under one ledger lock,
-/// so a handler-spawned command cannot be recorded between them.
-fn skip_automatic_command(activation: Activation, action: &JobAction) -> Option<TerminalCommand> {
-    let sent = activation.finish();
-    if matches!(action, JobAction::Leave) {
-        return None;
+/// Resume a handler's panic, if it had one.
+fn resume_panic(panic: Option<Box<dyn std::any::Any + Send>>) {
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
     }
-    sent
+}
+
+/// Run the handler inside its activation's scope, then let the kernel decide the worker's
+/// automatic command (`Decide_Handler`): the returned action, a `failJob` for a panicking
+/// handler, or nothing when the handler already sent a terminal command itself. The command
+/// is only handed out while the activation's lease may still settle the job.
+async fn run_handler(activation: Activation, job: Job, handler: JobHandler) -> HandlerRun {
+    let key = job.key().to_string();
+    let job_retries = u32::try_from(job.inner.retries).unwrap_or(0);
+    let result = std::panic::AssertUnwindSafe(activation.scope(async move { handler(job).await }))
+        .catch_unwind()
+        .await;
+    // The check and the unregistration happen under one ledger lock, so a handler-spawned
+    // command cannot be recorded between them.
+    let (sent, mut lease) = activation.finish();
+    let (outcome, action, panic) = match result {
+        Ok(action) => (contract::HandlerOutcome::Returned, action, None),
+        Err(payload) => (
+            contract::HandlerOutcome::Raised,
+            JobAction::Fail {
+                error_message: PANICKED_HANDLER_MESSAGE.to_string(),
+                retries: None,
+                retry_backoff_ms: None,
+                variables: None,
+            },
+            Some(payload),
+        ),
+    };
+    let (kind, asked_retries) = match &action {
+        JobAction::Complete { .. } | JobAction::CompleteWithResult { .. } => {
+            (contract::SettlementKind::Complete, -1)
+        }
+        JobAction::Leave => (contract::SettlementKind::Leave, -1),
+        JobAction::Error { .. } => (contract::SettlementKind::Throw, -1),
+        JobAction::Fail { retries, .. } => (
+            contract::SettlementKind::Fail,
+            retries.map_or(-1, i64::from),
+        ),
+    };
+    let decision =
+        contract::decide_handler(outcome, kind, sent.is_some(), job_retries, asked_retries);
+    if decision.reason == contract::HandlerReason::SkipLedger {
+        tracing::debug!(
+            job_key = key,
+            handler_sent = ?sent,
+            suppressed = ?decision.suppressed,
+            "skipping the worker's automatic job command: the handler already sent a terminal \
+             command for this job",
+        );
+    }
+    let action = match decision.command {
+        contract::HandlerCommand::None => None,
+        // `Settle`: one command per lease, and only while it is held.
+        _ if !lease.settle() => None,
+        contract::HandlerCommand::Fail => Some(with_retries(action, decision.retries)),
+        contract::HandlerCommand::Complete | contract::HandlerCommand::Throw => Some(action),
+    };
+    HandlerRun { action, panic }
+}
+
+/// The `failJob` message for a panicking handler. The panic payload stays in the worker's
+/// log: it may hold data that must not reach the cluster.
+const PANICKED_HANDLER_MESSAGE: &str = "job handler panicked";
+
+/// A fail action with the retries the kernel decided.
+fn with_retries(action: JobAction, decided: u32) -> JobAction {
+    match action {
+        JobAction::Fail {
+            error_message,
+            retry_backoff_ms,
+            variables,
+            ..
+        } => JobAction::Fail {
+            error_message,
+            retries: Some(i32::try_from(decided).unwrap_or(i32::MAX)),
+            retry_backoff_ms,
+            variables,
+        },
+        other => other,
+    }
 }
 
 /// Convert a JSON value into a `serde_json` object map (dropping non-objects).
@@ -2315,6 +2463,8 @@ struct CommandContext<'a> {
     lease_token: Option<&'a str>,
     deadline_ms: Option<i64>,
     retry: JobCommandRetryConfig,
+    /// How the command's Falcon attempt ended, when it moved from the command stream to REST.
+    prior: Option<PriorAttempt>,
 }
 
 impl CommandContext<'_> {
@@ -2324,6 +2474,7 @@ impl CommandContext<'_> {
             fenced: self.lease_token.is_some(),
             retry: self.retry,
             deadline_ms: self.deadline_ms,
+            prior: self.prior,
         }
     }
 }
@@ -3234,6 +3385,34 @@ mod tests {
         );
     }
 
+    /// A REST resend after link loss sends `falcon_action`'s output: a failure carrying
+    /// variables must be the same variable-free failure the stream command carried.
+    #[test]
+    fn falcon_failure_action_matches_its_frame() {
+        let action: JobAction = JobFailure::new("boom")
+            .retries(2)
+            .retry_backoff_ms(500)
+            .variables(serde_json::json!({ "k": 1 }))
+            .into();
+        match falcon_action(action) {
+            JobAction::Fail {
+                error_message,
+                retries,
+                retry_backoff_ms,
+                variables,
+            } => {
+                assert_eq!(variables, None);
+                assert_eq!(retries, Some(2));
+                assert_eq!(retry_backoff_ms, Some(500));
+                assert_eq!(
+                    error_message,
+                    format!("boom; {FALCON_FAILURE_VARIABLES_UNSUPPORTED}")
+                );
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
     /// Builder variables must serialize to an object (or null): anything else would be
     /// dropped by the transports, so the builders fail the job instead.
     #[test]
@@ -3315,6 +3494,7 @@ mod tests {
         let ctx = CommandContext {
             lease_token,
             deadline_ms: None,
+            prior: None,
             retry: client.config().job_command_retry,
         };
         super::apply_action(client, job_key, ctx, action)
@@ -3586,7 +3766,8 @@ mod tests {
     /// automatic command.
     #[tokio::test]
     async fn a_handler_command_that_fails_before_dispatch_is_not_sent() {
-        use super::super::command_ledger::DispatchState;
+        use super::super::command_ledger::TerminalCommand;
+        use super::super::contract::SettlePhase;
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest = format!("http://{}", dead.local_addr().unwrap());
         drop(dead);
@@ -3610,13 +3791,10 @@ mod tests {
         assert!(result.is_err(), "the connection is refused");
         assert_eq!(
             activation.commands(),
-            vec![(TerminalCommand::Fail, DispatchState::NotSent)]
+            vec![(TerminalCommand::Fail, SettlePhase::Pending)]
         );
         assert_eq!(activation.terminal_command_sent(), None);
-        assert_eq!(
-            skip_automatic_command(activation, &JobAction::complete()),
-            None
-        );
+        assert_eq!(activation.finish().0, None);
     }
 
     /// Issue #232: a terminal command answered with a redirect whose target refuses the
@@ -3666,8 +3844,8 @@ mod tests {
             "the redirect target refuses the connection"
         );
         assert_eq!(
-            skip_automatic_command(activation, &JobAction::complete()),
-            Some(TerminalCommand::Fail)
+            activation.finish().0,
+            Some(super::super::command_ledger::TerminalCommand::Fail)
         );
     }
 
@@ -3724,12 +3902,90 @@ mod tests {
         );
     }
 
+    /// A POST answered 303 may have been applied; the 429 / 503 is the follow-up GET's. The
+    /// command counts as sent, so no automatic command follows, and an unfenced fail / throw
+    /// is not resent.
+    #[tokio::test]
+    async fn a_not_applied_status_after_a_redirect_counts_as_sent() {
+        use super::super::command_ledger::TerminalCommand;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counter = posts.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let counter = counter.clone();
+                    tokio::spawn(async move {
+                        let mut tmp = [0u8; 4096];
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        let head = if tmp[..n].starts_with(b"POST") {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            "303 See Other\r\nLocation: /v2/result".to_string()
+                        } else {
+                            status.to_string()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            let client = CamundaClient::new(
+                super::super::client::CamundaOptions::new()
+                    .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
+                    .with("CAMUNDA_AUTH_STRATEGY", "NONE")
+                    .with("CAMUNDA_FALCON", "false"),
+            )
+            .expect("client builds");
+            for command in [
+                TerminalCommand::Complete,
+                TerminalCommand::Fail,
+                TerminalCommand::ThrowError,
+            ] {
+                posts.store(0, Ordering::SeqCst);
+                let activation = client.command_ledger().register("1", None);
+                let result = bounded(
+                    "the redirected command",
+                    activation.scope(async {
+                        match command {
+                            TerminalCommand::Complete => client.complete_job("1", None).await,
+                            TerminalCommand::Fail => client.fail_job("1", None).await,
+                            TerminalCommand::ThrowError => {
+                                let request = models::JobErrorRequest::new("E".into());
+                                client.throw_job_error("1", request).await
+                            }
+                        }
+                    }),
+                )
+                .await;
+                assert!(result.is_err(), "{command:?} {status}");
+                assert_eq!(
+                    activation.finish().0,
+                    Some(command),
+                    "{command:?} {status}: no automatic command may follow"
+                );
+                if command != TerminalCommand::Complete {
+                    assert_eq!(
+                        posts.load(Ordering::SeqCst),
+                        1,
+                        "{command:?} {status}: an unknown outcome is not resent"
+                    );
+                }
+            }
+        }
+    }
+
     /// Issue #232: tracking is keyed by job key and lease token. With two overlapping
     /// activations, a command sent from outside any handler scope (a spawned task) marks
     /// only the activation holding its lease token; a stale token marks neither.
     #[tokio::test]
     async fn overlapping_leased_activations_are_matched_by_lease_token() {
-        use super::super::command_ledger::DispatchState;
+        use super::super::command_ledger::TerminalCommand;
+        use super::super::contract::SettlePhase;
         let (client, mut rest) = recording_rest_server_with_status(504).await;
         let a = client.command_ledger().register("1", Some("a"));
         let b = client.command_ledger().register("1", Some("b"));
@@ -3746,14 +4002,11 @@ mod tests {
         assert_eq!(a.terminal_command_sent(), None);
         assert_eq!(
             b.commands(),
-            vec![(TerminalCommand::Fail, DispatchState::Unknown)],
+            vec![(TerminalCommand::Fail, SettlePhase::Unknown)],
             "an unknown outcome counts as sent"
         );
         // No automatic command (in particular no failJob) follows an unknown outcome.
-        assert_eq!(
-            skip_automatic_command(b, &JobAction::fail("threw")),
-            Some(TerminalCommand::Fail)
-        );
+        assert_eq!(b.finish().0, Some(TerminalCommand::Fail));
         let b = client.command_ledger().register("1", Some("b"));
         let _ = a.scope(client.fail_job("1", Some(fail("stale")))).await;
         assert_eq!(
@@ -4169,10 +4422,10 @@ mod tests {
     }
 
     /// Issue #254: a rejected ack is attributed to its job and follows the retry rule --
-    /// a 503 (not applied) is retried, a 404 is not.
+    /// a 503 (not applied) falls back to REST (`Map_Frame`), a 404 is not resent.
     #[tokio::test]
     async fn falcon_rejected_ack_follows_the_retry_rule() {
-        let (client, _rest) = recording_rest_server_with_status(204).await;
+        let (client, mut rest) = recording_rest_server().await;
         let (worker, mut stub) = falcon_stub(2, StubAck::Hold).await;
         let worker = Arc::new(worker);
 
@@ -4183,10 +4436,8 @@ mod tests {
         let first = stub.next_of("completeJob").await;
         assert_eq!(first["jobKey"], "5");
         stub.ack(&first, 503);
-        let retry = stub.next_of("completeJob").await;
-        assert_eq!(retry["jobKey"], "5");
-        assert_ne!(retry["corr"], first["corr"], "a retry is a new command");
-        stub.ack(&retry, 204);
+        let (path, _) = bounded("the REST retry", rest.recv()).await.unwrap();
+        assert!(path.contains("/jobs/5/completion"), "{path}");
         let outcome = bounded("the retried command", run).await.unwrap();
         assert!(matches!(outcome, JobCommandOutcome::Done), "{outcome:?}");
 
@@ -4208,6 +4459,7 @@ mod tests {
             !stub.sees_within_200ms("completeJob").await,
             "a 404 is not retried"
         );
+        assert!(rest.try_recv().is_err(), "nor sent over REST");
     }
 
     /// Issue #254: a link drop with the ack outstanding is an unknown outcome, never success.
@@ -4232,6 +4484,79 @@ mod tests {
             JobCommandOutcome::Done => panic!("a dropped ack must not report success"),
         }
         assert_eq!(worker.unacknowledged(), 0);
+    }
+
+    /// `Rest_Resend_Safe`: after a lost link a completion is resent over REST, a BPMN error
+    /// never is.
+    #[tokio::test]
+    async fn falcon_link_loss_resends_only_safe_commands_over_rest() {
+        for (action, resent) in [
+            (JobAction::complete(), true),
+            (JobAction::error("CODE"), false),
+        ] {
+            let (client, mut rest) = recording_rest_server().await;
+            let (worker, mut stub) = falcon_stub(1, StubAck::Hold).await;
+            let ctx = FalconCommandCtx {
+                ack_timeout: Duration::from_secs(60),
+                ..falcon_ctx()
+            };
+            let run = tokio::spawn(async move {
+                apply_action_falcon(&client, &worker, "9", None, ctx, action).await
+            });
+            stub.next_of(if resent { "completeJob" } else { "throwError" })
+                .await;
+            stub.send(serde_json::json!({"type": "close"}));
+            let outcome = bounded("the dropped command", run).await.unwrap();
+            assert_eq!(
+                matches!(outcome, JobCommandOutcome::Done),
+                resent,
+                "{outcome:?}"
+            );
+            let lines = drain_lines(&mut rest);
+            assert_eq!(lines.len(), usize::from(resent), "{lines:?}");
+            assert!(lines.iter().all(|l| l.contains("/jobs/9/completion")));
+        }
+    }
+
+    /// `backpressure.json` / `rpc_gate.json`: backpressure on activations shrinks the
+    /// worker's activation limit, which then bounds the next batch and holds the poller;
+    /// `Legacy` only observes.
+    #[tokio::test]
+    async fn activation_backpressure_shrinks_the_worker_limit() {
+        use futures_util::FutureExt;
+        let slots = WorkerSlots::new(20);
+        for _ in 0..50 {
+            slots.activation_backpressure();
+        }
+        let held = slots.reserve_activation();
+        assert_eq!(held.count(), 5, "the floor, not the 20 free slots");
+        assert!(
+            slots.wait_activatable(None).now_or_never().is_none(),
+            "15 slots are free, but the limit admits no further activation"
+        );
+        for _ in 0..ACTIVATION_RECOVERY_WINDOW {
+            slots.activation_healthy();
+        }
+        assert!(slots.wait_activatable(None).now_or_never().is_some());
+        assert_eq!(slots.reserve_activation().count(), 5, "one step of growth");
+        drop(held);
+
+        let legacy = WorkerSlots::with_profile(20, BackpressureProfile::Legacy);
+        legacy.activation_backpressure();
+        assert_eq!(legacy.reserve_activation().count(), 20);
+    }
+
+    /// `Should_Repoll`: the default batch is a quarter of the capacity.
+    #[tokio::test]
+    async fn the_default_repoll_threshold_is_the_kernels() {
+        use futures_util::FutureExt;
+        let slots = WorkerSlots::new(20);
+        let mut held = slots.reserve_activation();
+        held.truncate(16);
+        assert!(slots.wait_activatable(None).now_or_never().is_none());
+        assert!(slots.wait_activatable(Some(4)).now_or_never().is_some());
+        held.truncate(15);
+        assert!(slots.wait_activatable(None).now_or_never().is_some());
     }
 
     /// Issue #254: while acks are outstanding the worker holds at most `max-parallel`
@@ -4980,7 +5305,7 @@ mod tests {
     }
 
     #[test]
-    fn activation_threshold_defaults_to_thirty_percent_and_is_clamped() {
+    fn a_configured_activation_threshold_is_clamped() {
         let t = |cap: i32, n: Option<u32>| {
             let mut c = JobWorkerConfig::new("t").max_jobs_to_activate(cap);
             if let Some(n) = n {
@@ -4988,14 +5313,11 @@ mod tests {
             }
             c.effective_activation_threshold()
         };
-        assert_eq!(t(1, None), 1);
-        assert_eq!(t(2, None), 1);
-        assert_eq!(t(10, None), 3);
-        assert_eq!(t(32, None), 9);
-        assert_eq!(t(10, Some(0)), 1);
-        assert_eq!(t(10, Some(7)), 7);
-        assert_eq!(t(10, Some(50)), 10);
-        assert_eq!(t(5000, Some(5000)), MAX_ACTIVATE_BATCH);
+        assert_eq!(t(32, None), None, "the kernel's Should_Repoll decides");
+        assert_eq!(t(10, Some(0)), Some(1));
+        assert_eq!(t(10, Some(7)), Some(7));
+        assert_eq!(t(10, Some(50)), Some(10));
+        assert_eq!(t(5000, Some(5000)), Some(MAX_ACTIVATE_BATCH as u32));
     }
 
     /// A saturated worker with a backlog must activate near-capacity batches, not one job
@@ -5118,7 +5440,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
         }
-        let threshold = (CAPACITY * 3) / 10;
+        let threshold = CAPACITY / 4; // `Activation_Floor`
         let activations = || log.lock().unwrap().iter().filter(|(_, g)| *g > 0).count();
 
         // Idle: the first poll asks for the full capacity at once.
@@ -5818,15 +6140,17 @@ mod tests {
                 self.completions.load(Ordering::SeqCst)
             }
 
-            /// Whether the server received any follow-up command (completion, failure,
-            /// error) addressed to the job with this key.
-            fn saw_follow_up_for(&self, job_key: usize) -> bool {
+            /// The request lines of the follow-up commands (completion, failure, error)
+            /// addressed to the job with this key.
+            fn follow_ups_for(&self, job_key: usize) -> Vec<String> {
                 let needle = format!("/jobs/{job_key}/");
                 self.follow_ups
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|line| line.contains(&needle))
+                    .filter(|line| line.contains(&needle))
+                    .cloned()
+                    .collect()
             }
         }
 
@@ -5929,8 +6253,8 @@ mod tests {
         /// subsequent job sequentially — a silent halving of the worker's capacity.
         ///
         /// The panic is reported rather than swallowed (what the `JoinSet` is for, per the
-        /// comment at the top of `run_rest_poll`), and the panicked job is left neither
-        /// completed nor failed, so it waits for the server-side activation timeout.
+        /// comment at the top of `run_rest_poll`), and the panicked job is failed once
+        /// (`handler.json`, outcome `raised`), without the panic payload.
         #[tokio::test]
         async fn a_panicking_handler_neither_stops_the_worker_nor_leaks_its_credit() {
             let stub = JobStub::start(StubBehaviour {
@@ -6009,15 +6333,12 @@ mod tests {
             )
             .await;
 
-            // Documented behaviour: a panicked job is left neither completed nor failed, so
-            // it waits for the server-side activation timeout. Asserted after shutdown so a
-            // follow-up still in flight has landed. Without this, a worker that completed or
-            // failed the panicked jobs would pass everything above.
+            // `Decide_Handler`: a raised handler gets exactly one automatic `failJob`.
+            // Asserted after shutdown so a follow-up still in flight has landed.
             for key in 1..=4 {
-                assert!(
-                    !stub.saw_follow_up_for(key),
-                    "job {key} panicked in its handler, so no completion or failure may be sent for it"
-                );
+                let sent = stub.follow_ups_for(key);
+                assert_eq!(sent.len(), 1, "job {key}: {sent:?}");
+                assert!(sent[0].contains("/failure"), "job {key}: {sent:?}");
             }
 
             // The panics are reported, not swallowed: one warning per panicked handler, and

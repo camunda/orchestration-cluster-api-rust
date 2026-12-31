@@ -11,9 +11,12 @@ use camunda_orchestration_api_client::apis::{
 use camunda_orchestration_api_client::models;
 
 use super::auth::Authentication;
-use super::backpressure::{is_backpressure_error, BackpressureManager, BackpressureState};
+use super::backpressure::{
+    is_backpressure_error, BackpressureManager, BackpressureState, PermitGuard,
+};
 use super::clock::{self, Clock};
 use super::config::{CamundaConfig, JobCommandRetryConfig, UnfencedFailAndError};
+use super::contract::{route_outcome, uses_backpressure_gate, OutcomeRoute, SignalClass};
 use super::errors::{CamundaError, Result};
 use super::eventual::ConsistencyOptions;
 use super::falcon::{FalconCaps, FalconLinkConfig, FalconProducer};
@@ -560,18 +563,15 @@ impl CamundaClient {
         apply_default_tenant(provided, &self.config)
     }
 
-    /// Run an initiating operation under the adaptive backpressure gate AND the transient
-    /// retry policy: acquire a permit, await the operation (retrying transient failures),
-    /// then record the outcome and release the permit.
-    ///
-    /// Drain operations (job completion / failure / BPMN error) bypass this gate so that
-    /// in-flight work can always be drained even while the cluster is shedding new load.
+    /// Run an ordinary operation under the transient retry policy. It is `Exempt` in the
+    /// kernel's `Route_Outcome`: it takes no backpressure permit and its outcome does not
+    /// move the gate, which only activations use.
     pub(crate) async fn guarded<T: 'static, F, Fut>(&self, op: F) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.guarded_on(&self.pool, op).await
+        self.guarded_on(SignalClass::Exempt, &self.pool, op).await
     }
 
     /// [`Self::guarded`] for a call that holds its admission until other calls on this
@@ -583,15 +583,45 @@ impl CamundaClient {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.guarded_on(&self.await_pool, op).await
+        self.guarded_on(SignalClass::Exempt, &self.await_pool, op)
+            .await
     }
 
-    async fn guarded_on<T: 'static, F, Fut>(&self, pool: &Arc<TransportPool>, op: F) -> Result<T>
+    /// The HTTP permit a call of `class` runs under: only a class whose outcomes
+    /// `Route_Outcome` sends to the HTTP gate takes one.
+    async fn gate_permit(&self, class: SignalClass) -> Result<Option<PermitGuard>> {
+        match route_outcome(class) {
+            OutcomeRoute::HttpGate => self.bp.acquire_guard().await.map(Some),
+            OutcomeRoute::Caller | OutcomeRoute::None => Ok(None),
+        }
+    }
+
+    /// Record a call's outcome where `Route_Outcome` sends it.
+    fn record_outcome<T>(&self, class: SignalClass, result: &Result<T>) {
+        if result.is_ok() {
+            self.record_request_ok();
+        }
+        if route_outcome(class) != OutcomeRoute::HttpGate {
+            return;
+        }
+        match result {
+            Ok(_) => self.bp.record_healthy_hint(),
+            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
+            Err(_) => {}
+        }
+    }
+
+    async fn guarded_on<T: 'static, F, Fut>(
+        &self,
+        class: SignalClass,
+        pool: &Arc<TransportPool>,
+        op: F,
+    ) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let _permit = self.bp.acquire_guard().await?;
+        let _permit = self.gate_permit(class).await?;
         let result = retry::with_retry(
             &self.config.retry,
             self.clock.as_ref(),
@@ -599,19 +629,12 @@ impl CamundaClient {
             &|| Self::admit_on(pool, op()),
         )
         .await;
-        match &result {
-            Ok(_) => {
-                self.record_request_ok();
-                self.bp.record_healthy_hint();
-            }
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
-        }
+        self.record_outcome(class, &result);
         result
     }
 
     /// Run an initiating call (`deployResource`, `publishMessage`, `broadcastSignal`) under
-    /// the adaptive backpressure gate and [`retry::with_retry_initiating`]: a 429 / 503 is
+    /// the initiation limiter and [`retry::with_retry_initiating`]: a 429 / 503 is
     /// sent once and fails with [`CamundaError::ServerBackpressure`] unless
     /// [`CamundaConfig::retry_initiation_backpressure`] is on.
     pub(crate) async fn guarded_initiating<T: 'static, F, Fut>(&self, op: F) -> Result<T>
@@ -620,7 +643,6 @@ impl CamundaClient {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let _slot = self.admit_initiation().await?;
-        let _permit = self.bp.acquire_guard().await?;
         let result = retry::with_retry_initiating(
             &self.config.retry,
             self.clock.as_ref(),
@@ -629,14 +651,7 @@ impl CamundaClient {
             &|| self.on_wire(op()),
         )
         .await;
-        match &result {
-            Ok(_) => {
-                self.record_request_ok();
-                self.bp.record_healthy_hint();
-            }
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
-        }
+        self.record_outcome(SignalClass::Initiation, &result);
         result
     }
 
@@ -709,35 +724,24 @@ impl CamundaClient {
         self.initiation_limit
     }
 
-    /// Run a **non-idempotent** initiating operation under the adaptive backpressure gate
-    /// but *without* the transient-retry policy: acquire a permit, await the operation
-    /// exactly once, record the outcome, and release the permit.
+    /// Run a **non-idempotent** ordinary operation exactly once, *without* the
+    /// transient-retry policy.
     ///
     /// Use this for mutations that must not be auto-retried on an unknown outcome — a
-    /// retry after a lost 5xx/network response would apply the effect twice. Backpressure
-    /// accounting and auth/backpressure error classification are preserved; only the retry
-    /// loop is skipped.
+    /// retry after a lost 5xx/network response would apply the effect twice.
     pub(crate) async fn guarded_once<T: 'static, Fut>(&self, op: Fut) -> Result<T>
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let _permit = self.bp.acquire_guard().await?;
         let result = self.on_wire(op).await;
-        match &result {
-            Ok(_) => {
-                self.record_request_ok();
-                self.bp.record_healthy_hint();
-            }
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
-        }
+        self.record_outcome(SignalClass::Exempt, &result);
         result
     }
 
-    /// Like [`guarded_once`](Self::guarded_once) for the worker poll loop: the permit cap
-    /// and outcome tracking apply, but the gate's backoff-at-floor sleep does not — the
+    /// One activation attempt for the worker poll loop: the HTTP gate's permit cap and
+    /// outcome tracking apply, but the gate's backoff-at-floor sleep does not — the
     /// poll loop has already waited its own `activate.error-backoff` delay.
-    /// Without `skip_backoff` it behaves exactly like `guarded_once`.
+    /// Without `skip_backoff` that sleep applies too.
     #[cfg(test)]
     async fn guarded_activation<T: 'static, Fut>(&self, skip_backoff: bool, op: Fut) -> Result<T>
     where
@@ -854,12 +858,11 @@ impl CamundaClient {
             return Ok(Activation::Abandoned);
         };
         match &outcome {
-            Ok(Activation::Ran(_)) => {
-                self.record_request_ok();
-                self.bp.record_healthy_hint();
-            }
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            _ => {}
+            // Held, rejected or abandoned: not an outcome of a sent activation.
+            Ok(
+                Activation::AuthHeld { .. } | Activation::Rejected { .. } | Activation::Abandoned,
+            ) => {}
+            _ => self.record_outcome(SignalClass::Activation, &outcome),
         }
         drop(permit);
         outcome
@@ -878,6 +881,16 @@ impl CamundaClient {
         F: FnMut(retry::SendCutoff) -> Fut,
         Fut: std::future::Future<Output = Result<retry::Attempt>>,
     {
+        // `Uses_Backpressure_Gate`: false for every settling command, so work drains while
+        // the gate sheds new load.
+        let _permit = if uses_backpressure_gate(policy.kind.rpc()) {
+            match self.bp.acquire_guard().await {
+                Ok(permit) => Some(permit),
+                Err(e) => return retry::JobCommandOutcome::Failed(e),
+            }
+        } else {
+            None
+        };
         retry::run_job_command(
             &self.config.retry,
             self.clock.as_ref(),
@@ -937,6 +950,7 @@ impl CamundaClient {
             fenced,
             retry: self.config.job_command_retry,
             deadline_ms: None,
+            prior: None,
         }
     }
 
@@ -1024,7 +1038,7 @@ impl CamundaClient {
     /// Add a relative offset to the cluster's internal clock (`POST /clock/add`).
     ///
     /// Unlike most operations this is **not idempotent** — each call shifts the clock by
-    /// the supplied offset — so it deliberately runs under the backpressure gate *without*
+    /// the supplied offset — so it deliberately runs *without*
     /// the transient-retry policy (`Self::guarded_once`). Auto-retrying a lost 5xx or
     /// network response would risk applying the offset twice. Callers that want at-least /
     /// exactly-once semantics must handle an uncertain outcome themselves (e.g. by reading
@@ -1165,7 +1179,6 @@ impl CamundaClient {
                             return Ok(result);
                         }
                     }
-                    let _permit = self.bp.acquire_guard().await.map_err(F::NotSent)?;
                     rest_pool
                         .admit(async {
                             // Preparing (e.g. fetching an OAuth token) never sends the create.
@@ -1192,14 +1205,7 @@ impl CamundaClient {
             },
         )
         .await;
-        match &result {
-            Ok(_) => {
-                self.record_request_ok();
-                self.bp.record_healthy_hint();
-            }
-            Err(e) if is_backpressure_error(e) => self.bp.record_backpressure(),
-            Err(_) => {}
-        }
+        self.record_outcome(SignalClass::Initiation, &result);
         result
     }
 
@@ -1722,7 +1728,7 @@ impl CamundaClient {
         mut request: models::JobActivationRequest,
     ) -> Result<models::JobActivationResult> {
         apply_default_job_tenants(&mut request, &self.config);
-        self.guarded(|| {
+        self.guarded_on(SignalClass::Activation, &self.pool, || {
             let request = request.clone();
             async move {
                 let cfg = self.configuration().await?;
@@ -1835,9 +1841,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -1900,9 +1906,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -1968,9 +1974,9 @@ impl CamundaClient {
                 if result.is_ok() {
                     self.record_request_ok();
                 }
-                let pre_dispatch_known = self.observes_redirects && !redirected;
-                settle_pending(pending, &result, pre_dispatch_known);
-                finish_attempt(result, pre_dispatch_known)
+                let answered_by = AnsweredBy::new(self.observes_redirects, redirected);
+                settle_pending(pending, &result, answered_by);
+                finish_attempt(result, answered_by)
             }
         })
         .await
@@ -2317,42 +2323,91 @@ fn preflight_job_command<B: serde::Serialize>(
     Ok(())
 }
 
-/// Map a terminal attempt's result for the retry loop. A connect failure that is not known
-/// to be pre-dispatch (a redirect was followed, or the client cannot report redirects) has
-/// an unknown outcome: the original request was sent, so it must not be retried as safe.
-fn finish_attempt(
-    result: std::result::Result<(), CamundaError>,
-    pre_dispatch_known: bool,
-) -> Result<retry::Attempt> {
-    match result {
-        Ok(()) => Ok(retry::Attempt::Sent),
-        Err(CamundaError::Network(e)) if e.is_connect() && !pre_dispatch_known => {
-            Ok(retry::Attempt::Unknown(CamundaError::Network(e)))
+/// Which request an attempt's result belongs to. Once a redirect is followed, the original
+/// POST was sent and answered, and may have been applied (e.g. a 303 followed by a GET), so
+/// a failure of a later hop says nothing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsweredBy {
+    /// No redirect was followed: the result is the original request's.
+    Original,
+    /// A redirect was followed: the result is a later hop's.
+    LaterHop,
+    /// A caller-supplied client, which cannot report redirects.
+    Unobserved,
+}
+
+impl AnsweredBy {
+    fn new(observes_redirects: bool, redirected: bool) -> Self {
+        match (observes_redirects, redirected) {
+            (_, true) => AnsweredBy::LaterHop,
+            (true, false) => AnsweredBy::Original,
+            (false, false) => AnsweredBy::Unobserved,
         }
-        Err(e) => Err(e),
     }
 }
 
-/// Settle a handler command's ledger entry after an attempt. A connect failure is
-/// not-sent (the request never left the client, so it never suppresses the worker's own
-/// command) only when `pre_dispatch_known`: no redirect was followed, on a client that
-/// reports redirects. After a redirect the original request was sent and answered, so it
-/// counts as sent. Every HTTP response, including a retryable 429/503, means it was sent;
-/// an unknown outcome (504, a post-send network error) counts as sent too.
+/// Whether an error reads as "not applied": 429 / 503, or a connect failure. It proves that
+/// for the original request only when [`AnsweredBy::Original`].
+fn reads_as_not_applied(err: &CamundaError) -> bool {
+    match err {
+        CamundaError::Network(e) => e.is_connect(),
+        CamundaError::Api { status, .. } => {
+            super::contract::is_not_applied_status(i32::from(*status))
+        }
+        _ => false,
+    }
+}
+
+/// Map a terminal attempt's result for the retry loop. A not-applied failure of a later
+/// redirect hop leaves the original request's outcome unknown, so it must not be retried as
+/// safe. On a client that cannot report redirects a connect failure is unknown too, but a
+/// 429 / 503 keeps its normal retry: it is almost always the gateway's own backpressure.
+fn finish_attempt(
+    result: std::result::Result<(), CamundaError>,
+    answered_by: AnsweredBy,
+) -> Result<retry::Attempt> {
+    let Err(err) = result else {
+        return Ok(retry::Attempt::Sent);
+    };
+    let unknown = match answered_by {
+        AnsweredBy::Original => false,
+        AnsweredBy::LaterHop => reads_as_not_applied(&err),
+        AnsweredBy::Unobserved => matches!(&err, CamundaError::Network(e) if e.is_connect()),
+    };
+    if unknown {
+        Ok(retry::Attempt::Unknown(err))
+    } else {
+        Err(err)
+    }
+}
+
+/// Feed an attempt's outcome to a handler command's settle machine in the ledger. An
+/// attempt that was definitely not applied (429 / 503, or a connect failure, known to be
+/// the original request's) puts the command back to `Pending`, so it never suppresses the
+/// worker's own command. When a redirect was followed, or the client cannot report one,
+/// the original request may have been applied, so the same failure is unknown.
 fn settle_pending(
     pending: Option<&super::command_ledger::PendingCommand>,
     result: &std::result::Result<(), CamundaError>,
-    pre_dispatch_known: bool,
+    answered_by: AnsweredBy,
 ) {
-    use super::command_ledger::DispatchState;
+    use super::contract::SettleEvent;
     let Some(pending) = pending else { return };
+    if let Err(CamundaError::Api {
+        status: 404 | 409, ..
+    }) = result
+    {
+        pending.lease_lost();
+    }
     pending.settle(match result {
-        Err(CamundaError::Network(e)) if e.is_connect() && pre_dispatch_known => {
-            DispatchState::NotSent
-        }
-        Err(e) if retry::is_unknown_outcome(e) => DispatchState::Unknown,
-        Ok(()) | Err(CamundaError::Api { .. }) => DispatchState::Sent,
-        Err(_) => DispatchState::Unknown,
+        Ok(()) => SettleEvent::AckOk,
+        Err(e) if reads_as_not_applied(e) => match answered_by {
+            AnsweredBy::Original => SettleEvent::AckNotApplied,
+            AnsweredBy::LaterHop | AnsweredBy::Unobserved => SettleEvent::ErrorAfterSend,
+        },
+        Err(e) if retry::is_unknown_outcome(e) => SettleEvent::ErrorAfterSend,
+        Err(CamundaError::Api { .. }) => SettleEvent::AckRejected,
+        Err(_) => SettleEvent::ErrorAfterSend,
     });
 }
 
@@ -2411,6 +2466,7 @@ mod tests {
             fenced: true,
             retry: client.config.job_command_retry,
             deadline_ms: Some(now_ms + 600_000),
+            prior: None,
         };
         let s = sent.clone();
         let outcome = client
@@ -2448,7 +2504,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let retried = Arc::new(AtomicUsize::new(0));
-        // The two setup calls are answered only once both arrived: two connections open.
+        // `/close` is answered only once `/slow` arrived too: two connections open.
         let setup = Arc::new(tokio::sync::Barrier::new(2));
         // `/slow` is answered only once released, after the retry's outcome is known.
         let slow_seen = Arc::new(tokio::sync::Notify::new());
@@ -2482,10 +2538,11 @@ mod tests {
                             "/retry" => {
                                 r.fetch_add(1, Ordering::SeqCst);
                             }
-                            "/close" | "/open" => {
+                            "/close" => {
                                 setup.wait().await;
                             }
                             "/slow" => {
+                                setup.wait().await;
                                 seen.notify_one();
                                 let _ = released.wait_for(|r| *r).await;
                             }
@@ -2543,15 +2600,17 @@ mod tests {
                 })
                 .await
         };
-        // Two connections: the pool counts both, but one closes after its response.
-        let (a, b) = tokio::join!(get(client.clone(), "/close"), get(client.clone(), "/open"));
-        a.unwrap();
-        b.unwrap();
-        // A long call holds the live connection: the pool is at capacity on the wire. Wait
-        // until the server has it, so the retry cannot take that connection first.
-        let seen = slow_seen.notified();
+        // Two connections: the pool counts both, but one closes after its response and the
+        // long call holds the other, so the pool is at capacity on the wire. The long call
+        // opens its own connection rather than reusing one a finished call returns: if that
+        // return came late, it would open a replacement and leave the returned connection
+        // idle, for the retry to be sent on (correctly) before its cut-off.
         let long = tokio::spawn(get(client.clone(), "/slow"));
-        seen.await;
+        get(client.clone(), "/close").await.unwrap();
+        slow_seen.notified().await;
+        let stats = client.transport_pool_stats();
+        assert_eq!((stats.in_flight, stats.open_connections), (1, 2));
+        assert_eq!(stats.connects_ungranted, 0, "no idle connection is left");
         let policy = super::retry::JobCommandPolicy {
             kind: super::retry::JobCommandKind::Fail,
             fenced: false,
@@ -2560,6 +2619,7 @@ mod tests {
                 lease_margin_ms: 0,
             },
             deadline_ms: Some(wall_ms() + 60_000),
+            prior: None,
         };
         let attempts = AtomicUsize::new(0);
         let outcome = tokio::time::timeout(
@@ -2733,25 +2793,54 @@ mod tests {
         assert!(client.falcon_tls.is_none());
     }
 
-    /// A terminal command rejected with 429/503 was sent: its marks survive even when
-    /// retries are exhausted, so the worker skips its automatic command.
+    /// A terminal command answered 429/503 was definitely not applied (`settle.json`,
+    /// `ackNotApplied`): it does not count as sent, so the worker's automatic command still
+    /// goes out. A 4xx rejection and an unknown outcome do count.
     #[tokio::test]
-    async fn retryable_http_rejections_keep_ledger_marks() {
+    async fn only_a_definite_not_applied_answer_clears_the_ledger_mark() {
         use crate::runtime::command_ledger::{CommandLedger, TerminalCommand};
-        for status in [429u16, 503] {
+        let sent = Some(TerminalCommand::Complete);
+        use super::AnsweredBy::{LaterHop, Original, Unobserved};
+        for (status, answered_by, expected) in [
+            (429u16, Original, None),
+            (503, Original, None),
+            (400, Original, sent),
+            (504, Original, sent),
+            // Not provably the original request's answer: it may have been applied.
+            (429, LaterHop, sent),
+            (503, LaterHop, sent),
+            (429, Unobserved, sent),
+            (503, Unobserved, sent),
+        ] {
             let ledger = CommandLedger::default();
             let act = ledger.register("1", None);
             let pending = ledger.pending("1", None, TerminalCommand::Complete);
             pending.record();
             let err = super::CamundaError::Api { status, body: None };
-            super::settle_pending(Some(&pending), &Err(err), true);
-            pending.record();
-            pending.settle(crate::runtime::command_ledger::DispatchState::NotSent);
+            super::settle_pending(Some(&pending), &Err(err), answered_by);
             assert_eq!(
                 act.terminal_command_sent(),
-                Some(TerminalCommand::Complete),
-                "status {status}"
+                expected,
+                "status {status} {answered_by:?}"
             );
+        }
+    }
+
+    /// A 429 / 503 is retried as not-applied unless a redirect was followed.
+    #[test]
+    fn a_not_applied_status_of_a_later_hop_is_an_unknown_attempt() {
+        use super::AnsweredBy::{LaterHop, Original, Unobserved};
+        for status in [429u16, 503] {
+            for (answered_by, unknown) in [(Original, false), (Unobserved, false), (LaterHop, true)]
+            {
+                let err = super::CamundaError::Api { status, body: None };
+                let got = super::finish_attempt(Err(err), answered_by);
+                assert_eq!(
+                    matches!(got, Ok(super::retry::Attempt::Unknown(_))),
+                    unknown,
+                    "status {status} {answered_by:?}"
+                );
+            }
         }
     }
 
@@ -2780,7 +2869,12 @@ mod tests {
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/x", dead.local_addr().unwrap());
         drop(dead);
-        for (known, expected) in [(true, None), (false, Some(TerminalCommand::Complete))] {
+        let sent = Some(TerminalCommand::Complete);
+        for (answered_by, expected) in [
+            (super::AnsweredBy::Original, None),
+            (super::AnsweredBy::LaterHop, sent),
+            (super::AnsweredBy::Unobserved, sent),
+        ] {
             let ledger = CommandLedger::default();
             let act = ledger.register("1", None);
             let pending = ledger.pending("1", None, TerminalCommand::Complete);
@@ -2790,7 +2884,7 @@ mod tests {
             super::settle_pending(
                 Some(&pending),
                 &Err(super::CamundaError::Network(err)),
-                known,
+                answered_by,
             );
             assert_eq!(act.terminal_command_sent(), expected);
         }
@@ -3312,12 +3406,13 @@ mod tests {
 
     // --- Gated operations defer auth until a permit is acquired --------------
 
-    // Regression: a gated, non-idempotent operation (`add_clock`) must build its
+    // Regression: a gated operation must build its
     // `Configuration` — which captures / refreshes the OAuth bearer token — *inside* the
     // guarded future, so the token is read only after a backpressure permit is acquired.
-    // Capturing it before `guarded_once` meant a request queued behind a capped gate could
-    // send a token that expired while it waited. We prove the ordering generically at the
-    // `guarded_once` seam: with the only permit held, the op future must not be polled.
+    // Capturing it earlier meant a request queued behind a capped gate could send a token
+    // that expired while it waited. The ordering is proved generically below
+    // (`a_gated_call_defers_op_until_a_permit_is_available`).
+
     // An activation queued behind the backpressure permit must take its auth probe after
     // the wait: a rejection opened meanwhile holds it without dispatching.
     #[tokio::test]
@@ -3754,7 +3849,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn guarded_once_defers_op_until_a_permit_is_available() {
+    async fn a_gated_call_defers_op_until_a_permit_is_available() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let client = client_with_tenant(None);
@@ -3767,9 +3862,12 @@ mod tests {
         let worker = client.clone();
         let task = tokio::spawn(async move {
             worker
-                .guarded_once(async move {
-                    flag.store(true, Ordering::SeqCst);
-                    Ok::<(), CamundaError>(())
+                .guarded_on(SignalClass::Activation, &worker.pool, || {
+                    let flag = Arc::clone(&flag);
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok::<(), CamundaError>(())
+                    }
                 })
                 .await
         });
@@ -3789,6 +3887,49 @@ mod tests {
         assert!(
             polled.load(Ordering::SeqCst),
             "op future must run once a permit is available"
+        );
+    }
+
+    /// `initiation.json` (`Route_Outcome`): only activation outcomes reach the HTTP gate.
+    /// Initiating and exempt calls run while it is saturated, and their 429 / 503 does not
+    /// move it.
+    #[tokio::test]
+    async fn only_activation_calls_use_the_http_gate() {
+        let rejected = || async {
+            Err::<(), _>(CamundaError::Api {
+                status: 503,
+                body: None,
+            })
+        };
+        let client = client_with_tenant(None);
+        client.bp.test_force_cap(1);
+        let hold = client.bp.acquire_guard().await.expect("the only permit");
+        let before = client.backpressure_state();
+        let bounded = std::time::Duration::from_secs(30);
+        tokio::time::timeout(bounded, client.guarded_once(rejected()))
+            .await
+            .expect("an exempt call does not wait for the gate")
+            .expect_err("503");
+        tokio::time::timeout(bounded, client.guarded_initiating(rejected))
+            .await
+            .expect("an initiating call does not wait for the gate")
+            .expect_err("503");
+        assert_eq!(
+            format!("{:?}", client.backpressure_state()),
+            format!("{before:?}"),
+            "neither outcome moved the gate"
+        );
+        drop(hold);
+
+        let client = client_with_tenant(None);
+        let before = format!("{:?}", client.backpressure_state());
+        let _ = client
+            .guarded_on(SignalClass::Activation, &client.pool, rejected)
+            .await;
+        assert_ne!(
+            format!("{:?}", client.backpressure_state()),
+            before,
+            "a rejected activation shrinks the gate"
         );
     }
 
