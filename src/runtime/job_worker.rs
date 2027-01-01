@@ -307,8 +307,18 @@ pub struct JobWorkerConfig {
     pub worker_name: String,
     /// Variable names to fetch with each job. `None` fetches all variables.
     pub fetch_variables: Option<Vec<String>>,
-    /// Tenant ids to activate jobs for.
+    /// Tenant ids to activate jobs for. When unset or empty, the client's default tenant is
+    /// used, unless [`tenant_filter`](Self::tenant_filter) is `Assigned`.
     pub tenant_ids: Option<Vec<String>>,
+    /// How the engine selects the tenants to activate jobs for. `None` (the default) leaves
+    /// the filter out of the request, which the engine treats as `Provided`: the tenants in
+    /// [`tenant_ids`](Self::tenant_ids).
+    ///
+    /// With [`TenantFilterEnum::Assigned`](models::TenantFilterEnum::Assigned) the engine
+    /// uses every tenant assigned to the authenticated principal instead, and the worker does
+    /// not fall back to the default tenant. The Falcon command stream cannot carry a tenant
+    /// selection, so such a worker always polls over REST.
+    pub tenant_filter: Option<models::TenantFilterEnum>,
     /// Maximum random startup delay before the first poll, in seconds. Spreads the initial
     /// activate-jobs stampede when many workers start at once.
     pub startup_jitter_max_seconds: u64,
@@ -379,6 +389,7 @@ impl std::fmt::Debug for JobWorkerConfig {
             .field("worker_name", &self.worker_name)
             .field("fetch_variables", &self.fetch_variables)
             .field("tenant_ids", &self.tenant_ids)
+            .field("tenant_filter", &self.tenant_filter)
             .field(
                 "startup_jitter_max_seconds",
                 &self.startup_jitter_max_seconds,
@@ -411,6 +422,7 @@ impl JobWorkerConfig {
             worker_name: "rust-sdk-worker".to_string(),
             fetch_variables: None,
             tenant_ids: None,
+            tenant_filter: None,
             startup_jitter_max_seconds: 0,
             with_lease: false,
             on_ready: None,
@@ -436,6 +448,7 @@ impl JobWorkerConfig {
             worker_name: defaults.name.clone(),
             fetch_variables: None,
             tenant_ids: None,
+            tenant_filter: None,
             startup_jitter_max_seconds: defaults.startup_jitter_max_seconds,
             with_lease: false,
             on_ready: None,
@@ -484,6 +497,15 @@ impl JobWorkerConfig {
         S: Into<String>,
     {
         self.tenant_ids = Some(ids.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set how the engine selects the tenants to activate jobs for. Use
+    /// [`TenantFilterEnum::Assigned`](models::TenantFilterEnum::Assigned) to activate jobs
+    /// for all tenants assigned to the authenticated principal. See
+    /// [`JobWorkerConfig::tenant_filter`](Self::tenant_filter).
+    pub fn tenant_filter(mut self, filter: models::TenantFilterEnum) -> Self {
+        self.tenant_filter = Some(filter);
         self
     }
 
@@ -1219,18 +1241,7 @@ impl JobWorker {
         // jobs over a WebSocket subscription instead of REST long-polling. When the
         // subscription cannot be established (e.g. a proxy blocks WebSockets), fall
         // back to the REST poll loop instead of failing the worker.
-        // The stream subscription carries no tenant IDs (the server uses `<default>`), so
-        // any other tenant selection must use REST polling to reach the server.
-        let falcon_tenant_ok = super::client::falcon_supports_tenants(
-            &self
-                .build_activation_request(1)
-                .tenant_ids
-                .unwrap_or_default()
-                .iter()
-                .map(|t| t.value().to_string())
-                .collect::<Vec<_>>(),
-        );
-        if !falcon_tenant_ok {
+        if !self.falcon_can_serve_tenants() {
             tracing::debug!(
                 job_type = %self.config.job_type,
                 "non-default tenant selection; using REST job polling instead of falcon",
@@ -1719,20 +1730,40 @@ impl JobWorker {
         }
     }
 
+    /// Whether a Falcon stream subscription selects the same tenants as this worker's REST
+    /// activation would. The subscription carries neither tenant ids nor a tenant filter (the
+    /// server uses `<default>`), so any other selection must use REST polling to reach the
+    /// server.
+    fn falcon_can_serve_tenants(&self) -> bool {
+        let request = self.build_activation_request(1);
+        if request.tenant_filter == Some(models::TenantFilterEnum::Assigned) {
+            return false;
+        }
+        super::client::falcon_supports_tenants(
+            &request
+                .tenant_ids
+                .unwrap_or_default()
+                .iter()
+                .map(|t| t.value().to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// Build the activate-jobs request from the worker config. Split out so the request
     /// shape — notably the lease flag — is unit-testable without a live server.
     fn build_activation_request(&self, max_jobs_to_activate: i32) -> models::JobActivationRequest {
-        // Fall back to the effective default tenant (configured, else `<default>`).
-        let tenant_ids = self
+        let mut tenant_ids = self
             .config
             .tenant_ids
-            .clone()
+            .as_ref()
             .filter(|ids| !ids.is_empty())
-            .or_else(|| {
-                Some(vec![super::client::effective_default_tenant(
-                    self.client.config(),
-                )])
-            });
+            .map(|ids| ids.iter().map(models::TenantId::assume_exists).collect());
+        // Fall back to the effective default tenant, unless the filter is `ASSIGNED`.
+        super::client::apply_default_tenant_ids(
+            self.config.tenant_filter,
+            &mut tenant_ids,
+            self.client.config(),
+        );
         models::JobActivationRequest {
             r#type: self.config.job_type.clone(),
             worker: Some(self.config.worker_name.clone()),
@@ -1740,12 +1771,8 @@ impl JobWorker {
             max_jobs_to_activate,
             fetch_variable: self.config.fetch_variables.clone(),
             request_timeout: Some(self.config.request_timeout_ms),
-            tenant_ids: tenant_ids.map(|ids| {
-                ids.iter()
-                    .map(|id| models::TenantId::assume_exists(id.clone()))
-                    .collect()
-            }),
-            tenant_filter: None,
+            tenant_ids,
+            tenant_filter: self.config.tenant_filter,
             with_lease: if self.config.with_lease {
                 Some(Some(true))
             } else {
@@ -3131,6 +3158,8 @@ mod tests {
         // developer's shell cannot send this client to a real token endpoint first.
         let client = CamundaClient::new(
             super::super::client::CamundaOptions::new()
+                // Pinned so a tenant set in the environment cannot change the requests.
+                .with("CAMUNDA_DEFAULT_TENANT_ID", "<default>")
                 .with("CAMUNDA_REST_ADDRESS", format!("http://{addr}"))
                 .with("CAMUNDA_AUTH_STRATEGY", "NONE")
                 .with("CAMUNDA_FALCON", "false")
@@ -5271,6 +5300,69 @@ mod tests {
             .create_job_worker(JobWorkerConfig::new("t").with_lease(true))
             .build_activation_request(10);
         assert_eq!(leased.with_lease, Some(Some(true)));
+    }
+
+    /// Run a worker with `config` against a recording server and return the `activateJobs`
+    /// body it sent. The server answers 400, which stops the worker.
+    async fn activation_body_sent_by(config: JobWorkerConfig) -> Value {
+        let (client, mut requests) = recording_rest_server_with_statuses(vec![400]).await;
+        client
+            .create_job_worker(config)
+            .run(|_job| async { JobAction::Leave })
+            .await
+            .expect_err("a 400 activation stops the worker");
+        let (request_line, body) = requests.recv().await.expect("an activation request");
+        assert!(request_line.contains("/jobs/activation"), "{request_line}");
+        body
+    }
+
+    #[tokio::test]
+    async fn worker_sends_the_configured_tenant_filter() {
+        use models::TenantFilterEnum::{Assigned, Provided};
+        let config = || JobWorkerConfig::new("t");
+
+        let body = activation_body_sent_by(config()).await;
+        assert_eq!(body.get("tenantFilter"), None);
+        assert_eq!(body["tenantIds"], serde_json::json!(["<default>"]));
+
+        let body = activation_body_sent_by(config().tenant_filter(Provided)).await;
+        assert_eq!(body["tenantFilter"], "PROVIDED");
+        assert_eq!(body["tenantIds"], serde_json::json!(["<default>"]));
+
+        // No default tenant is injected: the engine selects the assigned tenants.
+        for config in [config(), config().tenant_ids(Vec::<String>::new())] {
+            let body = activation_body_sent_by(config.tenant_filter(Assigned)).await;
+            assert_eq!(body["tenantFilter"], "ASSIGNED");
+            assert_eq!(body.get("tenantIds"), None);
+        }
+
+        // Explicit ids are passed through, as `CamundaClient::activate_jobs` does.
+        let body =
+            activation_body_sent_by(config().tenant_ids(["a"]).tenant_filter(Assigned)).await;
+        assert_eq!(body["tenantFilter"], "ASSIGNED");
+        assert_eq!(body["tenantIds"], serde_json::json!(["a"]));
+    }
+
+    #[test]
+    fn falcon_serves_only_the_default_tenant_selection() {
+        use models::TenantFilterEnum::{Assigned, Provided};
+        let client = test_client();
+        let falcon_ok = |config: JobWorkerConfig| {
+            client
+                .create_job_worker(config.tenant_ids(["<default>"]))
+                .falcon_can_serve_tenants()
+        };
+        assert!(falcon_ok(JobWorkerConfig::new("t")));
+        assert!(falcon_ok(JobWorkerConfig::new("t").tenant_filter(Provided)));
+        assert!(!falcon_ok(
+            JobWorkerConfig::new("t").tenant_filter(Assigned)
+        ));
+        assert!(!client
+            .create_job_worker(JobWorkerConfig::new("t").tenant_filter(Assigned))
+            .falcon_can_serve_tenants());
+        assert!(!client
+            .create_job_worker(JobWorkerConfig::new("t").tenant_ids(["a"]))
+            .falcon_can_serve_tenants());
     }
 
     #[test]
